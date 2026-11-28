@@ -796,9 +796,9 @@ mod tests {
     }
 
     /// A daemon whose calendar holds one event from `start` to `end`
-    /// minutes from now, with an alarm `before` minutes ahead of its
+    /// minutes after `now`, with an alarm `before` minutes ahead of its
     /// start; and the event's href.
-    fn with_event(start: i64, end: i64, before: i64) -> (Arc<Daemon>, String) {
+    fn with_event(now: DateTime<Utc>, start: i64, end: i64, before: i64) -> (Arc<Daemon>, String) {
         let zone: Tz = "America/New_York".parse().unwrap();
         let mut store = Store::in_memory(zone).unwrap();
         store
@@ -812,7 +812,11 @@ mod tests {
                 writable: false,
             }])
             .unwrap();
-        let stamp = |m: i64| ago(-m).format("%Y%m%dT%H%M%SZ").to_string();
+        let stamp = |m: i64| {
+            (now + chrono::Duration::minutes(m))
+                .format("%Y%m%dT%H%M%SZ")
+                .to_string()
+        };
         let href = "/cal/personal/dentist.ics".to_string();
         let ics = format!(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:dentist\r\nSUMMARY:Dentist\r\n\
@@ -833,11 +837,17 @@ END:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
     #[tokio::test]
     async fn an_event_alarm_rings_once_and_its_click_opens_the_day() {
         // Starts in 10 minutes, with an alarm 15 before: 5 minutes ago.
-        let (daemon, href) = with_event(10, 70, 15);
+        // The event and the asserts read the clock once: the store
+        // matches an alarm by its second, and a second can turn between
+        // two readings (#35).
+        let now = ago(0);
+        let (daemon, href) = with_event(now, 10, 70, 15);
         let (up, shown, mut outage) = (Cell::new(true), Shown::default(), Outage::default());
         assert_eq!(pass(&daemon, &up, &shown, &mut outage, ago(60)).await, 1);
-        assert!(daemon.store().fired(&href, ago(5)).unwrap());
-        let day = ago(-10).with_timezone(&daemon.zone()).date_naive();
+        let alarm = now - chrono::Duration::minutes(5);
+        assert!(daemon.store().fired(&href, alarm).unwrap());
+        let start = now + chrono::Duration::minutes(10);
+        let day = start.with_timezone(&daemon.zone()).date_naive();
         assert_eq!(
             shown.lock().unwrap().get(&7),
             Some(&Opens::Day { href, day })
@@ -848,16 +858,16 @@ END:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
     #[test]
     fn an_event_alarm_waits_for_its_time_and_not_past_the_event() {
         // An alarm half a minute out is the next wake-up, not due.
-        let (daemon, _) = with_event(15, 75, 15);
+        let (daemon, _) = with_event(ago(0), 15, 75, 15);
         let (due, next) = collect(&daemon, Utc::now() - chrono::Duration::seconds(30));
         assert!(due.is_empty());
         assert!(next.is_some());
         // The laptop slept through it: an hour-long event that ended
         // ten minutes ago, its alarm 85 minutes back.
-        let (daemon, _) = with_event(-70, -10, 15);
+        let (daemon, _) = with_event(ago(0), -70, -10, 15);
         assert!(collect(&daemon, Utc::now()).0.is_empty());
         // Under way, it still rings, late.
-        let (daemon, _) = with_event(-20, 40, 15);
+        let (daemon, _) = with_event(ago(0), -20, 40, 15);
         assert_eq!(collect(&daemon, Utc::now()).0.len(), 1);
     }
 
