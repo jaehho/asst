@@ -857,18 +857,20 @@ END:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
 
     #[test]
     fn an_event_alarm_waits_for_its_time_and_not_past_the_event() {
+        // The events and the passes share one reading of the clock (#35).
+        let now = ago(0);
         // An alarm half a minute out is the next wake-up, not due.
-        let (daemon, _) = with_event(ago(0), 15, 75, 15);
-        let (due, next) = collect(&daemon, Utc::now() - chrono::Duration::seconds(30));
+        let (daemon, _) = with_event(now, 15, 75, 15);
+        let (due, next) = collect(&daemon, now - chrono::Duration::seconds(30));
         assert!(due.is_empty());
         assert!(next.is_some());
         // The laptop slept through it: an hour-long event that ended
         // ten minutes ago, its alarm 85 minutes back.
-        let (daemon, _) = with_event(ago(0), -70, -10, 15);
-        assert!(collect(&daemon, Utc::now()).0.is_empty());
+        let (daemon, _) = with_event(now, -70, -10, 15);
+        assert!(collect(&daemon, now).0.is_empty());
         // Under way, it still rings, late.
-        let (daemon, _) = with_event(ago(0), -20, 40, 15);
-        assert_eq!(collect(&daemon, Utc::now()).0.len(), 1);
+        let (daemon, _) = with_event(now, -20, 40, 15);
+        assert_eq!(collect(&daemon, now).0.len(), 1);
     }
 
     #[test]
