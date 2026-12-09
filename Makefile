@@ -12,11 +12,11 @@ help:            ## this list
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t18
 
 # The real asstd, config and lists are never touched: scripts/dev keeps its
-# own in ~/.cache/asst-dev/<ASST_DEV_NAME, else gui>. The window opens
-# unfocused on special:claude, the hidden Hyprland workspace every Claude
-# test harness parks on. scripts/dev down stops this
-# instance; the Radicale all instances share stops only with down --all.
-run:             ## the window cut off from the real asst, unfocused on special:claude: a private bus, a dev asstd and a local Radicale (scripts/dev up, then window)
+# own in ~/.cache/asst-dev/<ASST_DEV_NAME, else gui>. The window opens in a
+# headless sway of its own, off the real screen and seat. scripts/dev down
+# stops this instance; the Radicale all instances share stops only with
+# down --all.
+run:             ## the window cut off from the real asst, in a headless sway: a private bus, a dev asstd and a local Radicale (scripts/dev up, then window)
 	scripts/dev up
 	scripts/dev window
 
