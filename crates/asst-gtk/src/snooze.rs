@@ -192,8 +192,8 @@ pub fn present(title: &str, buttons: &[u64], pick: Pick) -> gtk::Window {
     window.add_css_class("asst-snooze");
     window.set_application(Some(&relm4::main_application()));
     // A scripted check must not take the keyboard, nor show over whoever
-    // is working: in development it is a plain window, which the harness
-    // keeps on its hidden workspace.
+    // is working: in development it is a plain window, in the harness's
+    // own headless sway.
     if !crate::devel::enabled() {
         window.init_layer_shell();
         window.set_namespace(Some("asst-snooze"));
