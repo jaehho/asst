@@ -411,19 +411,28 @@ async fn one_round(
                 continue;
             }
         }
-        if check(daemon, session, inside, &fix) {
-            usable = true;
-            reported = false;
-            finest_coarse = None;
-            daemon.set_location_problem(None);
-        } else {
-            if usable {
-                usable = false;
-                silence
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + NO_FIX_AFTER);
+        match check(daemon, session, inside, &fix) {
+            Some(true) => {
+                usable = true;
+                reported = false;
+                finest_coarse = None;
+                daemon.set_location_problem(None);
             }
-            finest_coarse = Some(finest_coarse.map_or(fix.accuracy, |a| a.min(fix.accuracy)));
+            Some(false) => {
+                if usable {
+                    usable = false;
+                    silence
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + NO_FIX_AFTER);
+                } else if reported && finest_coarse.is_none() {
+                    // The status says there is no position at all: say
+                    // how coarse this one is now, not two minutes on.
+                    reported = false;
+                    silence.as_mut().reset(tokio::time::Instant::now());
+                }
+                finest_coarse = Some(finest_coarse.map_or(fix.accuracy, |a| a.min(fix.accuracy)));
+            }
+            None => {}
         }
     }
 }
@@ -474,11 +483,19 @@ async fn position_of(conn: &zbus::Connection, path: &OwnedObjectPath) -> Result<
 
 /// Ring every open task's alarm whose radius now holds the position, once
 /// per arrival. An alarm whose radius is finer than the fix is left as it
-/// was, neither rung nor cleared. Whether any alarm could use the fix.
-fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, fix: &Fix) -> bool {
+/// was, neither rung nor cleared. Whether any alarm could use the fix, or
+/// None when the alarms could not be read, which says nothing of the fix.
+fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, fix: &Fix) -> Option<bool> {
+    let rows = match daemon.store().with_location_alarms() {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("reading the location reminders: {e}");
+            return None;
+        }
+    };
     let mut guard = inside.lock().unwrap_or_else(|p| p.into_inner());
     let mut used = false;
-    for row in daemon.store().with_location_alarms().unwrap_or_default() {
+    for row in rows {
         for a in &row.task.location_alarms {
             used |= fine_enough(fix.accuracy, a.radius);
             let key = (row.href.clone(), alarm_key(a));
@@ -504,7 +521,7 @@ fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, fix: &Fix) -
             });
         }
     }
-    used
+    Some(used)
 }
 
 /// What a fix says about one alarm.
