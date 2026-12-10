@@ -337,6 +337,31 @@ stop_on_bus() {
   stop_pid "$(bus_pid "$1")" "$2"
 }
 
+# Only what instance $DEV runs, found by the names it owns on its bus. A
+# pattern on the command line matches every instance's, and every
+# worktree's, copy of the same binary. Asstd goes last: it and the
+# notification stand-in are what keep the bus up, so the bus ends too.
+stop_instance() {
+  stop_on_bus dev.jaeho.Asst.Devel asst-gtk
+  stop_on_bus dev.jaeho.Steno python3
+  stop_on_bus org.kde.StatusNotifierWatcher python3
+  stop_on_bus org.freedesktop.Notifications python3
+  stop_on_bus dev.jaeho.Asst.Daemon asstd
+}
+
+# Debug binaries still running after their bus went, which no bus can
+# name, known by the file they run: a shell or an editor whose command
+# line names that path runs another file.
+stop_strays() {
+  local pid
+  for pid in $(pgrep -x asstd) $(pgrep -x asst-gtk); do
+    case "$(readlink "/proc/$pid/exe")" in
+      */target/debug/asstd | */target/debug/asstd" (deleted)") stop_pid "$pid" asstd ;;
+      */target/debug/asst-gtk | */target/debug/asst-gtk" (deleted)") stop_pid "$pid" asst-gtk ;;
+    esac
+  done
+}
+
 # The dev window's `steno`, first on its PATH: the stand-in `scripts/dev
 # steno` starts, so the window offers Open meeting whether or not steno is
 # installed.
@@ -466,6 +491,9 @@ SERVICE
       (on_bus)
       exit 0
     fi
+    # A bus whose asstd is gone still runs the stand-ins and maybe a
+    # window, which nothing would name once the next bus replaces it.
+    stop_instance
     radicale_up
     mkdir -p "$DEV/config/asst" "$DEV/state" "$DEV/data"
     # Off, rather than an address nothing answers on: no one can promise a
@@ -632,27 +660,17 @@ CONF
     "$0" seed
     ;;
   down)
-    # Only what this instance runs, found by the names it owns on its bus.
-    # A pattern on the command line matches every instance's, and every
-    # worktree's, copy of the same binary. Asstd goes last: it and the
-    # notification stand-in are what keep the bus up.
-    stop_on_bus dev.jaeho.Asst.Devel asst-gtk
-    stop_on_bus dev.jaeho.Steno python3
-    stop_on_bus org.kde.StatusNotifierWatcher python3
-    stop_on_bus org.freedesktop.Notifications python3
-    stop_on_bus dev.jaeho.Asst.Daemon asstd
+    stop_instance
     stop_sways "$DEV"
     rm -rf "$DEV/run" "$DEV/wayland" "$DEV/sway.pid"
     if [ "${2:-}" = "--all" ]; then
-      # Every instance's stray debug binaries and sway, and Radicale, which
-      # they share.
-      for instance in "$(dirname "$RADICALE")"/*/; do stop_sways "${instance%/}"; done
-      pkill -f "$BIN/asst-gtk" 2>/dev/null || true
-      pkill -f "$BIN/asstd" 2>/dev/null || true
-      pkill -f "target/debug/asst-gtk" 2>/dev/null || true
-      pkill -f "target/debug/asstd" 2>/dev/null || true
-      pkill -f "^/usr/bin/python3 $REPO/scripts/(sni|notify|steno)-host.py( |$)" 2>/dev/null || true
-      pkill -f "$RADICALE/config" 2>/dev/null || true
+      # Every instance, each through its own bus, then the strays, and
+      # Radicale, which they share, by its port.
+      for instance in "$(dirname "$RADICALE")"/*/; do
+        (DEV="${instance%/}" && stop_instance && stop_sways "$DEV" && rm -f "$DEV/bus")
+      done
+      stop_strays
+      stop_pid "$(ss -ltnpH 'sport = :5232' | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | head -1)" python
     fi
     rm -f "$DEV/bus"
     ;;
