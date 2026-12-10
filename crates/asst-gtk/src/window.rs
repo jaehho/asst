@@ -162,9 +162,6 @@ pub enum Msg {
     Complete(String),
     Reopen(String),
     Edit(String, Box<Change>),
-    /// A schedule picked for a task: the change it makes to the task as
-    /// the window holds it now, if any.
-    Schedule(String, crate::pickers::Schedule),
     EditMany(Vec<(String, Change)>),
     /// New custom-order numbers after a drag.
     Reorder(Vec<(String, i64)>),
@@ -175,11 +172,12 @@ pub enum Msg {
     Duplicate(String),
     Copy(String),
     Move(String, String),
-    /// Open a picker from the menu of the task with this UID, from the task
-    /// as it is now, on its row (the menu's anchor, or the row that shows it
-    /// by then) at a point.
+    /// Open a picker from the menu of the task with this href, or this
+    /// UID once a move has changed its href, from the task as it is now, on
+    /// its row (the menu's anchor, or the row that shows it by then) at a
+    /// point.
     Pick(
-        String,
+        (String, String),
         crate::row::Picker,
         glib::SendWeakRef<gtk::Widget>,
         gdk::Rectangle,
@@ -1446,16 +1444,8 @@ impl Component for Window {
                     )
                 });
             }
-            Msg::Schedule(href, s) => {
-                if let Some(c) = self
-                    .find(&href)
-                    .and_then(|t| crate::row::schedule_change(t, &s))
-                {
-                    tx.emit(Msg::Edit(href, Box::new(c)));
-                }
-            }
-            Msg::Pick(uid, kind, anchor, at) => {
-                if let Some(t) = self.find_uid(&uid) {
+            Msg::Pick((href, uid), kind, anchor, at) => {
+                if let Some(t) = self.find(&href).or_else(|| self.find_uid(&uid)) {
                     let lists = self.view_pickable();
                     crate::row::show_picker(
                         kind,

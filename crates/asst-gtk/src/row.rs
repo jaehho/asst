@@ -99,11 +99,16 @@ fn origin_caption(
 
 /// The change a schedule picker's answer makes, or none.
 pub fn schedule_change(before: &TaskView, s: &Schedule) -> Option<Change> {
+    schedule_step(&Schedule::of(&before.task), s)
+}
+
+/// The fields `s` changes from `before`, or none.
+fn schedule_step(before: &Schedule, s: &Schedule) -> Option<Change> {
     let mut c = Change::default();
-    if s.due != before.task.due {
+    if s.due != before.due {
         c.due = Some(s.due.clone());
     }
-    if s.rrule != before.task.rrule {
+    if s.rrule != before.rrule {
         c.rrule = Some(s.rrule.clone());
     }
     (c != Change::default()).then_some(c)
@@ -394,7 +399,8 @@ pub fn show_at(p: &gtk::Popover, parent: &impl IsA<gtk::Widget>, at: gdk::Rectan
 /// A picker chosen from a task's menu. The window builds it from the task
 /// as it holds it once the menu has closed, not as the menu saw it: a sync
 /// or another client can change the task while the menu is open, and a move
-/// to another list gives it a new href (#41).
+/// to another list gives it a new href, so the window looks for the UID
+/// when the href is gone (#41).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Picker {
     Date,
@@ -402,9 +408,11 @@ pub enum Picker {
 }
 
 /// Pop up picker `kind` for task `t` on its row in `window`: `anchor`,
-/// the row its menu hung from, if it is still there. The date picker's
-/// answer goes to the window as a schedule, to be weighed against the task
-/// as it is when the answer comes (`Msg::Schedule`).
+/// the row its menu hung from, if it is still there. Each answer of the
+/// date picker sends only what it changed from the one before, starting
+/// from the task as the picker opened: another client may change the task
+/// while the picker is open, and a field the person did not touch keeps
+/// that change.
 #[allow(clippy::too_many_arguments)]
 pub fn show_picker(
     kind: Picker,
@@ -420,6 +428,7 @@ pub fn show_picker(
     let picker = match kind {
         Picker::Date => {
             let (tx, h) = (tx.clone(), h.clone());
+            let shown = RefCell::new(Schedule::of(&t.task));
             pickers::date_popover(
                 Schedule::of(&t.task),
                 DateOpts {
@@ -427,7 +436,11 @@ pub fn show_picker(
                     full: true,
                     clear: false,
                 },
-                move |s| tx.emit(Msg::Schedule(h.clone(), s)),
+                move |s| {
+                    if let Some(c) = schedule_step(&shown.replace(s.clone()), &s) {
+                        tx.emit(Msg::Edit(h.clone(), Box::new(c)));
+                    }
+                },
             )
         }
         Picker::List => {
@@ -556,9 +569,9 @@ pub fn task_menu(
         );
     }
     let pick = |kind| {
-        let (send, uid) = (send.clone(), t.task.uid.clone());
+        let (send, task) = (send.clone(), (href.clone(), t.task.uid.clone()));
         let anchor = glib::SendWeakRef::from(anchor.downgrade());
-        move || send(Msg::Pick(uid.clone(), kind, anchor.clone(), at))
+        move || send(Msg::Pick(task.clone(), kind, anchor.clone(), at))
     };
     items.push(
         Item::new(Some("month-symbolic"), "Pick a date…")
@@ -706,6 +719,27 @@ pub fn meeting_item(session: String, tx: &Tx) -> gtk::Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picker_answer_sends_only_what_it_changed() {
+        let day = |d| asst_core::time::When::Date {
+            date: chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap(),
+        };
+        let shown = Schedule {
+            due: Some(day(14)),
+            rrule: None,
+        };
+        let moved = Schedule {
+            due: Some(day(16)),
+            rrule: None,
+        };
+        // A repeat another client set while the picker was open is not in
+        // the change, so it stays (#41).
+        let c = schedule_step(&shown, &moved).expect("the date changed");
+        assert_eq!(c.due, Some(Some(day(16))));
+        assert_eq!(c.rrule, None);
+        assert_eq!(schedule_step(&moved, &moved), None);
+    }
 
     fn text(origin: &str, issue: Option<u32>) -> Option<String> {
         origin_caption(origin, issue, None).map(|(text, _)| text)
