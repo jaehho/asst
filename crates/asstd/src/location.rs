@@ -366,7 +366,8 @@ async fn one_round(
                         NO_POSITION.to_string()
                     }
                 };
-                log::info!("geoclue: silent; {}", geoclue_state().await);
+                let heard = if finest_coarse.is_some() { "only coarse fixes" } else { "silent" };
+                log::info!("geoclue: {heard}; {}", geoclue_state().await);
                 unavailable(daemon, session, why).await;
                 continue;
             }
