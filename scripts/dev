@@ -212,10 +212,10 @@ put_event() {
 }
 
 # Files older harness versions left in the instance dir. The live set is
-# the bus file, the logs, session.conf and the sway's files, plus config/
+# the bus file, asstd.pid, the logs, session.conf and the sway's files, plus config/
 # state/ data/ run/.
 clear_stale() {
-  local keep='^(bus|asstd\.log|window\.log|notify\.log|tray\.log|steno\.log|session\.log|session\.conf|sway\.conf|sway\.log|sway\.pid|wayland|dump\.json|texts\.json|up\.lock|bin|config|state|data|run)$'
+  local keep='^(bus|asstd\.pid|asstd\.log|window\.log|notify\.log|tray\.log|steno\.log|session\.log|session\.conf|sway\.conf|sway\.log|sway\.pid|wayland|dump\.json|texts\.json|up\.lock|bin|config|state|data|run)$'
   local f base
   for f in "$DEV"/* "$DEV"/.*; do
     [ -e "$f" ] || continue
@@ -328,8 +328,26 @@ bus_pid() {
 stop_pid() {
   local pid="$1" _
   [ -n "$pid" ] && [ "$(ps -o comm= -p "$pid" 2> /dev/null)" = "$2" ] || return 0
+  # The same names belong to the installed asst on the session bus, and
+  # python3 to anything: only a debug build or a stand-in of this repo's
+  # is ever stopped, whichever bus or file named it.
+  case "$2" in
+    asstd | asst-gtk)
+      case "$(readlink "/proc/$pid/exe")" in
+        */target/debug/"$2" | */target/debug/"$2 (deleted)") ;;
+        *) return 0 ;;
+      esac
+      ;;
+    python3)
+      case "$(tr '\0' '\n' < "/proc/$pid/cmdline" 2> /dev/null | sed -n 2p)" in
+        */scripts/notify-host.py | */scripts/sni-host.py | */scripts/steno-host.py) ;;
+        *) return 0 ;;
+      esac
+      ;;
+  esac
   kill "$pid" 2> /dev/null || return 0
   for _ in $(seq 40); do kill -0 "$pid" 2> /dev/null || return 0; sleep 0.1; done
+  kill -KILL "$pid" 2> /dev/null || true
 }
 
 # Ends the process owning NAME on this instance's bus, if it is a COMM.
@@ -347,6 +365,14 @@ stop_instance() {
   stop_on_bus org.kde.StatusNotifierWatcher python3
   stop_on_bus org.freedesktop.Notifications python3
   stop_on_bus dev.jaeho.Asst.Daemon asstd
+  # An asstd that outlived its bus, which no bus names: by the pid inside
+  # recorded, if it still runs on this instance's state.
+  local pid
+  pid="$(cat "$DEV/asstd.pid" 2> /dev/null || true)"
+  if [ -n "$pid" ] && tr '\0' '\n' < "/proc/$pid/environ" 2> /dev/null | grep -qx "XDG_STATE_HOME=$DEV/state"; then
+    stop_pid "$pid" asstd
+  fi
+  rm -f "$DEV/asstd.pid"
 }
 
 # Debug binaries still running after their bus went, which no bus can
@@ -452,16 +478,19 @@ wtype_mod() {
 
 # The part that runs inside dbus-run-session.
 inside() {
-  echo "$DBUS_SESSION_BUS_ADDRESS" > "$DEV/bus"
+  # Checked before the address is written down: down and up stop what the
+  # bus in $DEV/bus names, which on the session bus is the installed asst.
   if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
       --method org.freedesktop.DBus.ListActivatableNames | grep -Eq "'dev\.jaeho\.Asst(\.Daemon)?'"; then
     echo "refusing: this bus can start the installed asst" >&2
     exit 1
   fi
+  echo "$DBUS_SESSION_BUS_ADDRESS" > "$DEV/bus"
   /usr/bin/python3 "$REPO/scripts/notify-host.py" > "$DEV/notify.log" 2>&1 &
   for _ in $(seq 40); do has_name org.freedesktop.Notifications && break; sleep 0.1; done
   export XDG_CONFIG_HOME="$DEV/config" XDG_STATE_HOME="$DEV/state" ASST_PASSWORD=x ASST_DEVEL=1
   "$BIN/asstd" > "$DEV/asstd.log" 2>&1 &
+  echo $! > "$DEV/asstd.pid"
   wait
 }
 
