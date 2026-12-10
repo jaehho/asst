@@ -47,7 +47,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-DEV="${ASST_DEV:-${XDG_CACHE_HOME:-$HOME/.cache}/asst-dev/${ASST_DEV_NAME:-gui}}"
+# Spelled one way, since the sway is found by the path in its command line.
+DEV="$(realpath -m "${ASST_DEV:-${XDG_CACHE_HOME:-$HOME/.cache}/asst-dev/${ASST_DEV_NAME:-gui}}")"
 RADICALE="${XDG_CACHE_HOME:-$HOME/.cache}/asst-dev/radicale"
 BIN="$REPO/target/debug"
 # Mesa's EGL vendor alone, for the sway and everything in it: with NVIDIA's
@@ -225,13 +226,21 @@ clear_stale() {
   done
 }
 
-on_bus() {
+# This instance's bus, with its dev asstd, in the environment.
+bus_env() {
   [ -f "$DEV/bus" ] || { echo "not up; run scripts/dev up" >&2; exit 1; }
   export DBUS_SESSION_BUS_ADDRESS
   DBUS_SESSION_BUS_ADDRESS="$(cat "$DEV/bus")"
   unset DBUS_SESSION_BUS_PID
   export XDG_CONFIG_HOME="$DEV/config" XDG_STATE_HOME="$DEV/state"
   has_name dev.jaeho.Asst.Daemon || { echo "the dev asstd is not on the private bus" >&2; exit 1; }
+}
+
+# On the private bus, with no window from outside the private sway on it:
+# every command that can reach the window comes through here.
+on_bus() {
+  bus_env
+  stop_stray_window
 }
 
 # On the private bus and in the private sway, on Mesa. DISPLAY goes too,
@@ -277,15 +286,23 @@ stop_sways() {
 stop_stray_window() {
   local pid
   pid="$(bus_pid dev.jaeho.Asst.Devel)"
-  [ -n "$pid" ] || return 0
-  [ "$(tr '\0' '\n' < "/proc/$pid/environ" 2> /dev/null | sed -n 's/^WAYLAND_DISPLAY=//p')" = "$(cat "$DEV/wayland" 2> /dev/null)" ] && return 0
-  echo "scripts/dev: stopped the dev window (pid $pid): it was not in this instance's sway" >&2
-  stop_on_bus dev.jaeho.Asst.Devel asst-gtk
+  if [ -z "$pid" ] || in_sway "$pid"; then return 0; fi
+  echo "scripts/dev: stopping the dev window (pid $pid): it is not in this instance's sway" >&2
+  stop_pid "$pid" asst-gtk
+  pid="$(bus_pid dev.jaeho.Asst.Devel)"
+  if [ -n "$pid" ] && ! in_sway "$pid"; then
+    echo "scripts/dev: the dev window (pid $pid) outside this instance's sway did not stop; stop it and try again" >&2
+    exit 1
+  fi
+}
+
+# Whether process $1 draws in this instance's sway.
+in_sway() {
+  [ "$(tr '\0' '\n' 2> /dev/null < "/proc/$1/environ" | sed -n 's/^WAYLAND_DISPLAY=//p')" = "$(cat "$DEV/wayland" 2> /dev/null)" ]
 }
 
 action() {
   on_bus
-  stop_stray_window
   has_name dev.jaeho.Asst.Devel || { echo "no window on this instance's bus; run scripts/dev window" >&2; exit 1; }
   gdbus call --session --dest dev.jaeho.Asst.Devel --object-path /dev/jaeho/Asst/Devel \
     --method org.gtk.Actions.Activate "$1" "[<'${2//\'/\\\'}'>]" "{}" > /dev/null
@@ -442,8 +459,8 @@ case "${1:-}" in
 Name=dev.jaeho.Asst.Devel
 Exec=/usr/bin/env -u XDG_DATA_HOME -u DISPLAY -u WAYLAND_SOCKET WAYLAND_DISPLAY=$(cat "$DEV/wayland") __EGL_VENDOR_LIBRARY_FILENAMES=$MESA_EGL XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_HOME=$DEV/config XDG_STATE_HOME=$DEV/state PATH=$DEV/bin:$PATH ASST_DEVEL=1 ASST_NO_AUTOHIDE=1 GTK_A11Y=none GDK_DEBUG=no-portals $BIN/asst-gtk --gapplication-service
 SERVICE
-    if [ -f "$DEV/bus" ] && (on_bus) 2>/dev/null; then
-      (on_bus && stop_stray_window)
+    if [ -f "$DEV/bus" ] && (bus_env) 2>/dev/null; then
+      (on_bus)
       exit 0
     fi
     radicale_up
@@ -488,7 +505,7 @@ CONF
     (setsid nohup dbus-run-session --config-file="$DEV/session.conf" \
       -- "$0" inside > "$DEV/session.log" 2>&1 9>&- &)
     for _ in $(seq 50); do
-      if [ -f "$DEV/bus" ] && (on_bus) 2>/dev/null; then echo "up: $DEV"; exit 0; fi
+      if [ -f "$DEV/bus" ] && (bus_env) 2>/dev/null; then echo "up: $DEV"; exit 0; fi
       sleep 0.2
     done
     echo "did not come up; see $DEV/session.log and $DEV/asstd.log" >&2
