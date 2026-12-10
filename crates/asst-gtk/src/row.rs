@@ -394,6 +394,27 @@ pub fn show_at(p: &gtk::Popover, parent: &impl IsA<gtk::Widget>, at: gdk::Rectan
     p.popup();
 }
 
+/// Pop up a picker chosen from task `href`'s menu, on the task's row, once
+/// the menu has closed. A change that arrived while the menu was open
+/// rebuilds the rows as soon as it closes, and a popover on a row that has
+/// left the window crashes GTK (#38). So the picker opens on the row that
+/// shows the task by then, and not at all when none does.
+fn show_on_row(picker: gtk::Popover, row: &gtk::Widget, href: &str, at: gdk::Rectangle) {
+    let window = row.root().map(|r| r.upcast::<gtk::Widget>().downgrade());
+    let (row, href) = (row.clone(), href.to_string());
+    glib::idle_add_local_once(move || {
+        let row = Some(row).filter(|r| r.root().is_some()).or_else(|| {
+            let window = window?.upgrade()?;
+            ui::descendant(&window, |w| {
+                w.is::<gtk::ListBoxRow>() && w.widget_name() == href
+            })
+        });
+        if let Some(row) = row {
+            show_at(&picker, &row, at);
+        }
+    });
+}
+
 /// The task menu: complete, dates, priority, move, duplicate, delete.
 pub fn task_menu(
     t: &TaskView,
@@ -495,8 +516,7 @@ pub fn task_menu(
                             }
                         },
                     );
-                    let anchor = anchor.clone();
-                    glib::idle_add_local_once(move || show_at(&picker, &anchor, at));
+                    show_on_row(picker, &anchor, &t2.href, at);
                 })
                 .upcast(),
         );
@@ -562,15 +582,16 @@ pub fn task_menu(
                         Rc::new(move |name| tx.emit(Msg::MakeList(name, Then::Move(h.clone()))))
                             as crate::addcard::MakeList
                     };
-                    let (tx, h) = (tx.clone(), h.clone());
                     let picker = pickers::list_popover_with(
                         &lists,
                         Some(&list),
-                        move |to| tx.emit(Msg::Move(h.clone(), to)),
+                        {
+                            let (tx, h) = (tx.clone(), h.clone());
+                            move |to| tx.emit(Msg::Move(h.clone(), to))
+                        },
                         Some(make),
                     );
-                    let anchor = anchor.clone();
-                    glib::idle_add_local_once(move || show_at(&picker, &anchor, at));
+                    show_on_row(picker, &anchor, &h, at);
                 })
                 .upcast(),
         );
