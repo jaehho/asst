@@ -50,6 +50,10 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DEV="${ASST_DEV:-${XDG_CACHE_HOME:-$HOME/.cache}/asst-dev/${ASST_DEV_NAME:-gui}}"
 RADICALE="${XDG_CACHE_HOME:-$HOME/.cache}/asst-dev/radicale"
 BIN="$REPO/target/debug"
+# Mesa's EGL vendor alone, for the sway and everything in it: with NVIDIA's
+# loaded too, each GL client holds /dev/nvidia* open and keeps that GPU
+# awake (#40).
+MESA_EGL=/usr/share/glvnd/egl_vendor.d/50_mesa.json
 
 has_name() {
   gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
@@ -230,13 +234,13 @@ on_bus() {
   has_name dev.jaeho.Asst.Daemon || { echo "the dev asstd is not on the private bus" >&2; exit 1; }
 }
 
-# On the private bus and in the private sway. DISPLAY goes too, so GTK
+# On the private bus and in the private sway, on Mesa. DISPLAY goes too, so GTK
 # cannot fall back to the session's X server.
 on_sway() {
   on_bus
   local sock
   sway_alive || { echo "the private sway is gone; run scripts/dev up" >&2; exit 1; }
-  export WAYLAND_DISPLAY
+  export WAYLAND_DISPLAY __EGL_VENDOR_LIBRARY_FILENAMES="$MESA_EGL"
   WAYLAND_DISPLAY="$(cat "$DEV/wayland")"
   unset DISPLAY WAYLAND_SOCKET
 }
@@ -342,12 +346,10 @@ xwayland disable
 CONF
   local node
   node="$(render_node)"
-  # Mesa's EGL only: with NVIDIA's vendor loaded too, sway holds
-  # /dev/nvidia0 open and keeps that GPU awake while it runs.
   (setsid sh -c 'echo $$ > "$0"; exec "$@"' "$DEV/sway.pid" \
     env -i PATH=/usr/bin HOME="$DEV" XDG_RUNTIME_DIR="$DEV/run" \
     WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 ${node:+WLR_RENDER_DRM_DEVICE="$node"} \
-    __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
+    __EGL_VENDOR_LIBRARY_FILENAMES="$MESA_EGL" \
     sway -c "$DEV/sway.conf" > "$DEV/sway.log" 2>&1 9>&- &)
   # Up once its control socket is there too: sway makes the display
   # socket first and quits if the control socket's path is too long
@@ -419,7 +421,7 @@ case "${1:-}" in
     cat > "$DEV/data/dbus-1/services/dev.jaeho.Asst.Devel.service" <<SERVICE
 [D-BUS Service]
 Name=dev.jaeho.Asst.Devel
-Exec=/usr/bin/env -u XDG_DATA_HOME -u DISPLAY -u WAYLAND_SOCKET WAYLAND_DISPLAY=$(cat "$DEV/wayland") XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_HOME=$DEV/config XDG_STATE_HOME=$DEV/state PATH=$DEV/bin:$PATH ASST_DEVEL=1 ASST_NO_AUTOHIDE=1 GTK_A11Y=none GDK_DEBUG=no-portals $BIN/asst-gtk --gapplication-service
+Exec=/usr/bin/env -u XDG_DATA_HOME -u DISPLAY -u WAYLAND_SOCKET WAYLAND_DISPLAY=$(cat "$DEV/wayland") __EGL_VENDOR_LIBRARY_FILENAMES=$MESA_EGL XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_HOME=$DEV/config XDG_STATE_HOME=$DEV/state PATH=$DEV/bin:$PATH ASST_DEVEL=1 ASST_NO_AUTOHIDE=1 GTK_A11Y=none GDK_DEBUG=no-portals $BIN/asst-gtk --gapplication-service
 SERVICE
     if [ -f "$DEV/bus" ] && (on_bus) 2>/dev/null; then
       (on_bus && stop_stray_window)
