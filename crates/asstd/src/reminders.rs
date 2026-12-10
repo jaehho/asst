@@ -186,7 +186,7 @@ pub async fn run(daemon: Arc<Daemon>, conn: zbus::Connection) {
             .clamp(Duration::from_millis(200), Duration::from_secs(60));
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
-            _ = daemon.wake_reminders.notified() => {}
+            _ = daemon.reminders_woken() => {}
         }
     }
 }
