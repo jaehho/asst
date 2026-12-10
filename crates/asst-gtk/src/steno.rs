@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, gio, glib};
-use zbus::DBusError;
 
 pub const APP_ID: &str = "dev.jaeho.Steno";
 /// The command that is steno on this machine.
@@ -49,16 +48,10 @@ pub async fn open(session: &str, token: Option<String>) -> Result<(), String> {
     match tokio::time::timeout(WAIT, call).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) if not_running(&e) => Err("Steno is not running".into()),
-        Ok(Err(e)) => {
-            let why = match &e {
-                zbus::Error::MethodError(_, Some(text), _) => text.clone(),
-                zbus::Error::FDO(fdo) => fdo
-                    .description()
-                    .map_or_else(|| fdo.to_string(), str::to_owned),
-                other => other.to_string(),
-            };
-            Err(format!("Steno did not open the meeting: {why}"))
-        }
+        Ok(Err(e)) => Err(format!(
+            "Steno did not open the meeting: {}",
+            asst_core::api::reply_text(&e).unwrap_or_else(|| e.to_string())
+        )),
         Err(_) => Err("Steno did not answer".into()),
     }
 }

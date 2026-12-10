@@ -343,19 +343,13 @@ async fn main() -> ExitCode {
 
 /// D-Bus errors read `org.freedesktop.DBus.Error.Failed: …`; keep the message.
 fn message(e: &anyhow::Error) -> String {
-    if let Some(zbus::Error::MethodError(_, Some(text), _)) = e.downcast_ref::<zbus::Error>() {
-        return text.clone();
+    match e.downcast_ref::<zbus::Error>() {
+        Some(zbus::Error::FDO(fdo)) if matches!(**fdo, zbus::fdo::Error::ServiceUnknown(_)) => {
+            "asstd is not running (systemctl --user start asstd)".into()
+        }
+        Some(z) => asst_core::api::reply_text(z).unwrap_or_else(|| format!("{e:#}")),
+        None => format!("{e:#}"),
     }
-    if let Some(zbus::Error::FDO(fdo)) = e.downcast_ref::<zbus::Error>() {
-        return match fdo.as_ref() {
-            zbus::fdo::Error::ServiceUnknown(_) => {
-                "asstd is not running (systemctl --user start asstd)".into()
-            }
-            zbus::fdo::Error::Failed(m) | zbus::fdo::Error::InvalidArgs(m) => m.clone(),
-            other => other.to_string(),
-        };
-    }
-    format!("{e:#}")
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -785,8 +779,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     {
                         "nothing on the bus starts it".to_string()
                     }
-                    zbus::Error::MethodError(_, Some(text), _) => text.clone(),
-                    other => other.to_string(),
+                    other => asst_core::api::reply_text(other).unwrap_or_else(|| other.to_string()),
                 };
                 bail!(
                     "the window didn't open: {why} (is asst-gtk installed, with its D-Bus service file?)"

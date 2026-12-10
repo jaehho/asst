@@ -29,15 +29,10 @@ pub async fn proxy() -> Result<AsstProxy<'static>> {
 /// A D-Bus error as a sentence: the daemon's own message when it sent one.
 pub fn describe(e: &zbus::Error) -> String {
     match e {
-        zbus::Error::MethodError(_, Some(text), _) => text.clone(),
-        zbus::Error::FDO(fdo) => match fdo.as_ref() {
-            zbus::fdo::Error::ServiceUnknown(_) => {
-                "asstd is not running (systemctl --user start asstd)".into()
-            }
-            zbus::fdo::Error::Failed(m) | zbus::fdo::Error::InvalidArgs(m) => m.clone(),
-            other => other.to_string(),
-        },
-        other => other.to_string(),
+        zbus::Error::FDO(fdo) if matches!(**fdo, zbus::fdo::Error::ServiceUnknown(_)) => {
+            "asstd is not running (systemctl --user start asstd)".into()
+        }
+        other => asst_core::api::reply_text(other).unwrap_or_else(|| other.to_string()),
     }
 }
 
