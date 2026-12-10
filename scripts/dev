@@ -47,8 +47,9 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-# Spelled one way, since the sway is found by the path in its command line.
-DEV="$(realpath -m "${ASST_DEV:-${XDG_CACHE_HOME:-$HOME/.cache}/asst-dev/${ASST_DEV_NAME:-gui}}")"
+# Spelled one way, since the sway is found by the path in its command line,
+# with links left as they are: the folder's name is the Radicale user's.
+DEV="$(realpath -ms "${ASST_DEV:-${XDG_CACHE_HOME:-$HOME/.cache}/asst-dev/${ASST_DEV_NAME:-gui}}")"
 RADICALE="${XDG_CACHE_HOME:-$HOME/.cache}/asst-dev/radicale"
 BIN="$REPO/target/debug"
 # Mesa's EGL vendor alone, for the sway and everything in it: with NVIDIA's
@@ -298,7 +299,9 @@ stop_stray_window() {
 
 # Whether process $1 draws in this instance's sway.
 in_sway() {
-  [ "$(tr '\0' '\n' 2> /dev/null < "/proc/$1/environ" | sed -n 's/^WAYLAND_DISPLAY=//p')" = "$(cat "$DEV/wayland" 2> /dev/null)" ]
+  local sock
+  sock="$(cat "$DEV/wayland" 2> /dev/null || true)"
+  [ -n "$sock" ] && [ "$(tr '\0' '\n' 2> /dev/null < "/proc/$1/environ" | sed -n 's/^WAYLAND_DISPLAY=//p')" = "$sock" ]
 }
 
 action() {
