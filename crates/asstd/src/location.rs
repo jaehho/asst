@@ -49,8 +49,6 @@ trait Client {
     fn set_desktop_id(&self, id: String) -> zbus::Result<()>;
     #[zbus(property)]
     fn set_requested_accuracy_level(&self, level: u32) -> zbus::Result<()>;
-    #[zbus(property)]
-    fn set_distance_threshold(&self, metres: u32) -> zbus::Result<()>;
     fn start(&self) -> zbus::Result<()>;
     #[zbus(signal)]
     fn location_updated(&self, old: OwnedObjectPath, new: OwnedObjectPath) -> zbus::Result<()>;
@@ -151,9 +149,14 @@ const NO_POSITION: &str = "This computer has no way to tell where it is (GeoClue
 /// What the status says when every fix is coarser than every reminder's
 /// radius, as one from the IP address is.
 fn too_coarse(accuracy: f64) -> String {
+    let within = if accuracy >= 1000.0 {
+        format!("{:.0} km", accuracy / 1000.0)
+    } else {
+        format!("{accuracy:.0} m")
+    };
     format!(
-        "This computer knows where it is only to within {accuracy:.0} m, too \
-         coarse for its location reminders, so they can't ring here."
+        "This computer knows where it is only to within {within}, too coarse \
+         for its location reminders; they ring once it has a finer position."
     )
 }
 
@@ -304,10 +307,9 @@ async fn one_round(
             .set_requested_accuracy_level(REQUESTED_ACCURACY)
             .await
             .map_err(|e| e.to_string())?;
-        client
-            .set_distance_threshold(25)
-            .await
-            .map_err(|e| e.to_string())?;
+        // No distance threshold: GeoClue drops a fix that lands within it
+        // of the last one whatever its accuracy, so a finer fix close by
+        // would never come (#43).
         let updates = client
             .receive_location_updated()
             .await
@@ -469,17 +471,20 @@ fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, fix: &Fix) -
     let mut used = false;
     for row in daemon.store().with_location_alarms().unwrap_or_default() {
         for a in &row.task.location_alarms {
-            if !fine_enough(fix.accuracy, a.radius) {
-                continue;
-            }
-            used = true;
-            let key = alarm_key(a);
-            if metres(fix.lat, fix.lon, a.lat, a.lon) > f64::from(a.radius) {
-                guard.remove(&(row.href.clone(), key));
-                continue;
-            }
-            if !guard.insert((row.href.clone(), key)) {
-                continue; // already inside: seen
+            used |= fine_enough(fix.accuracy, a.radius);
+            let key = (row.href.clone(), alarm_key(a));
+            match reading(
+                metres(fix.lat, fix.lon, a.lat, a.lon),
+                fix.accuracy,
+                a.radius,
+            ) {
+                Reading::Outside => {
+                    guard.remove(&key);
+                    continue;
+                }
+                Reading::Unsure => continue,
+                Reading::Inside if !guard.insert(key) => continue, // already inside: seen
+                Reading::Inside => {}
             }
             let (conn, href, title) = (conn.clone(), row.href.clone(), a.title.clone());
             let summary = row.task.summary.clone();
@@ -491,6 +496,29 @@ fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, fix: &Fix) -
         }
     }
     used
+}
+
+/// What a fix says about one alarm.
+#[derive(Debug, PartialEq, Eq)]
+enum Reading {
+    Inside,
+    Outside,
+    Unsure,
+}
+
+/// What a fix `accuracy` metres wide, `distance` metres from an alarm's
+/// centre, says about a radius of `radius` metres: inside only when the fix
+/// is as fine as the radius, outside only when even its near edge is beyond
+/// it, so a fix wandering over the edge neither rings again nor re-arms.
+fn reading(distance: f64, accuracy: f64, radius: u32) -> Reading {
+    let radius_m = f64::from(radius);
+    if distance > radius_m + accuracy {
+        Reading::Outside
+    } else if fine_enough(accuracy, radius) && distance <= radius_m {
+        Reading::Inside
+    } else {
+        Reading::Unsure
+    }
 }
 
 /// Whether a fix that may be `accuracy` metres off can tell if it is
@@ -562,6 +590,18 @@ mod tests {
         // GeoClue's IP source, at city level.
         assert!(!fine_enough(25_000.0, 100));
         assert!(!fine_enough(f64::NAN, 100));
+    }
+
+    #[test]
+    fn only_a_fix_clearly_outside_re_arms_and_only_a_fine_one_rings() {
+        assert_eq!(reading(40.0, 20.0, 100), Reading::Inside);
+        // Over the edge by less than the fix's width: could be either.
+        assert_eq!(reading(105.0, 20.0, 100), Reading::Unsure);
+        assert_eq!(reading(130.0, 20.0, 100), Reading::Outside);
+        // A fix from the IP address: unsure near, outside far away.
+        assert_eq!(reading(0.0, 25_000.0, 100), Reading::Unsure);
+        assert_eq!(reading(100_000.0, 25_000.0, 100), Reading::Outside);
+        assert_eq!(reading(0.0, f64::NAN, 100), Reading::Unsure);
     }
 
     #[test]
