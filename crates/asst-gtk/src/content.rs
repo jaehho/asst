@@ -376,8 +376,6 @@ fn section(
                 select_mode: o.select_mode,
                 selecting: o.fresh.selecting,
                 selected: o.selected.contains(&t.href),
-                lists: o.lists,
-                sunday_first: o.sunday_first,
                 on_drop: on_drop.clone(),
             },
             tx,

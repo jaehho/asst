@@ -33,7 +33,7 @@ pub fn dragging() -> Option<String> {
     DRAGGING.with(|d| d.borrow().clone())
 }
 
-pub struct RowOpts<'a> {
+pub struct RowOpts {
     pub now: DateTime<Tz>,
     pub show_list: bool,
     /// A narrow column: the title keeps the room, and the origin and list
@@ -48,8 +48,6 @@ pub struct RowOpts<'a> {
     /// Select mode just began: the box slides in.
     pub selecting: bool,
     pub selected: bool,
-    pub lists: &'a [ListView],
-    pub sunday_first: bool,
     /// In a list shown in custom order: a task dropped on this row moves to
     /// just before it, or after it when dropped on its lower half.
     pub on_drop: Option<Dropped>,
@@ -101,11 +99,16 @@ fn origin_caption(
 
 /// The change a schedule picker's answer makes, or none.
 pub fn schedule_change(before: &TaskView, s: &Schedule) -> Option<Change> {
+    schedule_step(&Schedule::of(&before.task), s)
+}
+
+/// The fields `s` changes from `before`, or none.
+fn schedule_step(before: &Schedule, s: &Schedule) -> Option<Change> {
     let mut c = Change::default();
-    if s.due != before.task.due {
+    if s.due != before.due {
         c.due = Some(s.due.clone());
     }
-    if s.rrule != before.task.rrule {
+    if s.rrule != before.rrule {
         c.rrule = Some(s.rrule.clone());
     }
     (c != Change::default()).then_some(c)
@@ -284,14 +287,13 @@ pub fn task_row(t: &TaskView, o: &RowOpts, tx: &Tx) -> gtk::ListBoxRow {
     {
         let tx = tx.clone();
         let t = t.clone();
-        let lists = o.lists.to_vec();
-        let (now, sunday_first) = (o.now, o.sunday_first);
+        let now = o.now;
         let row_weak = row.downgrade();
         menu_click.connect_pressed(move |g, _, x, y| {
             g.set_state(gtk::EventSequenceState::Claimed);
             if let Some(row) = row_weak.upgrade() {
                 let at = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
-                let menu = task_menu(&t, &lists, now, sunday_first, row.upcast_ref(), at, &tx);
+                let menu = task_menu(&t, now, row.upcast_ref(), at, &tx);
                 show_at(&menu, &row, at);
             }
         });
@@ -394,20 +396,90 @@ pub fn show_at(p: &gtk::Popover, parent: &impl IsA<gtk::Widget>, at: gdk::Rectan
     p.popup();
 }
 
+/// A picker chosen from a task's menu. The window builds it from the task
+/// as it holds it once the menu has closed, not as the menu saw it: a sync
+/// or another client can change the task while the menu is open, and a move
+/// to another list gives it a new href, so the window looks for the UID
+/// when the href is gone (#41).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picker {
+    Date,
+    List,
+}
+
+/// Pop up picker `kind` for task `t` on its row in `window`: `anchor`,
+/// the row its menu hung from, if it is still there. Each answer of the
+/// date picker sends only what it changed from the one before, starting
+/// from the task as the picker opened: another client may change the task
+/// while the picker is open, and a field the person did not touch keeps
+/// that change.
+#[allow(clippy::too_many_arguments)]
+pub fn show_picker(
+    kind: Picker,
+    t: &TaskView,
+    lists: &[ListView],
+    sunday_first: bool,
+    window: &gtk::Widget,
+    anchor: Option<gtk::Widget>,
+    at: gdk::Rectangle,
+    tx: &Tx,
+) {
+    let h = t.href.clone();
+    let picker = match kind {
+        Picker::Date => {
+            let (tx, h) = (tx.clone(), h.clone());
+            let shown = RefCell::new(Schedule::of(&t.task));
+            pickers::date_popover(
+                Schedule::of(&t.task),
+                DateOpts {
+                    sunday_first,
+                    full: true,
+                    clear: false,
+                },
+                move |s| {
+                    if let Some(c) = schedule_step(&shown.replace(s.clone()), &s) {
+                        tx.emit(Msg::Edit(h.clone(), Box::new(c)));
+                    }
+                },
+            )
+        }
+        Picker::List => {
+            let make = {
+                let (tx, h) = (tx.clone(), h.clone());
+                Rc::new(move |name| tx.emit(Msg::MakeList(name, Then::Move(h.clone()))))
+                    as crate::addcard::MakeList
+            };
+            let (tx, h) = (tx.clone(), h.clone());
+            pickers::list_popover_with(
+                lists,
+                Some(&t.list),
+                move |to| tx.emit(Msg::Move(h.clone(), to)),
+                Some(make),
+            )
+        }
+    };
+    show_on_row(picker, window, anchor, &h, at);
+}
+
 /// Pop up a picker chosen from task `href`'s menu, on the task's row, once
 /// the menu has closed. A change held back while the menu was open can
 /// rebuild the rows before then, and a popover on a row that has left the
 /// window crashes GTK (#38); a row folding away (`motion::fold`) leaves
 /// soon after. So the picker opens on the row that shows the task by then,
 /// and not at all when none does.
-fn show_on_row(picker: gtk::Popover, row: &gtk::Widget, href: &str, at: gdk::Rectangle) {
-    let window = row.root().map(|r| r.upcast::<gtk::Widget>().downgrade());
-    let (row, href) = (row.clone(), href.to_string());
+fn show_on_row(
+    picker: gtk::Popover,
+    window: &gtk::Widget,
+    row: Option<gtk::Widget>,
+    href: &str,
+    at: gdk::Rectangle,
+) {
+    let (window, href) = (window.downgrade(), href.to_string());
     glib::idle_add_local_once(move || {
         // A folding row is still in the window, but no longer takes clicks.
         let staying = |r: &gtk::Widget| r.root().is_some() && r.can_target();
-        let row = Some(row).filter(staying).or_else(|| {
-            let window = window?.upgrade()?;
+        let row = row.filter(staying).or_else(|| {
+            let window = window.upgrade()?;
             ui::descendant(&window, |w| {
                 w.is::<gtk::ListBoxRow>() && w.widget_name() == href && staying(w)
             })
@@ -421,9 +493,7 @@ fn show_on_row(picker: gtk::Popover, row: &gtk::Widget, href: &str, at: gdk::Rec
 /// The task menu: complete, dates, priority, move, duplicate, delete.
 pub fn task_menu(
     t: &TaskView,
-    lists: &[ListView],
     now: DateTime<Tz>,
-    sunday_first: bool,
     anchor: &gtk::Widget,
     at: gdk::Rectangle,
     tx: &Tx,
@@ -498,32 +568,16 @@ pub fn task_menu(
                 .upcast(),
         );
     }
-    {
-        let tx = tx.clone();
-        let t2 = t.clone();
-        let anchor = anchor.clone();
-        items.push(
-            Item::new(Some("month-symbolic"), "Pick a date…")
-                .build(move || {
-                    let (tx, t3) = (tx.clone(), t2.clone());
-                    let picker = pickers::date_popover(
-                        Schedule::of(&t2.task),
-                        DateOpts {
-                            sunday_first,
-                            full: true,
-                            clear: false,
-                        },
-                        move |s| {
-                            if let Some(c) = schedule_change(&t3, &s) {
-                                tx.emit(Msg::Edit(t3.href.clone(), Box::new(c)));
-                            }
-                        },
-                    );
-                    show_on_row(picker, &anchor, &t2.href, at);
-                })
-                .upcast(),
-        );
-    }
+    let pick = |kind| {
+        let (send, task) = (send.clone(), (href.clone(), t.task.uid.clone()));
+        let anchor = glib::SendWeakRef::from(anchor.downgrade());
+        move || send(Msg::Pick(task.clone(), kind, anchor.clone(), at))
+    };
+    items.push(
+        Item::new(Some("month-symbolic"), "Pick a date…")
+            .build(pick(Picker::Date))
+            .upcast(),
+    );
     if t.task.due.is_some() {
         let (send, h) = (send.clone(), href.clone());
         items.push(
@@ -573,32 +627,11 @@ pub fn task_menu(
     items.push(flags.upcast());
     items.push(ui::separator());
 
-    {
-        let tx = tx.clone();
-        let lists = lists.to_vec();
-        let (anchor, h, list) = (anchor.clone(), href.clone(), t.list.clone());
-        items.push(
-            Item::new(Some("arrow3-right-symbolic"), "Move to…")
-                .build(move || {
-                    let make = {
-                        let (tx, h) = (tx.clone(), h.clone());
-                        Rc::new(move |name| tx.emit(Msg::MakeList(name, Then::Move(h.clone()))))
-                            as crate::addcard::MakeList
-                    };
-                    let picker = pickers::list_popover_with(
-                        &lists,
-                        Some(&list),
-                        {
-                            let (tx, h) = (tx.clone(), h.clone());
-                            move |to| tx.emit(Msg::Move(h.clone(), to))
-                        },
-                        Some(make),
-                    );
-                    show_on_row(picker, &anchor, &h, at);
-                })
-                .upcast(),
-        );
-    }
+    items.push(
+        Item::new(Some("arrow3-right-symbolic"), "Move to…")
+            .build(pick(Picker::List))
+            .upcast(),
+    );
     // Where the task came from, in the app that has it.
     let elsewhere = items.len();
     if let Some(issue) = &t.issue {
@@ -686,6 +719,27 @@ pub fn meeting_item(session: String, tx: &Tx) -> gtk::Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picker_answer_sends_only_what_it_changed() {
+        let day = |d| asst_core::time::When::Date {
+            date: chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap(),
+        };
+        let shown = Schedule {
+            due: Some(day(14)),
+            rrule: None,
+        };
+        let moved = Schedule {
+            due: Some(day(16)),
+            rrule: None,
+        };
+        // A repeat another client set while the picker was open is not in
+        // the change, so it stays (#41).
+        let c = schedule_step(&shown, &moved).expect("the date changed");
+        assert_eq!(c.due, Some(Some(day(16))));
+        assert_eq!(c.rrule, None);
+        assert_eq!(schedule_step(&moved, &moved), None);
+    }
 
     fn text(origin: &str, issue: Option<u32>) -> Option<String> {
         origin_caption(origin, issue, None).map(|(text, _)| text)
