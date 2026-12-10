@@ -195,6 +195,22 @@ pub fn text_view(placeholder: &str) -> gtk::TextView {
     view
 }
 
+/// The first widget under `root`, itself included, that `want` likes.
+pub fn descendant(root: &gtk::Widget, want: impl Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
+    let mut stack = vec![root.clone()];
+    while let Some(widget) = stack.pop() {
+        if want(&widget) {
+            return Some(widget);
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
+    }
+    None
+}
+
 // -- popovers ---------------------------------------------------------------
 
 thread_local! {

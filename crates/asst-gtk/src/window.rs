@@ -672,18 +672,7 @@ fn dialog_widget(w: &Widgets, want: impl Fn(&gtk::Widget) -> bool) -> Option<gtk
 /// The widget under `root` with this name, to give the keyboard back to a
 /// button that a rebuild replaced.
 fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
-    let mut stack = vec![root.clone()];
-    while let Some(widget) = stack.pop() {
-        if widget.widget_name() == name {
-            return Some(widget);
-        }
-        let mut child = widget.first_child();
-        while let Some(c) = child {
-            child = c.next_sibling();
-            stack.push(c);
-        }
-    }
-    None
+    ui::descendant(root, |w| w.widget_name() == name)
 }
 
 fn toast(w: &Widgets, text: &str) {
