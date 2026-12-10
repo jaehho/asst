@@ -14,8 +14,8 @@ const PATH: &str = "/org/freedesktop/timedate1";
 /// it: the stream follows whoever holds its name when a change comes.
 pub async fn changes(system: &zbus::Connection) -> zbus::Result<PropertiesChangedStream> {
     let proxy = PropertiesProxy::builder(system)
-        .destination(SERVICE)?
-        .path(PATH)?
+        .destination(SERVICE)
+        .path(PATH)
         .cache_properties(CacheProperties::No)
         .build()
         .await?;
@@ -36,18 +36,17 @@ pub fn moves_zone(change: &PropertiesChangedArgs<'_>) -> bool {
 mod tests {
     use std::collections::HashMap;
 
+    use zbus::Variant;
     use zbus::fdo::PropertiesChanged;
-    use zbus::zvariant::Value;
 
     use super::*;
 
     /// A `PropertiesChanged` as timedated sends it, through zbus's own
     /// reading of the message.
-    fn signal(interface: &str, changed: &[(&str, Value<'_>)], invalidated: &[&str]) -> bool {
-        let changed: HashMap<&str, &Value<'_>> = changed.iter().map(|(k, v)| (*k, v)).collect();
+    fn signal(interface: &str, changed: &[(&str, Variant<'_>)], invalidated: &[&str]) -> bool {
+        let changed: HashMap<&str, &Variant<'_>> = changed.iter().map(|(k, v)| (*k, v)).collect();
         let msg =
             zbus::Message::signal(PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged")
-                .unwrap()
                 .build(&(interface, changed, invalidated))
                 .unwrap();
         let signal = PropertiesChanged::from_message(msg).unwrap();
@@ -56,7 +55,7 @@ mod tests {
 
     #[test]
     fn set_timezone_moves_the_zone() {
-        let zone = Value::from("Europe/Lisbon");
+        let zone = Variant::from("Europe/Lisbon");
         assert!(signal(SERVICE, &[("Timezone", zone)], &[]));
         assert!(
             signal(SERVICE, &[], &["Timezone"]),
@@ -66,9 +65,9 @@ mod tests {
 
     #[test]
     fn other_changes_leave_it() {
-        assert!(!signal(SERVICE, &[("LocalRTC", Value::from(true))], &[]));
-        assert!(!signal(SERVICE, &[("NTP", Value::from(false))], &[]));
-        let zone = Value::from("Europe/Lisbon");
+        assert!(!signal(SERVICE, &[("LocalRTC", Variant::from(true))], &[]));
+        assert!(!signal(SERVICE, &[("NTP", Variant::from(false))], &[]));
+        let zone = Variant::from("Europe/Lisbon");
         assert!(
             !signal("org.freedesktop.locale1", &[("Timezone", zone)], &[]),
             "another interface on the object"

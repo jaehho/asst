@@ -22,7 +22,7 @@ use asst_core::task::{Task, priority_level};
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use futures_util::StreamExt;
-use zbus::zvariant::Value;
+use zbus::{DBusError, Variant};
 
 use crate::daemon::Daemon;
 
@@ -51,7 +51,7 @@ trait Notifications {
         summary: &str,
         body: &str,
         actions: &[&str],
-        hints: HashMap<&str, Value<'_>>,
+        hints: HashMap<&str, Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
 
@@ -145,6 +145,7 @@ impl Outage {
     fn failed(&mut self, e: &zbus::Error) -> bool {
         self.0.insert(match e {
             zbus::Error::MethodError(name, ..) => name.to_string(),
+            zbus::Error::FDO(fdo) => fdo.name().to_string(),
             other => other.to_string(),
         })
     }
@@ -337,8 +338,8 @@ async fn show(
     replaces: u32,
 ) -> zbus::Result<u32> {
     let now = Utc::now().with_timezone(&daemon.zone());
-    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
-    hints.insert("desktop-entry", Value::from(asst_core::config::APP_ID));
+    let mut hints: HashMap<&str, Variant<'_>> = HashMap::new();
+    hints.insert("desktop-entry", Variant::from(asst_core::config::APP_ID));
     let (summary, body, buttons) = match what {
         What::Task(row) => {
             let list = daemon
@@ -347,7 +348,7 @@ async fn show(
                 .ok()
                 .and_then(|ls| ls.into_iter().find(|l| l.href == row.list));
             if priority_level(row.task.priority) == 1 {
-                hints.insert("urgency", Value::U8(2));
+                hints.insert("urgency", Variant::U8(2));
             }
             (
                 row.task.summary.as_str(),

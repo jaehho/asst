@@ -343,10 +343,7 @@ async fn main() -> ExitCode {
 
 /// D-Bus errors read `org.freedesktop.DBus.Error.Failed: …`; keep the message.
 fn message(e: &anyhow::Error) -> String {
-    if let Some(zbus::Error::MethodError(name, Some(text), _)) = e.downcast_ref::<zbus::Error>() {
-        if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" {
-            return "asstd is not running (systemctl --user start asstd)".into();
-        }
+    if let Some(zbus::Error::MethodError(_, Some(text), _)) = e.downcast_ref::<zbus::Error>() {
         return text.clone();
     }
     if let Some(zbus::Error::FDO(fdo)) = e.downcast_ref::<zbus::Error>() {
@@ -783,8 +780,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             // Not `?`: an unknown name here is the window's, not asstd's.
             if let Err(e) = asst_core::api::open_in_window(&conn, &t.href, None).await {
                 let why = match &e {
-                    zbus::Error::MethodError(name, _, _)
-                        if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" =>
+                    zbus::Error::FDO(fdo)
+                        if matches!(**fdo, zbus::fdo::Error::ServiceUnknown(_)) =>
                     {
                         "nothing on the bus starts it".to_string()
                     }

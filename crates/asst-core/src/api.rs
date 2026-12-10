@@ -552,18 +552,19 @@ pub async fn activate_action(
     arg: &str,
     token: Option<String>,
 ) -> zbus::Result<()> {
-    use zbus::zvariant::Value;
+    use zbus::Variant;
     let path = format!("/{}", app.replace('.', "/"));
-    let mut platform: std::collections::HashMap<&str, Value<'_>> = std::collections::HashMap::new();
+    let mut platform: std::collections::HashMap<&str, Variant<'_>> =
+        std::collections::HashMap::new();
     if let Some(t) = token {
-        platform.insert("activation-token", Value::from(t));
+        platform.insert("activation-token", Variant::from(t));
     }
     conn.call_method(
         Some(app),
         path.as_str(),
         Some("org.freedesktop.Application"),
         "ActivateAction",
-        &(action, vec![Value::from(arg)], platform),
+        &(action, vec![Variant::from(arg)], platform),
     )
     .await
     .map(|_| ())

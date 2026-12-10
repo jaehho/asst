@@ -34,14 +34,14 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::open(&dir.join("asst.db"), zone).context("opening the task cache")?;
     let (daemon, events) = daemon::Daemon::new(config, store, zone);
 
-    let conn = zbus::connection::Builder::session()?
-        .name(BUS_NAME)?
+    let conn = zbus::connection::Builder::session()
+        .name(BUS_NAME)
         .serve_at(
             OBJECT_PATH,
             service::Service {
                 daemon: daemon.clone(),
             },
-        )?
+        )
         .build()
         .await
         .with_context(|| {
