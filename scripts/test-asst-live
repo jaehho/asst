@@ -93,6 +93,7 @@ echo "args:$*" >>"$MARKER"
 EOF
 chmod +x "$tmp/src/target/release/asst"
 : >"$MARKER"
+: >"$NOTIFIED"
 if ! out=$("$tmp/bin/asst" one two 2>&1); then
   echo "FAIL: existing binary did not run: $out" >&2
   exit 1
@@ -102,10 +103,19 @@ grep -q '^args:one two$' "$MARKER" || {
   echo "FAIL: did not exec the binary with our args; got $(cat "$MARKER")" >&2
   exit 1
 }
-# Wait briefly for the background build to touch MARKER (and then fail).
-sleep 0.5
+# Saying the background build failed is its last act: waiting for it, not
+# a set time, keeps it from writing into $tmp as the EXIT trap removes it
+# on a busy machine (#45).
+for _ in $(seq 100); do
+  grep -q '^notified:.*background build failed' "$NOTIFIED" && break
+  sleep 0.1
+done
 grep -q '^built$' "$MARKER" || {
   echo "FAIL: did not kick a background rebuild; got $(cat "$MARKER")" >&2
+  exit 1
+}
+grep -q '^notified:.*background build failed' "$NOTIFIED" || {
+  echo "FAIL: the failed background build sent no notification" >&2
   exit 1
 }
 
