@@ -20,7 +20,7 @@ use asst_core::task::{Edit, priority_from_level};
 use asst_core::time::{Trigger, When};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, futures::Notified, watch};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -69,9 +69,9 @@ pub struct Daemon {
     requested: AtomicU64,
     completed: watch::Sender<(u64, std::result::Result<Report, String>)>,
     /// The time-reminder loop recomputes: [`Daemon::wake_reminder_loops`].
-    pub wake_reminders: Notify,
+    wake_reminders: Notify,
     /// The location loop looks again for place reminders: the same.
-    pub wake_places: Notify,
+    wake_places: Notify,
     /// Tasks changed, here or on the server, or links did: a GitHub pass.
     pub wake_github: Notify,
     /// How each linked repo's last pass went: when it last worked, and
@@ -282,6 +282,16 @@ impl Daemon {
     pub fn wake_reminder_loops(&self) {
         self.wake_reminders.notify_one();
         self.wake_places.notify_one();
+    }
+
+    /// The time-reminder loop's wait for [`Daemon::wake_reminder_loops`].
+    pub fn reminders_woken(&self) -> Notified<'_> {
+        self.wake_reminders.notified()
+    }
+
+    /// The location loop's wait for [`Daemon::wake_reminder_loops`].
+    pub fn places_woken(&self) -> Notified<'_> {
+        self.wake_places.notified()
     }
 
     fn now_local(&self) -> DateTime<Tz> {
@@ -1304,6 +1314,7 @@ impl Daemon {
             // It is gone on the server; the next sync brings the rest.
             log::warn!("reading lists after deleting {}: {e}", list.name);
             self.emit(Event::Changed);
+            self.wake_reminder_loops();
             self.refresh_pending();
         }
         Ok(())
@@ -1378,6 +1389,7 @@ impl Daemon {
         store.apply_lists(&[])?;
         drop(store);
         self.wake_github.notify_one();
+        self.wake_reminder_loops();
         self.emit(Event::Changed);
         Ok(())
     }

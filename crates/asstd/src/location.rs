@@ -118,7 +118,7 @@ pub async fn run(daemon: Arc<Daemon>, conn: zbus::Connection) {
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(10 * 60)) => {}
-            _ = daemon.wake_places.notified() => {}
+            _ = daemon.places_woken() => {}
         }
     }
 }
@@ -355,7 +355,7 @@ async fn one_round(
                 fixed = true;
                 position = (lat, lon);
             }
-            _ = daemon.wake_places.notified() => {
+            _ = daemon.places_woken() => {
                 // Keep the subscription unless the last location alarm went.
                 if !has_alarms(daemon) {
                     return Ok(());
