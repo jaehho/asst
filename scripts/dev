@@ -212,10 +212,10 @@ put_event() {
 }
 
 # Files older harness versions left in the instance dir. The live set is
-# the bus file, the logs, session.conf and the sway's files, plus config/
+# the bus file, asstd.pid, the logs, session.conf and the sway's files, plus config/
 # state/ data/ run/.
 clear_stale() {
-  local keep='^(bus|asstd\.log|window\.log|notify\.log|tray\.log|steno\.log|session\.log|session\.conf|sway\.conf|sway\.log|sway\.pid|wayland|dump\.json|texts\.json|up\.lock|bin|config|state|data|run)$'
+  local keep='^(bus|asstd\.pid|asstd\.log|window\.log|notify\.log|tray\.log|steno\.log|session\.log|session\.conf|sway\.conf|sway\.log|sway\.pid|wayland|dump\.json|texts\.json|up\.lock|bin|config|state|data|run)$'
   local f base
   for f in "$DEV"/* "$DEV"/.*; do
     [ -e "$f" ] || continue
@@ -328,13 +328,64 @@ bus_pid() {
 stop_pid() {
   local pid="$1" _
   [ -n "$pid" ] && [ "$(ps -o comm= -p "$pid" 2> /dev/null)" = "$2" ] || return 0
+  # The same names belong to the installed asst on the session bus, and
+  # python3 to anything: only a debug build or a stand-in of this repo's
+  # is ever stopped, whichever bus or file named it.
+  case "$2" in
+    asstd | asst-gtk)
+      case "$(readlink "/proc/$pid/exe")" in
+        */target/debug/"$2" | */target/debug/"$2 (deleted)") ;;
+        *) return 0 ;;
+      esac
+      ;;
+    python3)
+      case "$(tr '\0' '\n' < "/proc/$pid/cmdline" 2> /dev/null | sed -n 2p)" in
+        */scripts/notify-host.py | */scripts/sni-host.py | */scripts/steno-host.py) ;;
+        *) return 0 ;;
+      esac
+      ;;
+  esac
   kill "$pid" 2> /dev/null || return 0
   for _ in $(seq 40); do kill -0 "$pid" 2> /dev/null || return 0; sleep 0.1; done
+  kill -KILL "$pid" 2> /dev/null || true
 }
 
 # Ends the process owning NAME on this instance's bus, if it is a COMM.
 stop_on_bus() {
   stop_pid "$(bus_pid "$1")" "$2"
+}
+
+# Only what instance $DEV runs, found by the names it owns on its bus. A
+# pattern on the command line matches every instance's, and every
+# worktree's, copy of the same binary. Asstd goes last: it and the
+# notification stand-in are what keep the bus up, so the bus ends too.
+stop_instance() {
+  stop_on_bus dev.jaeho.Asst.Devel asst-gtk
+  stop_on_bus dev.jaeho.Steno python3
+  stop_on_bus org.kde.StatusNotifierWatcher python3
+  stop_on_bus org.freedesktop.Notifications python3
+  stop_on_bus dev.jaeho.Asst.Daemon asstd
+  # An asstd that outlived its bus, which no bus names: by the pid inside
+  # recorded, if it still runs on this instance's state.
+  local pid
+  pid="$(cat "$DEV/asstd.pid" 2> /dev/null || true)"
+  if [ -n "$pid" ] && tr '\0' '\n' < "/proc/$pid/environ" 2> /dev/null | grep -qx "XDG_STATE_HOME=$DEV/state"; then
+    stop_pid "$pid" asstd
+  fi
+  rm -f "$DEV/asstd.pid"
+}
+
+# Debug binaries still running after their bus went, which no bus can
+# name, known by the file they run: a shell or an editor whose command
+# line names that path runs another file.
+stop_strays() {
+  local pid
+  for pid in $(pgrep -x asstd) $(pgrep -x asst-gtk); do
+    case "$(readlink "/proc/$pid/exe")" in
+      */target/debug/asstd | */target/debug/asstd" (deleted)") stop_pid "$pid" asstd ;;
+      */target/debug/asst-gtk | */target/debug/asst-gtk" (deleted)") stop_pid "$pid" asst-gtk ;;
+    esac
+  done
 }
 
 # The dev window's `steno`, first on its PATH: the stand-in `scripts/dev
@@ -427,16 +478,19 @@ wtype_mod() {
 
 # The part that runs inside dbus-run-session.
 inside() {
-  echo "$DBUS_SESSION_BUS_ADDRESS" > "$DEV/bus"
+  # Checked before the address is written down: down and up stop what the
+  # bus in $DEV/bus names, which on the session bus is the installed asst.
   if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
       --method org.freedesktop.DBus.ListActivatableNames | grep -Eq "'dev\.jaeho\.Asst(\.Daemon)?'"; then
     echo "refusing: this bus can start the installed asst" >&2
     exit 1
   fi
+  echo "$DBUS_SESSION_BUS_ADDRESS" > "$DEV/bus"
   /usr/bin/python3 "$REPO/scripts/notify-host.py" > "$DEV/notify.log" 2>&1 &
   for _ in $(seq 40); do has_name org.freedesktop.Notifications && break; sleep 0.1; done
   export XDG_CONFIG_HOME="$DEV/config" XDG_STATE_HOME="$DEV/state" ASST_PASSWORD=x ASST_DEVEL=1
   "$BIN/asstd" > "$DEV/asstd.log" 2>&1 &
+  echo $! > "$DEV/asstd.pid"
   wait
 }
 
@@ -466,6 +520,9 @@ SERVICE
       (on_bus)
       exit 0
     fi
+    # A bus whose asstd is gone still runs the stand-ins and maybe a
+    # window, which nothing would name once the next bus replaces it.
+    stop_instance
     radicale_up
     mkdir -p "$DEV/config/asst" "$DEV/state" "$DEV/data"
     # Off, rather than an address nothing answers on: no one can promise a
@@ -632,27 +689,17 @@ CONF
     "$0" seed
     ;;
   down)
-    # Only what this instance runs, found by the names it owns on its bus.
-    # A pattern on the command line matches every instance's, and every
-    # worktree's, copy of the same binary. Asstd goes last: it and the
-    # notification stand-in are what keep the bus up.
-    stop_on_bus dev.jaeho.Asst.Devel asst-gtk
-    stop_on_bus dev.jaeho.Steno python3
-    stop_on_bus org.kde.StatusNotifierWatcher python3
-    stop_on_bus org.freedesktop.Notifications python3
-    stop_on_bus dev.jaeho.Asst.Daemon asstd
+    stop_instance
     stop_sways "$DEV"
     rm -rf "$DEV/run" "$DEV/wayland" "$DEV/sway.pid"
     if [ "${2:-}" = "--all" ]; then
-      # Every instance's stray debug binaries and sway, and Radicale, which
-      # they share.
-      for instance in "$(dirname "$RADICALE")"/*/; do stop_sways "${instance%/}"; done
-      pkill -f "$BIN/asst-gtk" 2>/dev/null || true
-      pkill -f "$BIN/asstd" 2>/dev/null || true
-      pkill -f "target/debug/asst-gtk" 2>/dev/null || true
-      pkill -f "target/debug/asstd" 2>/dev/null || true
-      pkill -f "^/usr/bin/python3 $REPO/scripts/(sni|notify|steno)-host.py( |$)" 2>/dev/null || true
-      pkill -f "$RADICALE/config" 2>/dev/null || true
+      # Every instance, each through its own bus, then the strays, and
+      # Radicale, which they share, by its port.
+      for instance in "$(dirname "$RADICALE")"/*/; do
+        (DEV="${instance%/}" && stop_instance && stop_sways "$DEV" && rm -f "$DEV/bus")
+      done
+      stop_strays
+      stop_pid "$(ss -ltnpH 'sport = :5232' | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | head -1)" python
     fi
     rm -f "$DEV/bus"
     ;;
