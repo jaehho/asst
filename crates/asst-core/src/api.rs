@@ -498,6 +498,19 @@ pub fn query(view: crate::store::View) -> Query {
     }
 }
 
+/// What a D-Bus error reply says, without the error's name, when it says
+/// anything: zbus 6 gives the standard `org.freedesktop.DBus.Error.*`
+/// replies as `Error::FDO` and the rest as `Error::MethodError`.
+pub fn reply_text(e: &zbus::Error) -> Option<String> {
+    use zbus::DBusError;
+    let text = match e {
+        zbus::Error::MethodError(_, text, _) => text.as_deref(),
+        zbus::Error::FDO(fdo) => fdo.description(),
+        _ => None,
+    };
+    text.filter(|t| !t.is_empty()).map(str::to_owned)
+}
+
 /// Show a task in the window, over D-Bus: the window's app ID answers
 /// `org.freedesktop.Application.ActivateAction("open-task", href)`, and the
 /// bus starts the window first when it isn't running (its service file).
@@ -552,18 +565,19 @@ pub async fn activate_action(
     arg: &str,
     token: Option<String>,
 ) -> zbus::Result<()> {
-    use zbus::zvariant::Value;
+    use zbus::Variant;
     let path = format!("/{}", app.replace('.', "/"));
-    let mut platform: std::collections::HashMap<&str, Value<'_>> = std::collections::HashMap::new();
+    let mut platform: std::collections::HashMap<&str, Variant<'_>> =
+        std::collections::HashMap::new();
     if let Some(t) = token {
-        platform.insert("activation-token", Value::from(t));
+        platform.insert("activation-token", Variant::from(t));
     }
     conn.call_method(
         Some(app),
         path.as_str(),
         Some("org.freedesktop.Application"),
         "ActivateAction",
-        &(action, vec![Value::from(arg)], platform),
+        &(action, vec![Variant::from(arg)], platform),
     )
     .await
     .map(|_| ())
@@ -593,6 +607,35 @@ pub fn short_ids(uids: &[String]) -> std::collections::HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The error a call gets back when the bus answers with `name` and,
+    /// if given, `text`.
+    fn answered(name: &str, text: Option<&str>) -> zbus::Error {
+        let call = zbus::Message::method_call("/dev/jaeho/Asst", "Get")
+            .build(&())
+            .unwrap();
+        let reply = zbus::Message::error(&call.header(), name);
+        let reply = match text {
+            Some(text) => reply.build(&(text,)),
+            None => reply.build(&()),
+        };
+        zbus::Error::from(reply.unwrap())
+    }
+
+    #[test]
+    fn a_reply_says_its_text_without_its_name() {
+        let failed = answered("org.freedesktop.DBus.Error.Failed", Some("no such task"));
+        assert!(matches!(failed, zbus::Error::FDO(_)));
+        assert_eq!(reply_text(&failed).as_deref(), Some("no such task"));
+        let own = answered("dev.jaeho.Asst.Error.Refused", Some("list is read-only"));
+        assert!(matches!(own, zbus::Error::MethodError(..)));
+        assert_eq!(reply_text(&own).as_deref(), Some("list is read-only"));
+        assert_eq!(
+            reply_text(&answered("org.freedesktop.DBus.Error.NoReply", None)),
+            None
+        );
+        assert_eq!(reply_text(&zbus::Error::InvalidReply), None);
+    }
 
     #[test]
     fn a_link_that_is_fine_looks_as_it_did_before_the_state_fields() {

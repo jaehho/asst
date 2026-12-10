@@ -143,13 +143,7 @@ pub const OLD_DAEMON: &str =
 
 /// Whether the bus said asstd has no such method.
 pub fn is_unknown_method(e: &zbus::Error) -> bool {
-    match e {
-        zbus::Error::MethodError(name, _, _) => {
-            name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
-        }
-        zbus::Error::FDO(fdo) => matches!(**fdo, zbus::fdo::Error::UnknownMethod(_)),
-        _ => false,
-    }
+    matches!(e, zbus::Error::FDO(fdo) if matches!(**fdo, zbus::fdo::Error::UnknownMethod(_)))
 }
 
 /// Read what the report is made of. A daemon too old to keep a log, or a
@@ -431,6 +425,27 @@ fn stale_labels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The error a call gets back when the bus answers with `name`.
+    fn answered(name: &str) -> zbus::Error {
+        let call = zbus::Message::method_call("/dev/jaeho/Asst", "Log")
+            .build(&())
+            .unwrap();
+        let reply = zbus::Message::error(&call.header(), name)
+            .build(&("why",))
+            .unwrap();
+        zbus::Error::from(reply)
+    }
+
+    #[test]
+    fn an_older_asstd_is_told_by_its_unknown_method_reply() {
+        assert!(is_unknown_method(&answered(
+            "org.freedesktop.DBus.Error.UnknownMethod"
+        )));
+        assert!(!is_unknown_method(&answered(
+            "org.freedesktop.DBus.Error.Failed"
+        )));
+    }
     use asst_core::api::{LinkState, PendingRename};
     use chrono::TimeZone;
 

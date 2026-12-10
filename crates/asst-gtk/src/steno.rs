@@ -48,10 +48,10 @@ pub async fn open(session: &str, token: Option<String>) -> Result<(), String> {
     match tokio::time::timeout(WAIT, call).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) if not_running(&e) => Err("Steno is not running".into()),
-        Ok(Err(zbus::Error::MethodError(_, Some(text), _))) => {
-            Err(format!("Steno did not open the meeting: {text}"))
-        }
-        Ok(Err(e)) => Err(format!("Steno did not open the meeting: {e}")),
+        Ok(Err(e)) => Err(format!(
+            "Steno did not open the meeting: {}",
+            asst_core::api::reply_text(&e).unwrap_or_else(|| e.to_string())
+        )),
         Err(_) => Err("Steno did not answer".into()),
     }
 }
@@ -59,18 +59,13 @@ pub async fn open(session: &str, token: Option<String>) -> Result<(), String> {
 /// The bus's answer for a name that nothing owns and no service file
 /// starts.
 fn not_running(e: &zbus::Error) -> bool {
-    const NAMES: [&str; 2] = [
-        "org.freedesktop.DBus.Error.ServiceUnknown",
-        "org.freedesktop.DBus.Error.NameHasNoOwner",
-    ];
-    match e {
-        zbus::Error::MethodError(name, _, _) => NAMES.contains(&name.as_str()),
-        zbus::Error::FDO(fdo) => matches!(
-            fdo.as_ref(),
+    matches!(
+        e,
+        zbus::Error::FDO(fdo) if matches!(
+            **fdo,
             zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)
-        ),
-        _ => false,
-    }
+        )
+    )
 }
 
 #[cfg(test)]
@@ -80,11 +75,9 @@ mod tests {
     /// The error a call gets back when the bus answers with `name`.
     fn answered(name: &str) -> zbus::Error {
         let call = zbus::Message::method_call("/dev/jaeho/Steno", "ActivateAction")
-            .unwrap()
             .build(&())
             .unwrap();
         let reply = zbus::Message::error(&call.header(), name)
-            .unwrap()
             .build(&("why",))
             .unwrap();
         zbus::Error::from(reply)

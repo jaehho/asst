@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use asst_core::task::LocationAlarm;
 use futures_util::StreamExt;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::{OwnedObjectPath, Variant};
 
 use crate::daemon::Daemon;
 
@@ -82,7 +82,7 @@ trait Notifications {
         summary: &str,
         body: &str,
         actions: &[&str],
-        hints: HashMap<&str, Value<'_>>,
+        hints: HashMap<&str, Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
     #[zbus(signal)]
@@ -258,7 +258,7 @@ fn write_told(path: &std::path::Path, all: &[Alarmed]) {
 pub async fn tell(session: &zbus::Connection, summary: &str, body: &str) -> zbus::Result<()> {
     let proxy = NotificationsProxy::new(session).await?;
     let mut hints = HashMap::new();
-    hints.insert("desktop-entry", Value::from(asst_core::config::APP_ID));
+    hints.insert("desktop-entry", Variant::from(asst_core::config::APP_ID));
     proxy
         .notify(
             "asst",
@@ -295,7 +295,6 @@ async fn one_round(
             .map_err(|e| format!("GetClient: {e}"))?;
         let client = ClientProxy::builder(&conn)
             .path(path)
-            .map_err(|e| e.to_string())?
             .build()
             .await
             .map_err(|e| e.to_string())?;
@@ -453,7 +452,6 @@ struct Fix {
 async fn position_of(conn: &zbus::Connection, path: &OwnedObjectPath) -> Result<Fix, String> {
     let location = LocationProxy::builder(conn)
         .path(path.clone())
-        .map_err(|e| e.to_string())?
         .build()
         .await
         .map_err(|e| e.to_string())?;
@@ -543,7 +541,7 @@ async fn arrived(
 ) -> zbus::Result<()> {
     let proxy = NotificationsProxy::new(conn).await?;
     let mut hints = HashMap::new();
-    hints.insert("desktop-entry", Value::from(asst_core::config::APP_ID));
+    hints.insert("desktop-entry", Variant::from(asst_core::config::APP_ID));
     let id = proxy
         .notify(
             "asst",
