@@ -128,10 +128,12 @@ sed "s|^DEFAULT_ROOT=\"@ROOT@\"|DEFAULT_ROOT=\"$tmp/src\"|" \
   "$here/asst-live" >"$tmp/bin/installed"
 chmod 755 "$tmp/bin/installed"
 # A copy under the name `asst`, not a symlink back at scripts/asst-live.
+# ASST_NO_REBUILD: a background rebuild here would outlive the script and
+# write into $tmp while the EXIT trap removes it (#45).
 rm -f "$tmp/bin/asst"
 cp "$tmp/bin/installed" "$tmp/bin/asst"
 : >"$MARKER"
-if ! out=$(HOME="$tmp/home" ASST_SRC= PATH="$tmp/bin:$PATH" \
+if ! out=$(HOME="$tmp/home" ASST_SRC= PATH="$tmp/bin:$PATH" ASST_NO_REBUILD=1 \
   XDG_STATE_HOME="$tmp/state" MARKER="$MARKER" "$tmp/bin/asst" x 2>&1); then
   echo "FAIL: installed wrapper exited non-zero: $out" >&2
   exit 1
