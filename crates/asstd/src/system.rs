@@ -63,7 +63,7 @@ pub async fn run(daemon: Arc<Daemon>) {
             Some(signal) = async { sleep.as_mut()?.next().await } => {
                 if signal.args().is_ok_and(|a| !a.start) {
                     log::info!("woke up; syncing");
-                    daemon.wake_reminders.notify_one();
+                    daemon.wake_reminder_loops();
                     daemon.request_sync();
                 }
             }

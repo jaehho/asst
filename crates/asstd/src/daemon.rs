@@ -68,8 +68,10 @@ pub struct Daemon {
     settings_changed: Notify,
     requested: AtomicU64,
     completed: watch::Sender<(u64, std::result::Result<Report, String>)>,
-    /// Reminders recompute when tasks change.
+    /// The time-reminder loop recomputes: [`Daemon::wake_reminder_loops`].
     pub wake_reminders: Notify,
+    /// The location loop looks again for place reminders: the same.
+    pub wake_places: Notify,
     /// Tasks changed, here or on the server, or links did: a GitHub pass.
     pub wake_github: Notify,
     /// How each linked repo's last pass went: when it last worked, and
@@ -228,6 +230,7 @@ impl Daemon {
             requested: AtomicU64::new(0),
             completed: watch::channel((0, Ok(Report::default()))).0,
             wake_reminders: Notify::new(),
+            wake_places: Notify::new(),
             wake_github: Notify::new(),
             gh_state: Mutex::default(),
             events,
@@ -269,7 +272,16 @@ impl Daemon {
             self.emit(Event::Status(s.clone()));
         }
         self.emit(Event::Changed);
+        self.wake_reminder_loops();
+    }
+
+    /// Tasks, their reminders or the time changed: each loop that rings
+    /// reminders recomputes. A `Notify` each, since `notify_one` wakes one
+    /// waiting task only, and with one between them a change reached the
+    /// time reminders or the place reminders, never both (#46).
+    pub fn wake_reminder_loops(&self) {
         self.wake_reminders.notify_one();
+        self.wake_places.notify_one();
     }
 
     fn now_local(&self) -> DateTime<Tz> {
@@ -298,7 +310,7 @@ impl Daemon {
     /// which would only read back its own writes.
     pub fn changed_from_github(&self) {
         self.emit(Event::Changed);
-        self.wake_reminders.notify_one();
+        self.wake_reminder_loops();
         self.wake_sync.notify_one();
         self.refresh_pending();
     }
@@ -443,7 +455,7 @@ impl Daemon {
             Ok(report) => {
                 if report.changed() {
                     self.emit(Event::Changed);
-                    self.wake_reminders.notify_one();
+                    self.wake_reminder_loops();
                 }
                 // What was pushed changed here, and woke a pass then.
                 if report.fetched + report.removed > 0 || report.lists_changed {
@@ -973,7 +985,7 @@ impl Daemon {
         }
         store.snooze(&row.href, until)?;
         drop(store);
-        self.wake_reminders.notify_one();
+        self.wake_reminder_loops();
         Ok(())
     }
 
@@ -1199,7 +1211,7 @@ impl Daemon {
     pub fn adopt_lists(&self, lists: &[RemoteList]) -> Result<()> {
         self.store().apply_lists(lists)?;
         self.emit(Event::Changed);
-        self.wake_reminders.notify_one();
+        self.wake_reminder_loops();
         self.refresh_pending();
         self.request_sync();
         Ok(())
@@ -1762,6 +1774,17 @@ mod tests {
             ])
             .unwrap();
         Daemon::new(Config::default(), store, zone).0
+    }
+
+    #[test]
+    fn a_change_wakes_both_reminder_loops() {
+        use futures_util::FutureExt;
+        let daemon = two_lists();
+        let woken = |n: &Notify| n.notified().now_or_never().is_some();
+        assert!(!woken(&daemon.wake_reminders) && !woken(&daemon.wake_places));
+        daemon.adopt_lists(&[]).unwrap();
+        assert!(woken(&daemon.wake_reminders), "the time reminders");
+        assert!(woken(&daemon.wake_places), "the place reminders");
     }
 
     #[test]
