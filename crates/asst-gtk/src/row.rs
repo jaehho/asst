@@ -395,18 +395,21 @@ pub fn show_at(p: &gtk::Popover, parent: &impl IsA<gtk::Widget>, at: gdk::Rectan
 }
 
 /// Pop up a picker chosen from task `href`'s menu, on the task's row, once
-/// the menu has closed. A change that arrived while the menu was open
-/// rebuilds the rows as soon as it closes, and a popover on a row that has
-/// left the window crashes GTK (#38). So the picker opens on the row that
-/// shows the task by then, and not at all when none does.
+/// the menu has closed. A change held back while the menu was open can
+/// rebuild the rows before then, and a popover on a row that has left the
+/// window crashes GTK (#38); a row folding away (`motion::fold`) leaves
+/// soon after. So the picker opens on the row that shows the task by then,
+/// and not at all when none does.
 fn show_on_row(picker: gtk::Popover, row: &gtk::Widget, href: &str, at: gdk::Rectangle) {
     let window = row.root().map(|r| r.upcast::<gtk::Widget>().downgrade());
     let (row, href) = (row.clone(), href.to_string());
     glib::idle_add_local_once(move || {
-        let row = Some(row).filter(|r| r.root().is_some()).or_else(|| {
+        // A folding row is still in the window, but no longer takes clicks.
+        let staying = |r: &gtk::Widget| r.root().is_some() && r.can_target();
+        let row = Some(row).filter(staying).or_else(|| {
             let window = window?.upgrade()?;
             ui::descendant(&window, |w| {
-                w.is::<gtk::ListBoxRow>() && w.widget_name() == href
+                w.is::<gtk::ListBoxRow>() && w.widget_name() == href && staying(w)
             })
         });
         if let Some(row) = row {
