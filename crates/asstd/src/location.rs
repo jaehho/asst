@@ -333,20 +333,23 @@ async fn one_round(
     };
     log::info!("geoclue: client started; {}", geoclue_state().await);
     let mut fixed = false;
-    // A fix some reminder's radius can use. GeoClue often sends the coarse
-    // fix from the IP address first and a finer one seconds later, so a
-    // coarse fix is judged only when the silence runs out (#43).
+    // Whether the latest fix is one some reminder's radius can use. GeoClue
+    // often sends the coarse fix from the IP address first and a finer one
+    // seconds later, so coarse fixes are judged only when NO_FIX_AFTER
+    // passes with no fine one (#43): from the round's start, and again
+    // from each coarse fix that follows a fine one (#47). A fine fix stays
+    // good until the next comes, which a machine that does not move may
+    // not send for hours.
     let mut usable = false;
     let mut finest_coarse: Option<f64> = None;
-    let mut silence_over = false;
+    let mut reported = false;
     let silence = tokio::time::sleep(NO_FIX_AFTER);
     tokio::pin!(silence);
     loop {
         let fix;
         tokio::select! {
-            () = &mut silence, if !usable && !silence_over => {
-                // Once per round: the sleep stays done.
-                silence_over = true;
+            () = &mut silence, if !usable && !reported => {
+                reported = true;
                 let why = match finest_coarse {
                     Some(accuracy) => {
                         log::warn!(
@@ -408,11 +411,28 @@ async fn one_round(
                 continue;
             }
         }
-        if check(daemon, session, inside, &fix) {
-            usable = true;
-            daemon.set_location_problem(None);
-        } else if !usable {
-            finest_coarse = Some(finest_coarse.map_or(fix.accuracy, |a| a.min(fix.accuracy)));
+        match check(daemon, session, inside, &fix) {
+            Some(true) => {
+                usable = true;
+                reported = false;
+                finest_coarse = None;
+                daemon.set_location_problem(None);
+            }
+            Some(false) => {
+                if usable {
+                    usable = false;
+                    silence
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + NO_FIX_AFTER);
+                } else if reported && finest_coarse.is_none() {
+                    // The status says there is no position at all: say
+                    // how coarse this one is now, not two minutes on.
+                    reported = false;
+                    silence.as_mut().reset(tokio::time::Instant::now());
+                }
+                finest_coarse = Some(finest_coarse.map_or(fix.accuracy, |a| a.min(fix.accuracy)));
+            }
+            None => {}
         }
     }
 }
@@ -463,11 +483,19 @@ async fn position_of(conn: &zbus::Connection, path: &OwnedObjectPath) -> Result<
 
 /// Ring every open task's alarm whose radius now holds the position, once
 /// per arrival. An alarm whose radius is finer than the fix is left as it
-/// was, neither rung nor cleared. Whether any alarm could use the fix.
-fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, fix: &Fix) -> bool {
+/// was, neither rung nor cleared. Whether any alarm could use the fix, or
+/// None when the alarms could not be read, which says nothing of the fix.
+fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, fix: &Fix) -> Option<bool> {
+    let rows = match daemon.store().with_location_alarms() {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("reading the location reminders: {e}");
+            return None;
+        }
+    };
     let mut guard = inside.lock().unwrap_or_else(|p| p.into_inner());
     let mut used = false;
-    for row in daemon.store().with_location_alarms().unwrap_or_default() {
+    for row in rows {
         for a in &row.task.location_alarms {
             used |= fine_enough(fix.accuracy, a.radius);
             let key = (row.href.clone(), alarm_key(a));
@@ -493,7 +521,7 @@ fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, fix: &Fix) -
             });
         }
     }
-    used
+    Some(used)
 }
 
 /// What a fix says about one alarm.
