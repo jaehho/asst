@@ -333,20 +333,23 @@ async fn one_round(
     };
     log::info!("geoclue: client started; {}", geoclue_state().await);
     let mut fixed = false;
-    // A fix some reminder's radius can use. GeoClue often sends the coarse
-    // fix from the IP address first and a finer one seconds later, so a
-    // coarse fix is judged only when the silence runs out (#43).
+    // Whether the latest fix is one some reminder's radius can use. GeoClue
+    // often sends the coarse fix from the IP address first and a finer one
+    // seconds later, so coarse fixes are judged only when NO_FIX_AFTER
+    // passes with no fine one (#43): from the round's start, and again
+    // from each coarse fix that follows a fine one (#47). A fine fix stays
+    // good until the next comes, which a machine that does not move may
+    // not send for hours.
     let mut usable = false;
     let mut finest_coarse: Option<f64> = None;
-    let mut silence_over = false;
+    let mut reported = false;
     let silence = tokio::time::sleep(NO_FIX_AFTER);
     tokio::pin!(silence);
     loop {
         let fix;
         tokio::select! {
-            () = &mut silence, if !usable && !silence_over => {
-                // Once per round: the sleep stays done.
-                silence_over = true;
+            () = &mut silence, if !usable && !reported => {
+                reported = true;
                 let why = match finest_coarse {
                     Some(accuracy) => {
                         log::warn!(
@@ -410,8 +413,16 @@ async fn one_round(
         }
         if check(daemon, session, inside, &fix) {
             usable = true;
+            reported = false;
+            finest_coarse = None;
             daemon.set_location_problem(None);
-        } else if !usable {
+        } else {
+            if usable {
+                usable = false;
+                silence
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + NO_FIX_AFTER);
+            }
             finest_coarse = Some(finest_coarse.map_or(fix.accuracy, |a| a.min(fix.accuracy)));
         }
     }
