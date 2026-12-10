@@ -213,7 +213,7 @@ put_event() {
 # the bus file, the logs, session.conf and the sway's files, plus config/
 # state/ data/ run/.
 clear_stale() {
-  local keep='^(bus|asstd\.log|window\.log|notify\.log|tray\.log|steno\.log|session\.log|session\.conf|sway\.conf|sway\.log|sway\.pid|wayland|dump\.json|texts\.json|up\.lock|bin|config|state|data|run)$'
+  local keep='^(bus|asstd\.log|window\.log|notify\.log|tray\.log|steno\.log|session\.log|session\.conf|sway\.conf|sway\.log|wayland|dump\.json|texts\.json|up\.lock|bin|config|state|data|run)$'
   local f base
   for f in "$DEV"/* "$DEV"/.*; do
     [ -e "$f" ] || continue
@@ -248,8 +248,29 @@ on_sway() {
 # Whether this instance's sway runs. Its socket file alone does not say:
 # a sway killed hard leaves it behind.
 sway_alive() {
-  [ -S "$(cat "$DEV/wayland" 2> /dev/null || true)" ] \
-    && [ "$(ps -o comm= -p "$(cat "$DEV/sway.pid" 2> /dev/null || echo 0)" 2> /dev/null)" = sway ]
+  [ -S "$(cat "$DEV/wayland" 2> /dev/null || true)" ] && [ -n "$(sways "$DEV")" ]
+}
+
+# The pids of the sways started for instance folder $1, found by their whole
+# command line, `sway -c $1/sway.conf`, so the user's sway and other
+# instances' are never among them. $1 may be a glob, to find every
+# instance's. Not a pid file: an older checkout's reset deletes the files
+# it does not know, and its sway would run on with nothing to find it by
+# (#39).
+sways() {
+  local pid
+  for pid in $(pgrep -x sway); do
+    # shellcheck disable=SC2053 # $1 is matched as a glob on purpose.
+    [[ "$(tr '\0' '\n' < "/proc/$pid/cmdline" 2> /dev/null)" == "sway"$'\n'"-c"$'\n'$1/sway.conf ]] \
+      && echo "$pid"
+  done
+  return 0
+}
+
+# Ends the sways of instance folder $1 (a glob: of each instance).
+stop_sways() {
+  local pid
+  for pid in $(sways "$1"); do stop_pid "$pid" sway; done
 }
 
 # A window an older harness started on the session's compositor shares
@@ -336,7 +357,7 @@ CONF
 # keeps the session's WAYLAND_DISPLAY, DISPLAY and bus from it.
 sway_up() {
   sway_alive && return 0
-  stop_pid "$(cat "$DEV/sway.pid" 2> /dev/null || true)" sway
+  stop_sways "$DEV"
   rm -rf "$DEV/run" "$DEV/wayland"
   mkdir -m 0700 "$DEV/run"
   cat > "$DEV/sway.conf" <<'CONF'
@@ -346,8 +367,7 @@ xwayland disable
 CONF
   local node
   node="$(render_node)"
-  (setsid sh -c 'echo $$ > "$0"; exec "$@"' "$DEV/sway.pid" \
-    env -i PATH=/usr/bin HOME="$DEV" XDG_RUNTIME_DIR="$DEV/run" \
+  (setsid env -i PATH=/usr/bin HOME="$DEV" XDG_RUNTIME_DIR="$DEV/run" \
     WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 ${node:+WLR_RENDER_DRM_DEVICE="$node"} \
     __EGL_VENDOR_LIBRARY_FILENAMES="$MESA_EGL" \
     sway -c "$DEV/sway.conf" > "$DEV/sway.log" 2>&1 9>&- &)
@@ -602,14 +622,12 @@ CONF
     stop_on_bus org.kde.StatusNotifierWatcher python3
     stop_on_bus org.freedesktop.Notifications python3
     stop_on_bus dev.jaeho.Asst.Daemon asstd
-    stop_pid "$(cat "$DEV/sway.pid" 2> /dev/null || true)" sway
-    rm -rf "$DEV/run" "$DEV/wayland" "$DEV/sway.pid"
+    stop_sways "$DEV"
+    rm -rf "$DEV/run" "$DEV/wayland"
     if [ "${2:-}" = "--all" ]; then
       # Every instance's stray debug binaries and sway, and Radicale, which
       # they share.
-      for pidfile in "$(dirname "$RADICALE")"/*/sway.pid; do
-        stop_pid "$(cat "$pidfile" 2> /dev/null || true)" sway
-      done
+      stop_sways "$(dirname "$RADICALE")/*"
       pkill -f "$BIN/asst-gtk" 2>/dev/null || true
       pkill -f "$BIN/asstd" 2>/dev/null || true
       pkill -f "target/debug/asst-gtk" 2>/dev/null || true
