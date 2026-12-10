@@ -93,6 +93,7 @@ echo "args:$*" >>"$MARKER"
 EOF
 chmod +x "$tmp/src/target/release/asst"
 : >"$MARKER"
+: >"$NOTIFIED"
 if ! out=$("$tmp/bin/asst" one two 2>&1); then
   echo "FAIL: existing binary did not run: $out" >&2
   exit 1
@@ -102,10 +103,19 @@ grep -q '^args:one two$' "$MARKER" || {
   echo "FAIL: did not exec the binary with our args; got $(cat "$MARKER")" >&2
   exit 1
 }
-# Wait briefly for the background build to touch MARKER (and then fail).
-sleep 0.5
+# Saying the background build failed is its last act: waiting for it, not
+# a set time, keeps it from writing into $tmp as the EXIT trap removes it
+# on a busy machine (#45).
+for _ in $(seq 100); do
+  grep -q '^notified:.*background build failed' "$NOTIFIED" && break
+  sleep 0.1
+done
 grep -q '^built$' "$MARKER" || {
   echo "FAIL: did not kick a background rebuild; got $(cat "$MARKER")" >&2
+  exit 1
+}
+grep -q '^notified:.*background build failed' "$NOTIFIED" || {
+  echo "FAIL: the failed background build sent no notification" >&2
   exit 1
 }
 
@@ -128,10 +138,12 @@ sed "s|^DEFAULT_ROOT=\"@ROOT@\"|DEFAULT_ROOT=\"$tmp/src\"|" \
   "$here/asst-live" >"$tmp/bin/installed"
 chmod 755 "$tmp/bin/installed"
 # A copy under the name `asst`, not a symlink back at scripts/asst-live.
+# ASST_NO_REBUILD: a background rebuild here would outlive the script and
+# write into $tmp while the EXIT trap removes it (#45).
 rm -f "$tmp/bin/asst"
 cp "$tmp/bin/installed" "$tmp/bin/asst"
 : >"$MARKER"
-if ! out=$(HOME="$tmp/home" ASST_SRC= PATH="$tmp/bin:$PATH" \
+if ! out=$(HOME="$tmp/home" ASST_SRC= PATH="$tmp/bin:$PATH" ASST_NO_REBUILD=1 \
   XDG_STATE_HOME="$tmp/state" MARKER="$MARKER" "$tmp/bin/asst" x 2>&1); then
   echo "FAIL: installed wrapper exited non-zero: $out" >&2
   exit 1
