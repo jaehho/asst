@@ -162,6 +162,9 @@ pub enum Msg {
     Complete(String),
     Reopen(String),
     Edit(String, Box<Change>),
+    /// A schedule picked for a task: the change it makes to the task as
+    /// the window holds it now, if any.
+    Schedule(String, crate::pickers::Schedule),
     EditMany(Vec<(String, Change)>),
     /// New custom-order numbers after a drag.
     Reorder(Vec<(String, i64)>),
@@ -172,6 +175,15 @@ pub enum Msg {
     Duplicate(String),
     Copy(String),
     Move(String, String),
+    /// Open a picker from the menu of the task with this UID, from the task
+    /// as it is now, on its row (the menu's anchor, or the row that shows it
+    /// by then) at a point.
+    Pick(
+        String,
+        crate::row::Picker,
+        glib::SendWeakRef<gtk::Widget>,
+        gdk::Rectangle,
+    ),
     DropTask(String, Nav),
     /// Dropped on a matrix box: move priority and due so it lands there.
     DropQuadrant(String, Quadrant),
@@ -1244,7 +1256,7 @@ impl Component for Window {
         w: &mut Widgets,
         msg: Msg,
         sender: ComponentSender<Self>,
-        _root: &adw::ApplicationWindow,
+        root: &adw::ApplicationWindow,
     ) {
         let tx: Tx = sender.input_sender().clone();
         // Not something done in the window: a rebuild for it can wait out
@@ -1433,6 +1445,29 @@ impl Component for Window {
                             .map(|t| format!("Reopened {}", quoted(&t.task.summary))),
                     )
                 });
+            }
+            Msg::Schedule(href, s) => {
+                if let Some(c) = self
+                    .find(&href)
+                    .and_then(|t| crate::row::schedule_change(t, &s))
+                {
+                    tx.emit(Msg::Edit(href, Box::new(c)));
+                }
+            }
+            Msg::Pick(uid, kind, anchor, at) => {
+                if let Some(t) = self.find_uid(&uid) {
+                    let lists = self.view_pickable();
+                    crate::row::show_picker(
+                        kind,
+                        t,
+                        &lists,
+                        self.prefs.sunday_first,
+                        root.upcast_ref(),
+                        anchor.upgrade(),
+                        at,
+                        &tx,
+                    );
+                }
             }
             Msg::Edit(href, change) => {
                 self.apply_typed(&href, &change);
@@ -2838,6 +2873,15 @@ impl Window {
             .iter()
             .chain(self.completed.iter().flatten())
             .find(|t| t.href == href)
+    }
+
+    /// A task by its UID, which a move to another list keeps and its href
+    /// does not.
+    fn find_uid(&self, uid: &str) -> Option<&TaskView> {
+        self.open
+            .iter()
+            .chain(self.completed.iter().flatten())
+            .find(|t| t.task.uid == uid)
     }
 
     fn in_view(&self, href: &str) -> bool {
@@ -4496,15 +4540,7 @@ impl Window {
                 };
                 let at = gdk::Rectangle::new(120, 16, 1, 1);
                 let tx: Tx = sender.input_sender().clone();
-                let menu = crate::row::task_menu(
-                    &t,
-                    &self.view_pickable(),
-                    self.now(),
-                    self.prefs.sunday_first,
-                    row.upcast_ref(),
-                    at,
-                    &tx,
-                );
+                let menu = crate::row::task_menu(&t, self.now(), row.upcast_ref(), at, &tx);
                 crate::row::show_at(&menu, row, at);
             }
             "popup" => match arg {

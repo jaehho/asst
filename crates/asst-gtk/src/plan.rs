@@ -675,8 +675,6 @@ fn task_list(
                 select_mode: o.select_mode,
                 selecting: false,
                 selected: o.selected.contains(&t.href),
-                lists: o.lists,
-                sunday_first: o.sunday_first,
                 on_drop: None,
             },
             tx,
