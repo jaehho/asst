@@ -65,6 +65,8 @@ trait Location {
     fn latitude(&self) -> zbus::Result<f64>;
     #[zbus(property)]
     fn longitude(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn accuracy(&self) -> zbus::Result<f64>;
 }
 
 #[zbus::proxy(
@@ -131,6 +133,13 @@ fn has_alarms(daemon: &Daemon) -> bool {
         .unwrap_or(false)
 }
 
+/// GeoClue's EXACT level. GeoClue starts only the sources at or below the
+/// level a client asks for, and below STREET it blurs wifi fixes on
+/// purpose, so anything less never gives a fix a 100 m radius can use
+/// (#43). Each fix is still checked against each radius: see
+/// [`fine_enough`].
+const REQUESTED_ACCURACY: u32 = 8;
+
 /// How long a started client may stay silent before we say so.
 const NO_FIX_AFTER: Duration = Duration::from_secs(120);
 
@@ -138,6 +147,15 @@ const NO_FIX_AFTER: Duration = Duration::from_secs(120);
 const NO_POSITION: &str = "This computer has no way to tell where it is (GeoClue \
     reports no position: no GPS, and no working wifi source), so location \
     reminders can't ring here.";
+
+/// What the status says when every fix is coarser than every reminder's
+/// radius, as one from the IP address is.
+fn too_coarse(accuracy: f64) -> String {
+    format!(
+        "This computer knows where it is only to within {accuracy:.0} m, too \
+         coarse for its location reminders, so they can't ring here."
+    )
+}
 
 /// What the status says when GeoClue cannot be talked to at all.
 fn geoclue_down(error: &str) -> String {
@@ -283,7 +301,7 @@ async fn one_round(
             .await
             .map_err(|e| e.to_string())?;
         client
-            .set_requested_accuracy_level(4)
+            .set_requested_accuracy_level(REQUESTED_ACCURACY)
             .await
             .map_err(|e| e.to_string())?;
         client
@@ -314,22 +332,42 @@ async fn one_round(
     };
     log::info!("geoclue: client started; {}", geoclue_state().await);
     let mut fixed = false;
+    // A fix some reminder's radius can use. GeoClue often sends the coarse
+    // fix from the IP address first and a finer one seconds later, so a
+    // coarse fix is judged only when the silence runs out (#43).
+    let mut usable = false;
+    let mut finest_coarse: Option<f64> = None;
+    let mut silence_over = false;
     let silence = tokio::time::sleep(NO_FIX_AFTER);
     tokio::pin!(silence);
     loop {
-        let position;
+        let fix;
         tokio::select! {
-            () = &mut silence, if !fixed => {
-                // Once per round; the sleep stays done, so the branch is off.
-                fixed = true;
-                log::warn!(
-                    "GeoClue has reported no position in {}s (no GPS, and no \
-                     working wifi/IP source?); location reminders cannot ring \
-                     until it has one",
-                    NO_FIX_AFTER.as_secs()
-                );
+            () = &mut silence, if !usable && !silence_over => {
+                // Once per round: the sleep stays done.
+                silence_over = true;
+                let why = match finest_coarse {
+                    Some(accuracy) => {
+                        log::warn!(
+                            "GeoClue has given no fix finer than ±{accuracy:.0} m in \
+                             {}s, coarser than every place reminder's radius; \
+                             location reminders cannot ring until it has one",
+                            NO_FIX_AFTER.as_secs()
+                        );
+                        too_coarse(accuracy)
+                    }
+                    None => {
+                        log::warn!(
+                            "GeoClue has reported no position in {}s (no GPS, and no \
+                             working wifi/IP source?); location reminders cannot ring \
+                             until it has one",
+                            NO_FIX_AFTER.as_secs()
+                        );
+                        NO_POSITION.to_string()
+                    }
+                };
                 log::info!("geoclue: silent; {}", geoclue_state().await);
-                unavailable(daemon, session, NO_POSITION.to_string()).await;
+                unavailable(daemon, session, why).await;
                 continue;
             }
             signal = updates.next() => {
@@ -341,7 +379,7 @@ async fn one_round(
                         continue;
                     }
                 };
-                let (lat, lon) = match position_of(&conn, &args.new).await {
+                let at = match position_of(&conn, &args.new).await {
                     Ok(at) => at,
                     Err(e) => {
                         log::warn!("reading a position: {e}");
@@ -350,10 +388,15 @@ async fn one_round(
                 };
                 if !fixed {
                     // First fix of the round only; coordinates to ~100 m.
-                    log::info!("geoclue: first fix {lat:.3},{lon:.3}");
+                    log::info!(
+                        "geoclue: first fix {:.3},{:.3} ±{:.0} m",
+                        at.lat,
+                        at.lon,
+                        at.accuracy
+                    );
                 }
                 fixed = true;
-                position = (lat, lon);
+                fix = at;
             }
             _ = daemon.places_woken() => {
                 // Keep the subscription unless the last location alarm went.
@@ -363,9 +406,12 @@ async fn one_round(
                 continue;
             }
         }
-        let (lat, lon) = position;
-        daemon.set_location_problem(None);
-        check(daemon, session, inside, lat, lon);
+        if check(daemon, session, inside, &fix) {
+            usable = true;
+            daemon.set_location_problem(None);
+        } else if !usable {
+            finest_coarse = Some(finest_coarse.map_or(fix.accuracy, |a| a.min(fix.accuracy)));
+        }
     }
 }
 
@@ -392,11 +438,16 @@ async fn geoclue_state() -> String {
     }
 }
 
+/// A position from GeoClue, and how far from it the truth may be.
+struct Fix {
+    lat: f64,
+    lon: f64,
+    /// Metres.
+    accuracy: f64,
+}
+
 /// The coordinates of a GeoClue location object.
-async fn position_of(
-    conn: &zbus::Connection,
-    path: &OwnedObjectPath,
-) -> Result<(f64, f64), String> {
+async fn position_of(conn: &zbus::Connection, path: &OwnedObjectPath) -> Result<Fix, String> {
     let location = LocationProxy::builder(conn)
         .path(path.clone())
         .map_err(|e| e.to_string())?
@@ -405,17 +456,24 @@ async fn position_of(
         .map_err(|e| e.to_string())?;
     let lat = location.latitude().await.map_err(|e| e.to_string())?;
     let lon = location.longitude().await.map_err(|e| e.to_string())?;
-    Ok((lat, lon))
+    let accuracy = location.accuracy().await.map_err(|e| e.to_string())?;
+    Ok(Fix { lat, lon, accuracy })
 }
 
 /// Ring every open task's alarm whose radius now holds the position, once
-/// per arrival.
-fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, lat: f64, lon: f64) {
+/// per arrival. An alarm whose radius is finer than the fix is left as it
+/// was, neither rung nor cleared. Whether any alarm could use the fix.
+fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, fix: &Fix) -> bool {
     let mut guard = inside.lock().unwrap_or_else(|p| p.into_inner());
+    let mut used = false;
     for row in daemon.store().with_location_alarms().unwrap_or_default() {
         for a in &row.task.location_alarms {
+            if !fine_enough(fix.accuracy, a.radius) {
+                continue;
+            }
+            used = true;
             let key = alarm_key(a);
-            if metres(lat, lon, a.lat, a.lon) > f64::from(a.radius) {
+            if metres(fix.lat, fix.lon, a.lat, a.lon) > f64::from(a.radius) {
                 guard.remove(&(row.href.clone(), key));
                 continue;
             }
@@ -431,6 +489,13 @@ fn check(daemon: &Daemon, conn: &zbus::Connection, inside: &Inside, lat: f64, lo
             });
         }
     }
+    used
+}
+
+/// Whether a fix that may be `accuracy` metres off can tell if it is
+/// inside a radius of `radius` metres.
+fn fine_enough(accuracy: f64, radius: u32) -> bool {
+    accuracy <= f64::from(radius)
 }
 
 fn alarm_key(a: &LocationAlarm) -> String {
@@ -488,6 +553,15 @@ fn metres(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_fix_finer_than_the_radius_counts() {
+        assert!(fine_enough(30.0, 100));
+        assert!(fine_enough(100.0, 100));
+        // GeoClue's IP source, at city level.
+        assert!(!fine_enough(25_000.0, 100));
+        assert!(!fine_enough(f64::NAN, 100));
+    }
 
     #[test]
     fn a_radius_of_100_m_holds_the_same_point() {
