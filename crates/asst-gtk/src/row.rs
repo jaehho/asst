@@ -33,6 +33,12 @@ pub fn dragging() -> Option<String> {
     DRAGGING.with(|d| d.borrow().clone())
 }
 
+/// No drag is in the air: it ended, or its row left the window, after which
+/// nothing would say that it ended.
+pub fn forget_drag() {
+    DRAGGING.with(|d| *d.borrow_mut() = None);
+}
+
 pub struct RowOpts {
     pub now: DateTime<Tz>,
     pub show_list: bool,
@@ -333,8 +339,10 @@ pub fn task_row(t: &TaskView, o: &RowOpts, tx: &Tx) -> gtk::ListBoxRow {
                 src.set_icon(Some(&gtk::WidgetPaintable::new(Some(&item))), 12, 12);
             }
         });
-        drag.connect_drag_end(|_, _, _| {
-            DRAGGING.with(|d| *d.borrow_mut() = None);
+        let tx = tx.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            forget_drag();
+            tx.emit(Msg::Resume);
         });
         row.add_controller(drag);
     }

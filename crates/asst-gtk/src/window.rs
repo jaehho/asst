@@ -536,6 +536,8 @@ pub struct Window {
     /// both follow this cursor; slots are keyed by date, so this is just
     /// the day the grid is looking at.
     day_day: chrono::NaiveDate,
+    /// The date the window last took for today (`follow_today`).
+    today: chrono::NaiveDate,
     /// The Day tray's No date section is unfolded. Not kept: it starts shut.
     no_date_open: bool,
     /// Minute pinned at a viewport y across the next zoom rebuild.
@@ -1209,6 +1211,7 @@ impl Component for Window {
         });
 
         let nav = Nav::from_key(&prefs.view).unwrap_or(Nav::Inbox);
+        let today = pickers::now().date_naive();
         let mut model = Window {
             nav,
             lists: Vec::new(),
@@ -1216,7 +1219,8 @@ impl Component for Window {
             completed: None,
             blocks: Vec::new(),
             events: HashMap::new(),
-            day_day: chrono::Local::now().date_naive(),
+            day_day: today,
+            today,
             no_date_open: false,
             status: None,
             links: Vec::new(),
@@ -3057,6 +3061,36 @@ impl Window {
             .collect()
     }
 
+    /// At midnight, or after a sleep across one, move what was on today to
+    /// the new day: the day on view, and an add card with nothing in it. A
+    /// day stepped to stays. Not under a drag or while something is typed,
+    /// which belong to the day they began on; the next `render` after them
+    /// moves it.
+    fn follow_today(&mut self, w: &Widgets, sender: &ComponentSender<Self>) {
+        let today = self.now().date_naive();
+        if today == self.today {
+            return;
+        }
+        let typing = (self.editing.is_some() && w.editor.typing())
+            || (self.adding.is_some() && w.add_card.holds_draft());
+        if typing || dragging() {
+            self.dirty = true;
+            return;
+        }
+        let was = std::mem::replace(&mut self.today, today);
+        if self.adding == Some(Target::Day(was)) {
+            self.adding = Some(Target::Day(today));
+            w.add_card.set_target(Target::Day(today));
+        }
+        let day = day_after_midnight(self.day_day, was, today);
+        if day != self.day_day {
+            self.day_day = day;
+            if self.nav == Nav::Day {
+                self.reload_blocks(sender, day);
+            }
+        }
+    }
+
     /// Load the events of the day on view, or of its week, then pull the
     /// day from ActivityWatch and load its `blocks`. The week draws no
     /// tracked time, so it asks ActivityWatch for nothing.
@@ -3163,6 +3197,7 @@ impl Window {
         target: Option<Target>,
     ) {
         self.close_editor(w, sender);
+        self.follow_today(w, sender);
         let target = target.unwrap_or_else(|| self.default_target());
         if self.adding.as_ref() != Some(&target) {
             let _ = w.add_card.save_draft();
@@ -3846,6 +3881,7 @@ impl Window {
             return;
         }
         self.dirty = false;
+        self.follow_today(w, sender);
         let tx: Tx = sender.input_sender().clone();
         let now = self.now();
         // A slot is window-local and follows its task: when the task goes,
@@ -3963,9 +3999,10 @@ impl Window {
                     "nav",
                     part(|h| {
                         self.nav.key().hash(h);
-                        // Day steps change `day_day`, not the wall-clock date.
+                        // Day steps change `day_day`, not the wall-clock date;
+                        // Carry and the week's highlight name today.
                         match self.nav {
-                            Nav::Day => (self.day_day, self.prefs.day_week).hash(h),
+                            Nav::Day => (self.day_day, self.today, self.prefs.day_week).hash(h),
                             _ => now.date_naive().hash(h),
                         }
                     }),
@@ -4129,10 +4166,12 @@ impl Window {
             }
         }
         let settling = passive && self.settle_until.is_some_and(|u| Instant::now() < u);
-        if key != self.shown && (typing || settling || self.folding.is_some()) {
+        let dragged = passive && dragging();
+        if key != self.shown && (typing || settling || dragged || self.folding.is_some()) {
             // A rebuild takes the field from under the keyboard, and an input
             // method's composition with it: wait until typing moves on. It
-            // would also cut short a card folding or rows coming and going.
+            // would also cut short a drag, a card folding or rows coming and
+            // going.
             self.dirty = true;
         } else if key != self.shown {
             self.shown = key;
@@ -4236,6 +4275,7 @@ impl Window {
                 follow.connect_enter(move |_| tx.emit(Msg::CursorTo(href.clone())));
                 row.add_controller(follow);
             }
+            crate::row::forget_drag();
             crate::devel::BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             w.clamp.set_child(Some(&built.root));
             // On screen now, so what opens can slide.
@@ -5313,6 +5353,17 @@ fn add_target(nav: &Nav, inbox: Option<&str>, today: NaiveDate, viewed: NaiveDat
     }
 }
 
+/// Whether a task is being dragged, on the Day grid or from its row.
+fn dragging() -> bool {
+    crate::row::dragging().is_some() || plan::ghost_on_view()
+}
+
+/// The day Day shows once today is no longer `was`: today again if it showed
+/// today, else the day it was stepped to.
+fn day_after_midnight(viewed: NaiveDate, was: NaiveDate, today: NaiveDate) -> NaiveDate {
+    if viewed == was { today } else { viewed }
+}
+
 /// Where the add card still is for `add-task` to leave it, or none to open it
 /// where the view adds. An empty one whose day has passed starts over: left
 /// open overnight, it would date the next task yesterday.
@@ -5764,6 +5815,16 @@ mod tests {
             add_target(&Nav::Inbox, inbox, today, viewed),
             Target::List("/u/inbox/".into())
         );
+    }
+
+    #[test]
+    fn a_new_day_moves_the_view_of_today_and_not_a_day_stepped_to() {
+        let dec = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        assert_eq!(day_after_midnight(dec(24), dec(24), dec(25)), dec(25));
+        assert_eq!(day_after_midnight(dec(23), dec(24), dec(25)), dec(23));
+        assert_eq!(day_after_midnight(dec(26), dec(24), dec(25)), dec(26));
+        // West across midnight, today is the day before.
+        assert_eq!(day_after_midnight(dec(25), dec(25), dec(24)), dec(24));
     }
 
     #[test]
