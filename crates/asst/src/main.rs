@@ -29,7 +29,7 @@ use asst_core::api::{
 };
 use asst_core::fmt;
 use asst_core::github::FollowRename;
-use asst_core::store::{LogRow, Query, Store, View};
+use asst_core::store::{GH_LOG_KEEP, LogRow, Query, Store, View};
 use asst_core::sync::Report;
 use asst_core::task::priority_level;
 use asst_core::track;
@@ -251,6 +251,10 @@ enum ProjectsCmd {
         /// Only this repo's rows
         #[arg(long, value_name = "OWNER/REPO")]
         repo: Option<String>,
+        /// Print the notes this row says were replaced, whole, and nothing
+        /// else. The row's undo command has its number
+        #[arg(long, value_name = "ROW", conflicts_with_all = ["limit", "repo"])]
+        notes: Option<i64>,
     },
 }
 
@@ -752,8 +756,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Cmd::Projects {
-            action: Some(ProjectsCmd::Log { limit, repo }),
+            action: Some(ProjectsCmd::Log { limit, repo, notes }),
         } => {
+            // A row that is asked for by its number can be any the log keeps
+            let limit = match notes {
+                Some(_) => u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX),
+                None => limit,
+            };
             let raw = match proxy
                 .link_log(repo.as_deref().map_or("", str::trim), limit)
                 .await
@@ -762,6 +771,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 Err(e) if projects::is_unknown_method(&e) => bail!(projects::OLD_DAEMON),
                 Err(e) => return Err(e.into()),
             };
+            if let Some(id) = notes {
+                let rows: Vec<LogRow> = serde_json::from_str(&raw)?;
+                let row = rows.iter().find(|r| r.id == id);
+                let Some((_, notes)) = row.and_then(out::replaced_notes) else {
+                    bail!("the log has no replaced notes in a row {id}");
+                };
+                println!("{notes}");
+                return Ok(());
+            }
             if json {
                 return show_json(&raw);
             }

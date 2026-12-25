@@ -10,7 +10,7 @@ use asst_core::task::priority_level;
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
 
-use crate::projects::{Pending, ProjectLink, Report};
+use crate::projects::{Pending, ProjectLink, Report, quoted};
 
 /// Write to stdout for the `println!` and `print!` in main.rs. The reader
 /// of a pipe that has gone (`asst today | head`) ends the program, as
@@ -360,11 +360,52 @@ fn pending_line(l: &ProjectLink, p: &Pending, r: &Report, zone: Tz) -> String {
     }
 }
 
+/// The task and its notes from before, of a `notes-replaced` row.
+pub fn replaced_notes(row: &LogRow) -> Option<(String, String)> {
+    if row.kind != "notes-replaced" {
+        return None;
+    }
+    let data: serde_json::Value = serde_json::from_str(row.data.as_deref()?).ok()?;
+    let word = |key: &str| data.get(key)?.as_str().map(str::to_string);
+    Some((word("uid")?, word("notes")?))
+}
+
+/// How much of a row's replaced notes the log shows.
+const NOTES_LINES: usize = 5;
+const NOTES_WIDTH: usize = 200;
+
+fn notes_block(s: &Style, id: i64, uid: &str, notes: &str) -> String {
+    let mut out: Vec<String> = notes
+        .lines()
+        .take(NOTES_LINES)
+        .map(|line| match line.char_indices().nth(NOTES_WIDTH) {
+            Some((at, _)) => format!("{}…", &line[..at]),
+            None => line.to_string(),
+        })
+        .collect();
+    match notes.lines().count().saturating_sub(NOTES_LINES) {
+        0 => {}
+        1 => out.push(s.dim("… 1 more line")),
+        n => out.push(s.dim(&format!("… {n} more lines"))),
+    }
+    out.push(s.dim(&format!(
+        "Undo: asst edit {} --note=\"$(asst projects log --notes {id})\"",
+        quoted(uid)
+    )));
+    let indented: Vec<String> = out
+        .iter()
+        .map(|line| format!("    {line}").trim_end().to_string())
+        .collect();
+    indented.join("\n")
+}
+
 /// `asst projects log`: newest first, one row per line. What a row did, and
 /// why, is its text; the undo is in it where there is one. `repo` is the
 /// filter it was asked for, to say what an empty answer is the answer to.
 /// Who made a row is a column only when it was not asstd: `asst projects
-/// log` is what asstd did, and a column of the same word is no news.
+/// log` is what asstd did, and a column of the same word is no news. Notes
+/// that were replaced are shown under their row, cut short when they are
+/// long, with the command that puts them back whole.
 pub fn log_text(s: &Style, rows: &[LogRow], zone: Tz, repo: Option<&str>) -> String {
     if rows.is_empty() {
         return s.dim(&match repo {
@@ -384,7 +425,11 @@ pub fn log_text(s: &Style, rows: &[LogRow], zone: Tz, repo: Option<&str>) -> Str
                 .map(|t| t.with_timezone(&zone).format("%Y-%m-%d %H:%M").to_string())
                 .unwrap_or_else(|| "?".into());
             let by = by_w.map_or(String::new(), |w| s.dim(&format!("{:<w$}  ", r.by)));
-            format!("{}  {:<kind_w$}  {by}{}", s.dim(&when), r.kind, r.text)
+            let row = format!("{}  {:<kind_w$}  {by}{}", s.dim(&when), r.kind, r.text);
+            match replaced_notes(r) {
+                Some((uid, notes)) => format!("{row}\n{}", notes_block(s, r.id, &uid, &notes)),
+                None => row,
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -982,6 +1027,47 @@ Labels
             r#"2026-10-18 12:00  list-kept     jaehho/work is now jaehho/job; its list was not renamed: the list is called "Work stuff", not "work"
 2026-10-18 12:00  repo-renamed  jaehho/work is now jaehho/job (GitHub id 2001); the link moved with it
 2026-10-18 12:00  list-renamed  renamed list "champalimaud" to "lab": jaehho/champalimaud is now jaehho/lab (GitHub id 1379104005). Undo: asst list rename lab champalimaud"#
+        );
+    }
+
+    #[test]
+    fn replaced_notes_are_shown_under_their_row_and_whole_on_request() {
+        let row = |notes: &str| LogRow {
+            id: 12,
+            data: Some(serde_json::json!({ "uid": "A-1", "notes": notes }).to_string()),
+            ..log_row(
+                at(10, 18),
+                "notes-replaced",
+                "auto",
+                "replaced the notes of \"One\"",
+            )
+        };
+        assert_eq!(
+            log_text(&plain(), &[row("Mine.\n\nMore."), row("x")], ny(), None),
+            r#"2026-10-18 12:00  notes-replaced  replaced the notes of "One"
+    Mine.
+
+    More.
+    Undo: asst edit "A-1" --note="$(asst projects log --notes 12)"
+2026-10-18 12:00  notes-replaced  replaced the notes of "One"
+    x
+    Undo: asst edit "A-1" --note="$(asst projects log --notes 12)""#
+        );
+
+        let long = format!("{}\n2\n3\n4\n5\n6\n7", "한".repeat(201));
+        let shown = log_text(&plain(), &[row(&long)], ny(), None);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines[1], format!("    {}…", "한".repeat(200)));
+        assert_eq!(lines[5..7], ["    5", "    … 2 more lines"]);
+        assert_eq!(lines.len(), 8);
+        assert_eq!(
+            replaced_notes(&row(&long)),
+            Some(("A-1".to_string(), long)),
+            "the whole of it"
+        );
+        assert_eq!(
+            replaced_notes(&log_row(at(10, 18), "list-kept", "auto", "x")),
+            None
         );
     }
 

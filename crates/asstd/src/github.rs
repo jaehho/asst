@@ -16,7 +16,7 @@ use asst_core::caldav::RemoteError;
 use asst_core::github::{
     self, Change, GitHub, Issue, Observed, Op, Pair, Ref, RepoInfo, Target, Verdict, limits,
 };
-use asst_core::store::{GhLinkRow, NewLog, Store};
+use asst_core::store::{GH_LOG_KEEP, GhLinkRow, NewLog, Store};
 use asst_core::task::{Edit, Task};
 use chrono::{DateTime, Utc};
 
@@ -698,7 +698,8 @@ async fn pass(
             .filter(|r| !anyway.contains(&r.task.uid))
             .map(|r| r.task.uid.as_str())
             .collect();
-        let ops = github::plan_holding(&issues, &tasks, &pairs, &held);
+        let sent = daemon.gh_sent(repo);
+        let ops = github::plan_holding(&issues, &tasks, &pairs, &held, &sent);
         let waiting = tasks
             .iter()
             .filter(|t| t.open && held.contains(t.id.as_str()))
@@ -769,6 +770,37 @@ fn if_linked<'a>(
     Ok(linked.then_some(store))
 }
 
+/// Write down the notes a merge is about to replace. A merge that failed
+/// after this is planned again on every pass, and its notes are in the log.
+fn log_replaced(store: &Store, repo: &str, list: &str, to: &Pair, notes: &str) -> Result<()> {
+    const KIND: &str = "notes-replaced";
+    let data = serde_json::json!({ "number": to.number, "uid": to.uid, "notes": notes });
+    let data = data.to_string();
+    let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
+    let rows = store.gh_log_recent(Some(repo), kept)?;
+    if rows
+        .iter()
+        .any(|r| r.kind == KIND && r.data.as_deref() == Some(&data))
+    {
+        return Ok(());
+    }
+    let text = format!(
+        "replaced the notes of {:?} with those of issue {repo}#{}, which win when each side has \
+         its own",
+        to.title, to.number
+    );
+    store.gh_log_add(&NewLog {
+        at: Utc::now(),
+        repo,
+        list: Some(list),
+        kind: KIND,
+        text: &text,
+        data: Some(&data),
+        by: AUTO,
+    })?;
+    Ok(())
+}
+
 /// How far an op got on this side.
 enum Here {
     /// The repo is not linked to the list any more, and nothing was done.
@@ -794,24 +826,34 @@ fn apply_here(
         return Ok(Here::Unlinked);
     };
     let mut href = String::new();
+    let mut planned = None;
     if let Some(uid) = op.task() {
         let rows = store.list_tasks(list)?;
         let now = rows.into_iter().find(|r| r.task.uid == uid);
-        let planned = tasks.iter().find(|t| t.id == uid);
+        planned = tasks.iter().find(|t| t.id == uid);
         if now.as_ref().map(|r| item(&r.task)).as_ref() != planned {
             return Ok(Here::Done);
         }
         href = now.map(|r| r.href).unwrap_or_default();
     }
     match op {
-        Op::Merge { task, .. } => {
-            if !task.is_empty() {
-                edit_task(&mut store, &href, task)?;
+        Op::Merge(m) => {
+            if let Some(notes) = &m.replaced {
+                log_replaced(&store, repo, list, &m.agreed, notes)?;
+            }
+            if !m.task.is_empty() {
+                edit_task(&mut store, &href, &m.task)?;
                 *changed = true;
             }
             return Ok(Here::Send);
         }
-        Op::CloseIssue { .. } | Op::NewIssue { .. } => return Ok(Here::Send),
+        Op::NewIssue { .. } => {
+            if let Some(task) = planned {
+                daemon.gh_sending(repo, task.clone());
+            }
+            return Ok(Here::Send);
+        }
+        Op::CloseIssue { .. } => return Ok(Here::Send),
         Op::CompleteTask { number, .. } => {
             // Completing a repeating task only moves it to its next date,
             // still open, and the next pass would open a new issue for it.
@@ -824,17 +866,6 @@ fn apply_here(
         }
         Op::Unpair { number } => {
             store.gh_unpair(repo, *number)?;
-        }
-        Op::Adopt { number, uid, title } => {
-            let pair = Pair {
-                number: *number,
-                uid: uid.clone(),
-                title: title.clone(),
-                open: true,
-                body: None,
-                priority: 0,
-            };
-            store.gh_pair(repo, &pair)?;
         }
         Op::NewTask {
             number,
@@ -889,31 +920,15 @@ async fn apply(
         Here::Send => {}
     }
     match op {
-        Op::Merge {
-            number,
-            uid,
-            issue,
-            title,
-            open,
-            body,
-            priority,
-            ..
-        } => {
-            if !issue.is_empty() {
-                gh.update(repo, number, &issue, false).await?;
+        Op::Merge(m) => {
+            if !m.issue.is_empty() {
+                gh.update(repo, m.agreed.number, &m.issue, false).await?;
             }
-            let pair = Pair {
-                number,
-                uid,
-                title,
-                open,
-                body,
-                priority,
-            };
             let Some(store) = if_linked(daemon, repo, list)? else {
                 return Ok(false);
             };
-            store.gh_pair(repo, &pair)?;
+            store.gh_pair(repo, &m.agreed)?;
+            daemon.gh_paired(repo, &m.agreed.uid);
         }
         Op::CloseIssue { number, .. } => {
             let close = Change {
@@ -952,8 +967,9 @@ async fn apply(
                 return Ok(false);
             };
             store.gh_pair(repo, &pair)?;
+            daemon.gh_paired(repo, &pair.uid);
         }
-        Op::CompleteTask { .. } | Op::Unpair { .. } | Op::Adopt { .. } | Op::NewTask { .. } => {}
+        Op::CompleteTask { .. } | Op::Unpair { .. } | Op::NewTask { .. } => {}
     }
     Ok(true)
 }
@@ -2044,6 +2060,115 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The change a client asks for when he writes a task's notes.
+    fn notes(text: &str) -> asst_core::api::Change {
+        asst_core::api::Change {
+            description: Some(Some(text.into())),
+            ..Default::default()
+        }
+    }
+
+    fn notes_of(rig: &Rig, uid: &str) -> String {
+        let task = rig.daemon.get(uid).unwrap().task;
+        task.description.unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn notes_typed_just_after_linking_are_kept() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let there = [issue(1, "Fix the plot", Some("The axis is cut."), &[])];
+        let issues = rig.serve_issues("jaehho/demo", &there);
+        let uid = rig.typed("jaehho/demo", "Fix the plot", &[]);
+        assert_eq!(rig.go().await, Round::Done);
+        rig.daemon.edit(&uid, &notes("Just typed.")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(notes_of(&rig, &uid), "Just typed.");
+        assert_eq!(issues.lock().unwrap()[0]["body"], "Just typed.");
+    }
+
+    #[tokio::test]
+    async fn notes_edited_after_a_lost_answer_are_kept() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let old = [Edit::Description(Some("Old.".into()))];
+        let uid = rig.typed("jaehho/demo", "One", &old);
+        let other = rig.typed("jaehho/demo", "Two", &old);
+        let post = "/repos/jaehho/demo/issues";
+        rig.fake.reply("POST", post, Reply::hang());
+        assert_eq!(rig.go().await, Round::Offline);
+        rig.fake.reply("POST", post, Reply::status(403));
+        assert_eq!(rig.go().await, Round::Done);
+
+        // One was made. Two was not, and someone else opened an issue with
+        // that title and nothing in it
+        let there = [
+            issue(1, "One", Some("Old."), &[]),
+            issue(2, "Two", None, &[]),
+        ];
+        let issues = rig.serve_issues("jaehho/demo", &there);
+        rig.daemon
+            .edit(&uid, &notes("Old. And a new paragraph."))
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(notes_of(&rig, &uid), "Old. And a new paragraph.");
+        assert_eq!(notes_of(&rig, &other), "Old.");
+        let now = issues.lock().unwrap().clone();
+        assert_eq!(now[0]["body"], "Old. And a new paragraph.");
+        assert_eq!(now[1]["body"], "Old.");
+        assert!(rig.log().is_empty(), "nothing was replaced here");
+    }
+
+    #[tokio::test]
+    async fn notes_an_issue_replaces_are_kept_whole_in_the_log() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let there = [issue(1, "One", Some("Old."), &[])];
+        let issues = rig.serve_issues("jaehho/demo", &there);
+        assert_eq!(rig.go().await, Round::Done);
+        let uid = Rig::all_but(&rig.daemon, "jaehho/demo", "").remove(0);
+        // An edit of the issue replaces only what GitHub had
+        issues.lock().unwrap()[0]["body"] = "Older.".into();
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(notes_of(&rig, &uid), "Older.");
+        assert!(rig.log().is_empty());
+
+        rig.daemon.unlink("jaehho/demo").unwrap();
+        let mine = "Older, and mine:\n\n- \"quoted\"\n- 한글";
+        rig.daemon.edit(&uid, &notes(mine)).unwrap();
+        rig.daemon.link("demo", "jaehho/demo").unwrap();
+        for _ in 0..3 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(notes_of(&rig, &uid), "Older.", "the issue wins");
+        let log = rig.log();
+        assert_eq!(log.len(), 1, "said once");
+        assert_eq!(
+            (log[0].kind.as_str(), log[0].by.as_str()),
+            ("notes-replaced", "auto")
+        );
+        assert_eq!(
+            log[0].text,
+            "replaced the notes of \"One\" with those of issue jaehho/demo#1, which win when \
+             each side has its own"
+        );
+        let data: serde_json::Value =
+            serde_json::from_str(log[0].data.as_deref().unwrap()).unwrap();
+        assert_eq!(data["notes"], mine);
+        assert_eq!(data["uid"], uid);
+
+        // Put back, they are the side that moved
+        rig.daemon.edit(&uid, &notes(mine)).unwrap();
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(notes_of(&rig, &uid), mine);
+        assert_eq!(issues.lock().unwrap()[0]["body"], mine);
+        assert_eq!(rig.log().len(), 1);
     }
 
     #[tokio::test]

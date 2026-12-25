@@ -7,7 +7,7 @@
 //! whether it is still the one linked, and whether its list follows a rename.
 //! `publishable` decides what a repo anyone can read may be given.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -98,20 +98,22 @@ impl Change {
     }
 }
 
+/// Change the task and the issue, then remember what the two agree on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merge {
+    pub task: Change,
+    pub issue: Change,
+    pub agreed: Pair,
+    /// The task's notes, when `task` replaces them and GitHub never had
+    /// them: nothing else keeps them.
+    pub replaced: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
-    /// A pair where a side moved: change the task and the issue, then
-    /// remember the agreed fields.
-    Merge {
-        number: u32,
-        uid: String,
-        task: Change,
-        issue: Change,
-        title: String,
-        open: bool,
-        body: Option<String>,
-        priority: u8,
-    },
+    /// A pair where a side moved, or an open issue and an open task with the
+    /// same title, to be paired.
+    Merge(Box<Merge>),
     /// The task left the list: close the issue as not planned, unpair.
     CloseIssue { number: u32, uid: String },
     /// The issue left GitHub (deleted, transferred): complete the task, a
@@ -119,14 +121,6 @@ pub enum Op {
     CompleteTask { number: u32, uid: String },
     /// Both sides are done with each other; nothing to change.
     Unpair { number: u32 },
-    /// An open issue and an open task with the same title: pair them. The
-    /// title is all they have agreed on, so the pair remembers no body and
-    /// no priority, and the next pass takes each from the side that has it.
-    Adopt {
-        number: u32,
-        uid: String,
-        title: String,
-    },
     /// An open issue with no task: make one, pair them.
     NewTask {
         number: u32,
@@ -147,10 +141,9 @@ impl Op {
     /// The task whose state the op was planned on.
     pub fn task(&self) -> Option<&str> {
         match self {
-            Op::Merge { uid, .. }
-            | Op::CloseIssue { uid, .. }
+            Op::Merge(m) => Some(&m.agreed.uid),
+            Op::CloseIssue { uid, .. }
             | Op::CompleteTask { uid, .. }
-            | Op::Adopt { uid, .. }
             | Op::NewIssue { uid, .. } => Some(uid),
             Op::Unpair { .. } | Op::NewTask { .. } => None,
         }
@@ -173,18 +166,23 @@ pub fn publishable(private: bool, source: Option<&str>) -> bool {
 /// Everything one pass changes, from every issue of the repo (a full
 /// listing, pull requests left out), every task of the list, and the pairs.
 pub fn plan(issues: &[Issue], tasks: &[Ref], pairs: &[Pair]) -> Vec<Op> {
-    plan_holding(issues, tasks, pairs, &HashSet::new())
+    plan_holding(issues, tasks, pairs, &HashSet::new(), &HashMap::new())
 }
 
 /// `plan`, keeping the tasks in `held` off the repo: none of them opens an
 /// issue or is paired with one by title, so nothing of theirs is
 /// published, and each stays a task. A pair made before is kept and merged
 /// as before; holding a task back never closes or unpairs anything.
+///
+/// `sent` is each task that was sent to be opened as an issue and whose
+/// answer was lost, as it was then. An issue with that title and those notes
+/// is taken for the one that was opened, so what the task says now is newer.
 pub fn plan_holding(
     issues: &[Issue],
     tasks: &[Ref],
     pairs: &[Pair],
     held: &HashSet<&str>,
+    sent: &HashMap<String, Ref>,
 ) -> Vec<Op> {
     let mut ops = Vec::new();
     let paired_numbers: HashSet<u32> = pairs.iter().map(|p| p.number).collect();
@@ -193,7 +191,11 @@ pub fn plan_holding(
         let issue = issues.iter().find(|i| i.id == p.number);
         let task = tasks.iter().find(|t| t.id == p.uid);
         let op = match (issue, task) {
-            (Some(i), Some(t)) => merge(p, i, t),
+            (Some(i), Some(t)) => {
+                let m = merge(p, i, t);
+                let moved = !m.task.is_empty() || !m.issue.is_empty() || m.agreed != *p;
+                moved.then(|| Op::Merge(Box::new(m)))
+            }
             (Some(i), None) if i.open => Some(Op::CloseIssue {
                 number: p.number,
                 uid: p.uid.clone(),
@@ -215,11 +217,27 @@ pub fn plan_holding(
         .filter(|i| i.open && !paired_numbers.contains(&i.id))
     {
         match free.iter().position(|t| t.title == i.title) {
-            Some(at) => ops.push(Op::Adopt {
-                number: i.id,
-                uid: free.remove(at).id.clone(),
-                title: i.title.clone(),
-            }),
+            Some(at) => {
+                let t = free.remove(at);
+                let sent = sent.get(&t.id);
+                // Of the rest only what was sent is agreed on. Anything else
+                // would make the side without notes look like it cleared them.
+                let base = Pair {
+                    number: i.id,
+                    uid: t.id.clone(),
+                    title: i.title.clone(),
+                    open: true,
+                    body: i.body.clone().filter(|b| {
+                        let sent = sent.and_then(|s| s.body.as_ref());
+                        sent == Some(b)
+                    }),
+                    priority: match sent {
+                        Some(s) if s.priority == i.priority => i.priority,
+                        _ => 0,
+                    },
+                };
+                ops.push(Op::Merge(Box::new(merge(&base, i, t))));
+            }
             None => ops.push(Op::NewTask {
                 number: i.id,
                 title: i.title.clone(),
@@ -238,46 +256,41 @@ pub fn plan_holding(
 }
 
 /// A pair's three-way merge, field by field: a side that moved from the
-/// base wins, the issue when both did. `None` when nothing moved.
-fn merge(p: &Pair, i: &Issue, t: &Ref) -> Option<Op> {
+/// base wins, the issue when both did.
+fn merge(p: &Pair, i: &Issue, t: &Ref) -> Merge {
     fn pick<T: Clone + PartialEq>(base: &T, issue: &T, task: &T) -> T {
         if issue != base { issue } else { task }.clone()
     }
-    fn side<Id>(
-        now: &Item<Id>,
-        title: &str,
-        open: bool,
-        body: &Option<String>,
-        priority: u8,
-    ) -> Change {
+    fn side<Id>(now: &Item<Id>, to: &Pair) -> Change {
         Change {
-            title: (now.title.as_str() != title).then(|| title.to_string()),
-            open: (now.open != open).then_some(open),
-            body: (now.body != *body).then(|| body.clone()),
-            priority: (now.priority != priority).then_some(priority),
+            title: (now.title != to.title).then(|| to.title.clone()),
+            open: (now.open != to.open).then_some(to.open),
+            body: (now.body != to.body).then(|| to.body.clone()),
+            priority: (now.priority != to.priority).then_some(to.priority),
             labels: None,
         }
     }
-    let title = pick(&p.title, &i.title, &t.title);
-    let open = pick(&p.open, &i.open, &t.open);
-    let body = pick(&p.body, &i.body, &t.body);
-    let priority = pick(&p.priority, &i.priority, &t.priority);
-    let task = side(t, &title, open, &body, priority);
-    let mut issue = side(i, &title, open, &body, priority);
-    if i.priority != priority {
-        issue.labels = Some(labels_for(&i.labels, priority));
-    }
-    let agreed = title != p.title || open != p.open || body != p.body || priority != p.priority;
-    (!task.is_empty() || !issue.is_empty() || agreed).then(|| Op::Merge {
+    let agreed = Pair {
         number: p.number,
         uid: p.uid.clone(),
+        title: pick(&p.title, &i.title, &t.title),
+        open: pick(&p.open, &i.open, &t.open),
+        body: pick(&p.body, &i.body, &t.body),
+        priority: pick(&p.priority, &i.priority, &t.priority),
+    };
+    let task = side(t, &agreed);
+    let mut issue = side(i, &agreed);
+    if issue.priority.is_some() {
+        issue.labels = Some(labels_for(&i.labels, agreed.priority));
+    }
+    let replaced = (t.body.clone())
+        .filter(|b| task.body.is_some() && t.body != p.body && !b.trim().is_empty());
+    Merge {
         task,
         issue,
-        title,
-        open,
-        body,
-        priority,
-    })
+        agreed,
+        replaced,
+    }
 }
 
 /// What one look at a repo means for its link, given what is stored.
@@ -956,16 +969,20 @@ mod tests {
     }
 
     fn merged(task: Change, issue: Change, title: &str, open: bool) -> Op {
-        Op::Merge {
-            number: 1,
-            uid: "a".into(),
+        merged_as(task, issue, pair(1, "a", title, open))
+    }
+
+    fn merged_as(task: Change, issue: Change, agreed: Pair) -> Op {
+        Op::Merge(Box::new(Merge {
             task,
             issue,
-            title: title.into(),
-            open,
-            body: None,
-            priority: 0,
-        }
+            agreed,
+            replaced: None,
+        }))
+    }
+
+    fn plan_held(issues: &[Issue], tasks: &[Ref], pairs: &[Pair], held: &HashSet<&str>) -> Vec<Op> {
+        plan_holding(issues, tasks, pairs, held, &HashMap::new())
     }
 
     fn title(t: &str) -> Change {
@@ -1089,11 +1106,11 @@ mod tests {
         assert_eq!(
             plan(&issues, &tasks, &[]),
             [
-                Op::Adopt {
-                    number: 1,
-                    uid: "y".into(),
-                    title: "Same".into()
-                },
+                merged_as(
+                    Change::default(),
+                    Change::default(),
+                    pair(1, "y", "Same", true)
+                ),
                 Op::NewTask {
                     number: 2,
                     title: "Only on GitHub".into(),
@@ -1144,22 +1161,21 @@ mod tests {
         i.labels = vec!["bug".into(), "P2".into()];
         assert_eq!(
             plan(&[i.clone()], &[t.clone()], &[base.clone()]),
-            [Op::Merge {
-                number: 1,
-                uid: "a".into(),
-                task: Change {
+            [merged_as(
+                Change {
                     priority: Some(5),
                     ..Change::default()
                 },
-                issue: Change {
+                Change {
                     body: Some(Some("step one".into())),
                     ..Change::default()
                 },
-                title: "Fix it".into(),
-                open: true,
-                body: Some("step one".into()),
-                priority: 5,
-            }]
+                Pair {
+                    body: Some("step one".into()),
+                    priority: 5,
+                    ..pair(1, "a", "Fix it", true)
+                }
+            )]
         );
         // Priority set here: the issue's labels are replaced whole, its
         // other labels kept.
@@ -1170,20 +1186,19 @@ mod tests {
         t.body = None;
         assert_eq!(
             plan(&[i.clone()], &[t.clone()], &[base.clone()]),
-            [Op::Merge {
-                number: 1,
-                uid: "a".into(),
-                task: Change::default(),
-                issue: Change {
+            [merged_as(
+                Change::default(),
+                Change {
                     priority: Some(5),
                     labels: Some(vec!["bug".into(), "P2".into()]),
                     ..Change::default()
                 },
-                title: "Fix it".into(),
-                open: true,
-                body: None,
-                priority: 5,
-            }]
+                Pair {
+                    body: None,
+                    priority: 5,
+                    ..pair(1, "a", "Fix it", true)
+                }
+            )]
         );
         // A body edited on GitHub comes back into the notes; the label
         // dropped there drops the priority here.
@@ -1192,20 +1207,57 @@ mod tests {
         t.priority = 0;
         assert_eq!(
             plan(&[i], &[t], &[base]),
-            [Op::Merge {
-                number: 1,
-                uid: "a".into(),
-                task: Change {
+            [merged_as(
+                Change {
                     body: Some(Some("from the issue".into())),
                     ..Change::default()
                 },
-                issue: Change::default(),
-                title: "Fix it".into(),
-                open: true,
-                body: Some("from the issue".into()),
-                priority: 0,
-            }]
+                Change::default(),
+                Pair {
+                    body: Some("from the issue".into()),
+                    priority: 0,
+                    ..pair(1, "a", "Fix it", true)
+                }
+            )]
         );
+    }
+
+    #[test]
+    fn a_pair_made_by_title_agrees_on_nothing_but_what_was_sent() {
+        let with = |body: Option<&str>| Ref {
+            body: body.map(str::to_string),
+            ..task("a", "Fix it", true)
+        };
+        // (sent before, the issue's notes, the task's; which stand, and
+        // which of the task's are written down)
+        for (sent, there, here, stand, replaced) in [
+            (None, Some("I"), None, Some("I"), None),
+            (None, None, Some("T"), Some("T"), None),
+            (None, Some("I"), Some("T"), Some("I"), Some("T")),
+            (None, Some("S"), Some("S"), Some("S"), None),
+            // The issue is what was sent: the task has moved since
+            (Some("S"), Some("S"), Some("T"), Some("T"), None),
+            (Some("S"), Some("S"), None, None, None),
+            // It is not: another issue, or one edited there since
+            (Some("S"), Some("I"), Some("S"), Some("I"), Some("S")),
+            (Some("S"), None, Some("S"), Some("S"), None),
+        ] {
+            let issue = Issue {
+                body: there.map(str::to_string),
+                ..issue(1, "Fix it", true)
+            };
+            let sent = sent.map(|s| ("a".to_string(), with(Some(s))));
+            let sent: HashMap<String, Ref> = sent.into_iter().collect();
+            let ops = plan_holding(&[issue], &[with(here)], &[], &HashSet::new(), &sent);
+            let [Op::Merge(m)] = ops.as_slice() else {
+                panic!("one merge: {ops:?}");
+            };
+            assert_eq!(
+                (m.agreed.body.as_deref(), m.replaced.as_deref()),
+                (stand, replaced),
+                "{sent:?} {there:?} {here:?}"
+            );
+        }
     }
 
     #[test]
@@ -1234,7 +1286,7 @@ mod tests {
         let held = HashSet::from(["meeting"]);
         // Only the typed task opens an issue
         assert_eq!(
-            plan_holding(&[], &tasks, &[], &held),
+            plan_held(&[], &tasks, &[], &held),
             [Op::NewIssue {
                 uid: "typed".into(),
                 title: "Fix the plot".into(),
@@ -1246,7 +1298,7 @@ mod tests {
         // a pair would carry the task's notes to the issue next pass. The
         // issue gets a task of its own instead.
         assert_eq!(
-            plan_holding(&[issue(4, "Send the draft", true)], &tasks[..1], &[], &held),
+            plan_held(&[issue(4, "Send the draft", true)], &tasks[..1], &[], &held),
             [Op::NewTask {
                 number: 4,
                 title: "Send the draft".into(),
@@ -1255,7 +1307,7 @@ mod tests {
             }]
         );
         // Held back again on every pass: nothing is remembered
-        assert_eq!(plan_holding(&[], &tasks[..1], &[], &held), []);
+        assert_eq!(plan_held(&[], &tasks[..1], &[], &held), []);
         // Unheld, it is published as before
         assert_eq!(plan(&[], &tasks[..1], &[]).len(), 1);
     }
@@ -1268,10 +1320,10 @@ mod tests {
         let held = HashSet::from(["a"]);
         let issues = [issue(1, "Send the draft", true)];
         let open = [task("a", "Send the draft", true)];
-        assert_eq!(plan_holding(&issues, &open, &base, &held), []);
+        assert_eq!(plan_held(&issues, &open, &base, &held), []);
         let done = [task("a", "Send the draft", false)];
         assert_eq!(
-            plan_holding(&issues, &done, &base, &held),
+            plan_held(&issues, &done, &base, &held),
             [merged(
                 Change::default(),
                 state(false),

@@ -93,6 +93,10 @@ struct GhState {
     /// Tasks another app filed that the user asked to publish anyway
     /// (`publish`). In memory: the pair the next pass makes is what lasts.
     publish: HashSet<String>,
+    /// uid → a task sent to be opened as an issue, as it was then, until
+    /// the two are paired. When the answer is lost, this tells the next pass
+    /// what the issue it finds was opened with (`plan_holding`).
+    sent: HashMap<String, github::Ref>,
 }
 
 /// A finding that stops a link's pass until the repo is confirmed to be
@@ -1105,6 +1109,28 @@ impl Daemon {
     pub fn gh_publish_anyway(&self, repo: &str) -> HashSet<String> {
         let all = self.gh_state.lock().expect("not poisoned");
         all.get(repo).map(|s| s.publish.clone()).unwrap_or_default()
+    }
+
+    /// The tasks of `repo`'s list sent to be opened as issues and not paired
+    /// yet, as they were then.
+    pub fn gh_sent(&self, repo: &str) -> HashMap<String, github::Ref> {
+        let all = self.gh_state.lock().expect("not poisoned");
+        all.get(repo).map(|s| s.sent.clone()).unwrap_or_default()
+    }
+
+    /// `task` is about to be sent to be opened as an issue.
+    pub fn gh_sending(&self, repo: &str, task: github::Ref) {
+        let mut all = self.gh_state.lock().expect("not poisoned");
+        let entry = all.entry(repo.to_string()).or_default();
+        entry.sent.insert(task.id.clone(), task);
+    }
+
+    /// The task has its issue: what it was opened with is in the pair.
+    pub fn gh_paired(&self, repo: &str, uid: &str) {
+        let mut all = self.gh_state.lock().expect("not poisoned");
+        if let Some(entry) = all.get_mut(repo) {
+            entry.sent.remove(uid);
+        }
     }
 
     /// Open an issue for a task another app filed into a public repo's
