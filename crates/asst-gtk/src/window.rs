@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use futures_util::future::join_all;
 use relm4::adw::prelude::*;
 use relm4::gtk::{self, gdk, gio, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp, adw};
+use tokio::time::timeout;
 
 use crate::addcard::{AddCard, Target};
 use crate::content::{self, Opts};
@@ -49,6 +51,8 @@ const UNDO_SECS: u32 = 6;
 
 /// How long quitting waits for asstd to answer what was sent.
 const QUIT_WAIT: Duration = Duration::from_secs(5);
+/// How long it then takes to send what was still in line, no answers awaited.
+const LEAVE_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -2497,11 +2501,14 @@ impl Component for Window {
                 let deletes = join_all(self.hidden.iter().map(|href| client::delete(href)));
                 let settled = client::settled();
                 sender.oneshot_command(async move {
-                    let answered = async {
+                    let mut answered = pin!(async {
                         deletes.await;
                         settled.await;
-                    };
-                    let _ = tokio::time::timeout(QUIT_WAIT, answered).await;
+                    });
+                    if timeout(QUIT_WAIT, &mut answered).await.is_err() {
+                        client::leave();
+                        let _ = timeout(LEAVE_WAIT, answered).await;
+                    }
                     Cmd::Closed
                 });
                 return;

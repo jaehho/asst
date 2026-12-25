@@ -12,13 +12,17 @@ use futures_util::FutureExt;
 use futures_util::future::maybe_done;
 use serde::de::DeserializeOwned;
 use std::sync::{Arc, LazyLock};
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::{OnceCell, RwLock, SetOnce};
 
 /// asstd works on the calls it has side by side, so of two sent together
 /// either can land last. A change to a task waits here for the answers to
 /// those before it. Completes and deletes, each of its own task, wait for
 /// the others but not for one another.
 static TURN: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Arc::default);
+
+/// Set once quitting has waited long enough. A change whose turn comes after
+/// that is sent and not waited for.
+static LEAVING: SetOnce<()> = SetOnce::const_new();
 
 static PROXY: OnceCell<AsstProxy<'static>> = OnceCell::const_new();
 
@@ -77,14 +81,24 @@ fn beside() -> impl Future<Output = impl Send> + Send {
     in_line(TURN.clone().read_owned())
 }
 
-/// Send a change whose turn it is.
+/// Send a change whose turn it is. Its answer, unless quitting stops waiting
+/// for it.
 async fn send<B, T>(method: &'static str, body: B) -> Result<T>
 where
     B: serde::Serialize + zbus::DynamicType,
     T: for<'d> zbus::wire::DynamicDeserialize<'d>,
 {
-    let answer = proxy().await?.inner().call(method, &body).await;
-    answer.map_err(|e| describe(&e))
+    let left = || Err("asst quit before asstd answered".to_string());
+    let proxy = proxy().await?;
+    if LEAVING.initialized() {
+        let sent = proxy.inner().call_noreply(method, &body).await;
+        return sent.map_err(|e| describe(&e)).and_then(|()| left());
+    }
+    tokio::select! {
+        biased;
+        answer = proxy.inner().call(method, &body) => answer.map_err(|e| describe(&e)),
+        _ = LEAVING.wait() => left(),
+    }
 }
 
 /// Send a change with no other under way. Its answer, read as JSON.
@@ -98,6 +112,11 @@ where
         let _turn = turn.await;
         read(&send::<_, String>(method, body).await?)
     }
+}
+
+/// Wait for no more answers: what is still in line is sent as it is.
+pub fn leave() {
+    let _ = LEAVING.set(());
 }
 
 pub async fn status() -> Result<StatusView> {
@@ -183,9 +202,18 @@ pub fn edit_all(edits: Vec<(String, Change)>) -> impl Future<Output = Result<()>
     async move {
         let _turn = turn.await;
         for (id, edit) in edits {
-            send::<_, String>("Edit", (id, raw(&edit))).await?;
+            answered(send::<_, String>("Edit", (id, raw(&edit))).await)?;
         }
         Ok(())
+    }
+}
+
+/// One change of several: whether to go on with the next. While quitting the
+/// rest go out too.
+fn answered(answer: Result<String>) -> Result<()> {
+    match answer {
+        Err(e) if !LEAVING.initialized() => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -203,7 +231,7 @@ pub fn complete_all(ids: Vec<String>) -> impl Future<Output = Result<()>> + Send
     async move {
         let _turn = turn.await;
         for id in ids {
-            send::<_, String>("Complete", id).await?;
+            answered(send::<_, String>("Complete", id).await)?;
         }
         Ok(())
     }
