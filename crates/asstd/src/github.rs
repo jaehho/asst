@@ -808,20 +808,14 @@ async fn apply(
         Op::Unpair { number } => {
             daemon.store().gh_unpair(repo, number)?;
         }
-        Op::Adopt {
-            number,
-            uid,
-            title,
-            body,
-            priority,
-        } => {
+        Op::Adopt { number, uid, title } => {
             let pair = Pair {
                 number,
                 uid,
                 title,
                 open: true,
-                body,
-                priority,
+                body: None,
+                priority: 0,
             };
             daemon.store().gh_pair(repo, &pair)?;
         }
@@ -1227,6 +1221,50 @@ mod tests {
                 });
         }
 
+        /// GitHub with these issues, each as its API gives one, and
+        /// changed as it is asked to. What it holds, to look at.
+        fn serve_issues(
+            &self,
+            repo: &str,
+            issues: &[serde_json::Value],
+        ) -> Arc<Mutex<Vec<serde_json::Value>>> {
+            let kept = Arc::new(Mutex::new(issues.to_vec()));
+            let path = format!("/repos/{repo}/issues");
+            let all = kept.clone();
+            self.fake.on("GET", &path, move |_| {
+                Reply::json(200, &serde_json::json!(*all.lock().unwrap()).to_string())
+            });
+            for (at, issue) in issues.iter().enumerate() {
+                let all = kept.clone();
+                let one = format!("{path}/{}", issue["number"]);
+                self.fake.on("PATCH", &one, move |req| {
+                    let sent: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(&req.body).unwrap();
+                    let issue = &mut all.lock().unwrap()[at];
+                    for (field, value) in sent {
+                        issue[&field] = match value.as_array() {
+                            Some(labels) => labels
+                                .iter()
+                                .map(|l| serde_json::json!({ "name": l }))
+                                .collect(),
+                            None => value,
+                        };
+                    }
+                    Reply::json(200, &issue.to_string())
+                });
+            }
+            kept
+        }
+
+        /// A task typed into `repo`'s list, with what `more` gives it.
+        fn typed(&self, repo: &str, title: &str, more: &[Edit]) -> String {
+            let mut edits = vec![Edit::Summary(title.into())];
+            edits.extend_from_slice(more);
+            let list = self.row(repo).list;
+            let row = self.daemon.store().create(&list, &edits, self.now);
+            row.unwrap().task.uid
+        }
+
         /// The titles of the issues asked for, sorted: a pass takes a
         /// list's tasks in no set order.
         fn opened(&self, repo: &str) -> Vec<String> {
@@ -1558,6 +1596,70 @@ mod tests {
         rig.later(5);
         assert_eq!(rig.go().await, Round::Done);
         assert_eq!(rig.opened("jaehho/notes"), ["Before"]);
+    }
+
+    fn issue(number: u32, title: &str, body: Option<&str>, labels: &[&str]) -> serde_json::Value {
+        let labels: Vec<_> = labels
+            .iter()
+            .map(|l| serde_json::json!({ "name": l }))
+            .collect();
+        serde_json::json!({
+            "number": number,
+            "title": title,
+            "state": "open",
+            "body": body,
+            "labels": labels,
+        })
+    }
+
+    #[tokio::test]
+    async fn linking_a_list_fills_what_a_side_lacks_and_overwrites_no_issue() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let there = [
+            issue(1, "Fix the plot", Some("The axis is cut."), &["bug", "P1"]),
+            issue(2, "Tidy the README", None, &["docs"]),
+            issue(3, "Send the draft", Some("Two pages."), &["P3"]),
+        ];
+        let issues = rig.serve_issues("jaehho/demo", &there);
+        let notes = |text: &str| Edit::Description(Some(text.into()));
+        let bare = rig.typed("jaehho/demo", "Fix the plot", &[]);
+        let noted = rig.typed(
+            "jaehho/demo",
+            "Tidy the README",
+            &[notes("Install first."), Edit::Priority(5)],
+        );
+        let older = rig.typed(
+            "jaehho/demo",
+            "Send the draft",
+            &[notes("One page."), Edit::Priority(1)],
+        );
+
+        for _ in 0..3 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+
+        let now = issues.lock().unwrap().clone();
+        assert_eq!(now[0], there[0], "the task had nothing to say");
+        assert_eq!(now[2], there[2], "both had something: the issue's stands");
+        assert_eq!(
+            now[1],
+            issue(
+                2,
+                "Tidy the README",
+                Some("Install first."),
+                &["docs", "P2"]
+            ),
+            "the issue had nothing: the task's goes there, its label kept"
+        );
+        let task = |uid: &str| {
+            let t = rig.daemon.get(uid).unwrap().task;
+            (t.description.unwrap_or_default(), t.priority)
+        };
+        assert_eq!(task(&bare), ("The axis is cut.".to_string(), 1));
+        assert_eq!(task(&noted), ("Install first.".to_string(), 5));
+        assert_eq!(task(&older), ("Two pages.".to_string(), 9));
+        assert!(rig.opened("jaehho/demo").is_empty());
     }
 
     #[tokio::test]

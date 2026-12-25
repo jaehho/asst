@@ -119,13 +119,13 @@ pub enum Op {
     CompleteTask { number: u32, uid: String },
     /// Both sides are done with each other; nothing to change.
     Unpair { number: u32 },
-    /// An open issue and an open task with the same title: pair them.
+    /// An open issue and an open task with the same title: pair them. The
+    /// title is all they have agreed on, so the pair remembers no body and
+    /// no priority, and the next pass takes each from the side that has it.
     Adopt {
         number: u32,
         uid: String,
         title: String,
-        body: Option<String>,
-        priority: u8,
     },
     /// An open issue with no task: make one, pair them.
     NewTask {
@@ -202,8 +202,6 @@ pub fn plan_holding(
                 number: i.id,
                 uid: free.remove(at).id.clone(),
                 title: i.title.clone(),
-                body: i.body.clone(),
-                priority: i.priority,
             }),
             None => ops.push(Op::NewTask {
                 number: i.id,
@@ -1071,9 +1069,7 @@ mod tests {
                 Op::Adopt {
                     number: 1,
                     uid: "y".into(),
-                    title: "Same".into(),
-                    body: None,
-                    priority: 0
+                    title: "Same".into()
                 },
                 Op::NewTask {
                     number: 2,
