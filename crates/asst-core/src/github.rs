@@ -218,13 +218,28 @@ pub fn plan_holding(
         .iter()
         .filter(|t| t.open && !paired_uids.contains(t.id.as_str()) && !held.contains(t.id.as_str()))
         .collect();
-    for i in issues
+    let unpaired: Vec<&Issue> = issues
         .iter()
         .filter(|i| i.open && !paired_numbers.contains(&i.id))
-    {
-        match free.iter().position(|t| t.title == i.title) {
-            Some(at) => {
-                let t = free.remove(at);
+        .collect();
+    // Tasks can share a title. Every issue whose notes tell which of them it
+    // is takes that one before any issue takes one by title alone, or the
+    // tasks would get each other's notes.
+    let same_notes = |i: &Issue, t: &Ref| {
+        t.title == i.title
+            && (t.body == i.body || sent.get(&t.id).is_some_and(|s| s.body == i.body))
+    };
+    let mut take = |fits: &dyn Fn(&Ref) -> bool| {
+        let at = free.iter().position(|t| fits(t))?;
+        Some(free.remove(at))
+    };
+    let by_notes: Vec<Option<&Ref>> = unpaired
+        .iter()
+        .map(|i| take(&|t| same_notes(i, t)))
+        .collect();
+    for (i, by_notes) in unpaired.into_iter().zip(by_notes) {
+        match by_notes.or_else(|| take(&|t| t.title == i.title)) {
+            Some(t) => {
                 let sent = sent.get(&t.id);
                 // Of the rest only what was sent is agreed on. Anything else
                 // would make the side without notes look like it cleared them.
@@ -1295,6 +1310,55 @@ mod tests {
                 "{sent:?} {there:?} {here:?}"
             );
         }
+    }
+
+    #[test]
+    fn of_one_title_the_notes_say_which_task_is_which_issue() {
+        let issue = |n: u32, body: Option<&str>| Issue {
+            body: body.map(str::to_string),
+            ..issue(n, "Call", true)
+        };
+        let task = |uid: &str, body: Option<&str>| Ref {
+            body: body.map(str::to_string),
+            ..task(uid, "Call", true)
+        };
+        let pairs = |issues: &[Issue], tasks: &[Ref], sent: &[Ref]| -> Vec<(u32, String)> {
+            let sent = sent.iter().map(|s| (s.id.clone(), s.clone())).collect();
+            let ops = plan_holding(issues, tasks, &[], &HashSet::new(), &sent);
+            ops.iter()
+                .map(|op| match op {
+                    Op::Merge(m) => (m.agreed.number, m.agreed.uid.clone()),
+                    op => panic!("only pairs: {op:?}"),
+                })
+                .collect()
+        };
+        // b was sent with "B" and edited since; only c and 3 are left to
+        // the title
+        assert_eq!(
+            pairs(
+                &[
+                    issue(3, Some("Else")),
+                    issue(2, Some("B")),
+                    issue(1, Some("A"))
+                ],
+                &[
+                    task("a", Some("A")),
+                    task("b", Some("New")),
+                    task("c", Some("C"))
+                ],
+                &[task("b", Some("B"))],
+            ),
+            [(3, "c".into()), (2, "b".into()), (1, "a".into())]
+        );
+        // Having none is the same notes too
+        assert_eq!(
+            pairs(
+                &[issue(2, None), issue(1, Some("A"))],
+                &[task("a", Some("A")), task("b", None)],
+                &[],
+            ),
+            [(2, "b".into()), (1, "a".into())]
+        );
     }
 
     #[test]

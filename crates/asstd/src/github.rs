@@ -2327,6 +2327,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tasks_of_one_title_keep_their_own_notes_when_linked_again() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let [ann, ben] = ["Ann, about the poster.", "Ben, about the talk."];
+        // Listed newest first, as GitHub does; the tasks are oldest first
+        let there = [
+            issue(2, "Call", Some(ben), &[]),
+            issue(1, "Call", Some(ann), &[]),
+        ];
+        let issues = rig.serve_issues("jaehho/demo", &there);
+        let uids = [ann, ben].map(|text| {
+            rig.now += chrono::Duration::minutes(1);
+            let own = [Edit::Description(Some(text.into()))];
+            rig.typed("jaehho/demo", "Call", &own)
+        });
+        for _ in 0..2 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(uids.map(|uid| notes_of(&rig, &uid)), [ann, ben]);
+        assert_eq!(*issues.lock().unwrap(), there);
+        assert!(rig.log().is_empty());
+    }
+
+    #[tokio::test]
     async fn the_second_round_asks_by_id_with_the_etag_and_writes_nothing() {
         let mut rig = Rig::new(&["jaehho/a", "jaehho/b", "jaehho/c"]).await;
         for (i, repo) in ["jaehho/a", "jaehho/b", "jaehho/c"].iter().enumerate() {
