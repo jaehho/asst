@@ -19,7 +19,8 @@ use asst_core::fmt;
 use asst_core::quickadd::{self, Kind};
 use asst_core::task::{Status, Task};
 use asst_core::time::{Trigger, When};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate};
+use chrono_tz::Tz;
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk::{self, gdk, glib, pango};
@@ -722,13 +723,50 @@ impl AddCard {
         }
     }
 
-    /// What the chip of a typed reminder says, for a task due `due`.
-    fn typed_reminder(&self, parsed: &quickadd::Parsed, due: Option<&When>) -> String {
-        let picked = self.chosen.borrow().schedule.clone().unwrap_or_default();
-        let repeats = picked.rrule.is_some() || parsed.rrule.is_some();
-        let (default, now) = (self.default_reminder.get(), pickers::now());
-        let reminder = parsed.reminder(due, repeats, default, now);
-        model::typed_reminder_words(&reminder, due, now)
+    /// The task `parsed` would be stored as: what the buttons say goes before
+    /// what the text does.
+    fn settled(&self, parsed: &quickadd::Parsed) -> Settled {
+        let due = self.due(parsed);
+        let chosen = self.chosen.borrow();
+        let rrule = chosen
+            .schedule
+            .as_ref()
+            .and_then(|s| s.rrule.clone())
+            .or_else(|| parsed.rrule.clone());
+        let list = match &chosen.list {
+            Some(href) => {
+                let lists = self.lists.borrow();
+                let list = lists.iter().find(|l| l.href == *href);
+                list.map(|l| l.name.clone())
+            }
+            None => parsed.list.clone(),
+        };
+        let now = pickers::now();
+        let reminder = match &chosen.alarms {
+            Some(picked) if picked.is_empty() => "none".to_string(),
+            Some(picked) => picked
+                .iter()
+                .map(|t| model::reminder_words(t, due.as_ref(), now))
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => model::typed_reminder_words(
+                &parsed.reminder(
+                    due.as_ref(),
+                    rrule.is_some(),
+                    self.default_reminder.get(),
+                    now,
+                ),
+                due.as_ref(),
+                now,
+            ),
+        };
+        Settled {
+            priority: chosen.priority.or(parsed.priority),
+            due,
+            rrule,
+            list,
+            reminder,
+        }
     }
 
     /// The task as it would be added, for the reminder picker to work from.
@@ -776,8 +814,7 @@ impl AddCard {
             .set_label(if titled { ADD } else { ADD_NEEDS_TITLE });
         self.chips.remove_all();
         let text = self.entry.text();
-        let reminder = self.typed_reminder(&p, self.due(&p).as_ref());
-        for (label, class) in chips(&p, &reminder) {
+        for (label, class) in chips(&p, &self.settled(&p), pickers::now()) {
             let chip = gtk::Label::new(Some(&label));
             chip.add_css_class("chip");
             chip.add_css_class(class);
@@ -1036,20 +1073,29 @@ impl AddCard {
     }
 }
 
-/// What the parser understood, as small labels; `reminder` is what a typed one
-/// comes to.
-fn chips(p: &quickadd::Parsed, reminder: &str) -> Vec<(String, &'static str)> {
-    let now = pickers::now();
+/// What a task would be stored with, for the chips.
+struct Settled {
+    due: Option<When>,
+    rrule: Option<String>,
+    list: Option<String>,
+    priority: Option<u8>,
+    /// In words; only shown for a reminder typed.
+    reminder: String,
+}
+
+/// A small label for each thing the parser understood, saying what the task
+/// gets for it.
+fn chips(p: &quickadd::Parsed, task: &Settled, now: DateTime<Tz>) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
     for (_, kind) in &p.spans {
         match kind {
             Kind::List => {
-                if let Some(l) = &p.list {
+                if let Some(l) = &task.list {
                     out.push((format!("#{l}"), "list"));
                 }
             }
             Kind::Priority => {
-                if let Some(level) = p.priority {
+                if let Some(level) = task.priority {
                     out.push((
                         format!("p{level}"),
                         if level == 1 { "p1" } else { "priority" },
@@ -1057,17 +1103,17 @@ fn chips(p: &quickadd::Parsed, reminder: &str) -> Vec<(String, &'static str)> {
                 }
             }
             Kind::Date => {
-                if let Some(d) = &p.due {
+                if let Some(d) = &task.due {
                     out.push((fmt::due_label(d, now), "due"));
                 }
             }
             Kind::Repeat => {
-                if let (Some(r), Some(d)) = (&p.rrule, &p.due) {
+                if let (Some(r), Some(d)) = (&task.rrule, &task.due) {
                     out.push((format!("↻ {}", fmt::repeat_label(r)), "repeat"));
                     out.push((format!("from {}", fmt::due_label(d, now)), "due"));
                 }
             }
-            Kind::Alarm => out.push((format!("⏰ {}", reminder), "alarm")),
+            Kind::Alarm => out.push((format!("⏰ {}", task.reminder), "alarm")),
         }
     }
     out
@@ -1107,4 +1153,34 @@ fn notes_enter(view: &gtk::TextView, add: impl Fn() + 'static) {
             glib::idle_add_local_once(move || add());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    /// #76: a button's date, repeat, list, priority or reminder is what is
+    /// stored, over the text's.
+    #[test]
+    fn the_chips_say_what_the_task_gets_and_not_what_the_text_says() {
+        let ny: Tz = "America/New_York".parse().unwrap();
+        let now = ny.with_ymd_and_hms(2026, 9, 14, 10, 0, 0).unwrap();
+        let text = "x every day !9am #errands p1";
+        let p = quickadd::parse(text, now, &["Errands".to_string()]);
+        let friday = NaiveDate::from_ymd_opt(2026, 9, 18).unwrap();
+        let task = Settled {
+            due: Some(When::Date { date: friday }),
+            rrule: Some("FREQ=WEEKLY".into()),
+            list: Some("Work".into()),
+            priority: Some(3),
+            reminder: "1 day before".into(),
+        };
+        let said: Vec<String> = chips(&p, &task, now).into_iter().map(|c| c.0).collect();
+        let want = ["↻ weekly", "from Fri", "⏰ 1 day before", "#Work", "p3"];
+        assert_eq!(said, want);
+        let p = quickadd::parse("x tomorrow", now, &[]);
+        assert_eq!(chips(&p, &task, now), [("Fri".to_string(), "due")]);
+    }
 }
