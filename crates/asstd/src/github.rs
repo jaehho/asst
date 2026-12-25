@@ -3250,6 +3250,362 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_task_moved_away_and_back_after_a_lost_answer_stays_open() {
+        for lost in [Lost::Answer, Lost::Request] {
+            let mut rig = Rig::new(&["jaehho/demo"]).await;
+            rig.publish(9, "jaehho/demo", false);
+            let issues = rig.serve_issues("jaehho/demo", &[issue(1, "One", None, &[])]);
+            assert_eq!(rig.go().await, Round::Done);
+            let uid = Rig::all_but(&rig.daemon, "jaehho/demo", "").remove(0);
+            let to = |list: &str| asst_core::api::Change {
+                list: Some(list.into()),
+                ..Default::default()
+            };
+            rig.daemon.edit(&uid, &to(INBOX)).unwrap();
+            lose_one(&rig, &issues, lost);
+            assert_eq!(rig.go().await, Round::Offline);
+            rig.daemon.edit(&uid, &to("/cal/demo/")).unwrap();
+            for _ in 0..2 {
+                rig.now += chrono::Duration::minutes(2);
+                assert_eq!(rig.go().await, Round::Done);
+            }
+            assert!(rig.daemon.get(&uid).unwrap().task.is_open(), "{lost:?}");
+            assert_eq!(issues.lock().unwrap()[0]["state"], "open", "{lost:?}");
+            assert!(rig.opened("jaehho/demo").is_empty(), "{lost:?}");
+        }
+    }
+
+    /// A GitHub that does not always do as it is asked, or say so, for the
+    /// walk below.
+    struct Flaky {
+        dice: Dice,
+        now: DateTime<Utc>,
+        /// From here on all is well.
+        calm: bool,
+        issues: Vec<serde_json::Value>,
+        /// An issue as it was before a change that was not answered, and
+        /// when: until a listing shows the change, one within the minute may
+        /// not. `None` was no issue yet.
+        old: HashMap<usize, (DateTime<Utc>, Option<serde_json::Value>)>,
+        trace: Vec<String>,
+    }
+
+    impl Flaky {
+        /// A request to change an issue, or to open one.
+        fn asked(&mut self, at: Option<usize>, body: &str) -> Reply {
+            let (done, reply) = match if self.calm { 9 } else { self.dice.roll(10) } {
+                0..=2 => (true, Reply::cut()),
+                3 => (false, Reply::cut()),
+                4 => (true, Reply::status(502)),
+                5 => (false, Reply::status(502)),
+                6 => (false, Reply::status(422)),
+                _ => (true, Reply::json(200, "")),
+            };
+            let answer = (reply.status, reply.cut);
+            (self.trace).push(format!("  {at:?} {body}: done {done}, {answer:?}"));
+            if !done {
+                return reply;
+            }
+            let (at, was) = match at {
+                Some(at) => (at, Some(self.issues[at].clone())),
+                None => {
+                    let new = issue(self.issues.len() as u32 + 1, "", None, &[]);
+                    self.issues.push(opened(new, ME, self.now));
+                    (self.issues.len() - 1, None)
+                }
+            };
+            patch(&mut self.issues[at], body);
+            if answer != (200, false) {
+                self.old.insert(at, (self.now, was));
+                return reply;
+            }
+            self.old.remove(&at);
+            Reply::json(200, &self.issues[at].to_string())
+        }
+
+        fn listing(&mut self) -> Reply {
+            let mut out = Vec::new();
+            for (at, issue) in self.issues.iter().enumerate() {
+                let old = self.old.get(&at).filter(|(since, _)| {
+                    !self.calm && self.now - *since < chrono::Duration::seconds(50)
+                });
+                match old {
+                    Some((_, was)) if self.dice.roll(2) == 0 => {
+                        self.trace.push(format!("  {at} is listed as it was"));
+                        out.extend(was.clone());
+                    }
+                    _ => {
+                        self.old.remove(&at);
+                        out.push(issue.clone());
+                    }
+                }
+            }
+            Reply::json(200, &serde_json::json!(out).to_string())
+        }
+    }
+
+    /// Who said what of a field, here and on the web.
+    #[derive(Default)]
+    struct Said {
+        here: String,
+        web: Option<String>,
+        web_last: bool,
+    }
+
+    impl Said {
+        fn here(&mut self, value: &str) {
+            self.here = value.into();
+            self.web_last = false;
+        }
+
+        fn web(&mut self, value: &str) {
+            self.web = Some(value.into());
+            self.web_last = true;
+        }
+
+        /// The last word stands, but the web's when both changed it.
+        fn allows(&self, now: &str) -> bool {
+            self.web.as_deref() == Some(now) || (!self.web_last && self.here == now)
+        }
+    }
+
+    /// A task of the walk, and all that was done to it.
+    struct Typed {
+        uid: String,
+        titles: Vec<String>,
+        title: Said,
+        notes: Said,
+        open_here: Option<bool>,
+        open_web: Option<bool>,
+        away: bool,
+        moved: bool,
+        gone: bool,
+    }
+
+    /// Tasks and their issues are changed on both sides while GitHub loses
+    /// requests and answers, fails, refuses, and lists issues as they were.
+    /// Whatever happens: one task and one issue for each task typed, both
+    /// saying the same, nobody's last word undone, and then quiet.
+    #[tokio::test]
+    async fn whatever_answers_are_lost_no_edit_is() {
+        // Of the seeds that fail when `settle` does nothing, or never waits
+        answers_are_lost(24..=29).await;
+    }
+
+    /// The same for long: `cargo test -p asstd soak_whatever_answers --
+    /// --ignored` (about a second a seed).
+    #[tokio::test]
+    #[ignore = "takes minutes"]
+    async fn soak_whatever_answers_are_lost_no_edit_is() {
+        answers_are_lost(soak_seeds(1..=600)).await;
+    }
+
+    async fn answers_are_lost(seeds: std::ops::RangeInclusive<u64>) {
+        const REPO: &str = "jaehho/demo";
+        const LIST: &str = "/cal/demo/";
+        for seed in seeds {
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut rig = Rig::new(&[REPO]).await;
+            rig.publish(9, REPO, false);
+            let world = Arc::new(Mutex::new(Flaky {
+                dice: Dice(seed.wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                now: rig.now,
+                calm: false,
+                issues: Vec::new(),
+                old: HashMap::new(),
+                trace: Vec::new(),
+            }));
+            let path = format!("/repos/{REPO}/issues");
+            let w = world.clone();
+            (rig.fake).on("GET", &path, move |_| w.lock().unwrap().listing());
+            let w = world.clone();
+            (rig.fake).on("POST", &path, move |r| {
+                w.lock().unwrap().asked(None, &r.body)
+            });
+            for at in 0..20 {
+                let one = format!("{path}/{}", at + 1);
+                let w = world.clone();
+                (rig.fake).on("PATCH", &one, move |r| {
+                    w.lock().unwrap().asked(Some(at), &r.body)
+                });
+                let w = world.clone();
+                (rig.fake).on("GET", &one, move |_| {
+                    match w.lock().unwrap().issues.get(at) {
+                        Some(i) => Reply::json(200, &i.to_string()),
+                        None => Reply::status(404),
+                    }
+                });
+            }
+            let told = |line: String| world.lock().unwrap().trace.push(line);
+            let to = |list: &str| asst_core::api::Change {
+                list: Some(list.into()),
+                ..Default::default()
+            };
+
+            let mut all: Vec<Typed> = Vec::new();
+            for n in 0..2 {
+                let (title, notes) = (format!("T{n}"), format!("N{n}"));
+                let own = [Edit::Description(Some(notes.clone()))];
+                let mut typed = Typed {
+                    uid: rig.typed(REPO, &title, &own),
+                    titles: vec![title.clone()],
+                    title: Said::default(),
+                    notes: Said::default(),
+                    open_here: None,
+                    open_web: None,
+                    away: false,
+                    moved: false,
+                    gone: false,
+                };
+                typed.title.here(&title);
+                typed.notes.here(&notes);
+                all.push(typed);
+            }
+            for step in 0..18 {
+                let which = dice.roll(2) as usize;
+                let t = &mut all[which];
+                let word = format!("s{step}");
+                match dice.roll(16) {
+                    0..=6 => {
+                        let secs = [1, 5, 20, 70, 130, 4000][dice.roll(6) as usize];
+                        rig.now += chrono::Duration::seconds(secs);
+                        world.lock().unwrap().now = rig.now;
+                        if dice.roll(12) == 0 {
+                            rig.restart();
+                        }
+                        told(format!("{secs} s, a round"));
+                        rig.go().await;
+                    }
+                    7..=11 if !t.gone => match dice.roll(12) {
+                        0..=3 => {
+                            told(format!("{which} here: title {word}"));
+                            rig.daemon.edit(&t.uid, &say("title", &word)).unwrap();
+                            t.title.here(&word);
+                            t.titles.push(word);
+                        }
+                        4..=6 => {
+                            told(format!("{which} here: notes {word}"));
+                            rig.daemon.edit(&t.uid, &say("notes", &word)).unwrap();
+                            t.notes.here(&word);
+                        }
+                        7..=9 => {
+                            let open = !task_says(&rig, &t.uid).3;
+                            told(format!("{which} here: open {open}"));
+                            match open {
+                                true => rig.daemon.reopen(&t.uid).unwrap(),
+                                false => rig.daemon.complete(&t.uid).unwrap(),
+                            };
+                            t.open_here = Some(open);
+                        }
+                        10 => {
+                            t.away = !t.away;
+                            t.moved = true;
+                            told(format!("{which} here: away {}", t.away));
+                            let list = if t.away { INBOX } else { LIST };
+                            rig.daemon.edit(&t.uid, &to(list)).unwrap();
+                        }
+                        _ => {
+                            told(format!("{which} here: deleted"));
+                            rig.daemon.delete(&t.uid).unwrap();
+                            t.gone = true;
+                        }
+                    },
+                    12..=15 if !t.gone && !t.moved => {
+                        let pairs = rig.daemon.store().gh_pairs(REPO).unwrap();
+                        let Some(pair) = pairs.iter().find(|p| p.uid == t.uid) else {
+                            continue;
+                        };
+                        let at = pair.number as usize - 1;
+                        let mut w = world.lock().unwrap();
+                        w.old.remove(&at);
+                        match dice.roll(3) {
+                            0 => {
+                                w.issues[at]["title"] = word.clone().into();
+                                t.title.web(&word);
+                                t.titles.push(word.clone());
+                            }
+                            1 => {
+                                w.issues[at]["body"] = word.clone().into();
+                                t.notes.web(&word);
+                            }
+                            _ => {
+                                let open = w.issues[at]["state"] != "open";
+                                let state = if open { "open" } else { "closed" };
+                                w.issues[at]["state"] = state.into();
+                                t.open_web = Some(open);
+                            }
+                        }
+                        let now = w.issues[at].to_string();
+                        w.trace.push(format!("{which} on the web: {now}"));
+                    }
+                    _ => {}
+                }
+            }
+
+            world.lock().unwrap().calm = true;
+            for t in all.iter().filter(|t| t.away && !t.gone) {
+                rig.daemon.edit(&t.uid, &to(LIST)).unwrap();
+            }
+            let wrote = |rig: &Rig| {
+                let seen = rig.fake.seen();
+                seen.iter().filter(|r| r.method != "GET").count()
+            };
+            let mut writes = Vec::new();
+            for _ in 0..5 {
+                rig.now += chrono::Duration::minutes(2);
+                world.lock().unwrap().now = rig.now;
+                told("a round in peace".into());
+                assert_eq!(rig.go().await, Round::Done);
+                writes.push(wrote(&rig));
+            }
+
+            let world = world.lock().unwrap();
+            let story = format!("seed {seed}\n{}", world.trace.join("\n"));
+            assert_eq!(writes[2], writes[4], "it goes on writing: {story}");
+            let left = rig.daemon.store().gh_sent(REPO).unwrap();
+            assert!(left.is_empty(), "{left:?}: {story}");
+            // An issue reopened on the web after its task was deleted is a
+            // task again, as any open issue is
+            let again = |t: &&Typed| t.gone && t.open_web.is_some();
+            let tasks = rig.daemon.store().list_tasks(LIST).unwrap().len();
+            let kept = all.iter().filter(|t| !t.gone).count();
+            assert!(
+                (kept..=kept + all.iter().filter(again).count()).contains(&tasks),
+                "{tasks} tasks: {story}"
+            );
+            for t in &all {
+                let its: Vec<Four> = (world.issues.iter())
+                    .filter(|i| t.titles.iter().any(|title| i["title"] == title.as_str()))
+                    .map(issue_says)
+                    .collect();
+                let open = its.iter().filter(|i| i.3).count();
+                if t.gone {
+                    assert!(open == 0 || t.open_web.is_some(), "{its:?}: {story}");
+                    continue;
+                }
+                let here = task_says(&rig, &t.uid);
+                assert_eq!(open, usize::from(here.3), "{here:?} {its:?}: {story}");
+                if t.moved {
+                    continue;
+                }
+                // Done before GitHub ever took it, it has none
+                if !(its.is_empty() && !here.3) {
+                    assert_eq!(its, std::slice::from_ref(&here), "{story}");
+                }
+                assert!(t.title.allows(&here.0), "{here:?}: {story}");
+                assert!(t.notes.allows(&here.1), "{here:?}: {story}");
+                match (t.open_here, t.open_web) {
+                    (Some(_), Some(_)) => {}
+                    (one, other) => {
+                        let open = one.or(other).unwrap_or(true);
+                        assert_eq!(here.3, open, "{here:?}: {story}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_second_round_asks_by_id_with_the_etag_and_writes_nothing() {
         let mut rig = Rig::new(&["jaehho/a", "jaehho/b", "jaehho/c"]).await;
         for (i, repo) in ["jaehho/a", "jaehho/b", "jaehho/c"].iter().enumerate() {
@@ -4850,6 +5206,17 @@ mod tests {
         }
     }
 
+    /// ASST_SOAK_SEEDS=77-150 runs those seeds only.
+    fn soak_seeds(all: std::ops::RangeInclusive<u64>) -> std::ops::RangeInclusive<u64> {
+        std::env::var("ASST_SOAK_SEEDS")
+            .ok()
+            .and_then(|v| {
+                let (from, to) = v.split_once('-')?;
+                Some(from.parse().ok()?..=to.parse().ok()?)
+            })
+            .unwrap_or(all)
+    }
+
     /// The same few things, in a different order for each seed, are done to
     /// GitHub and to the server while the daemon goes round. Whatever
     /// happens, it writes nothing to GitHub, deletes nothing, never takes
@@ -4865,14 +5232,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "takes minutes"]
     async fn soak_whatever_happens_to_the_repos() {
-        // ASST_SOAK_SEEDS=77-150 runs those seeds only
-        let range = std::env::var("ASST_SOAK_SEEDS")
-            .ok()
-            .and_then(|v| {
-                let (from, to) = v.split_once('-')?;
-                Some(from.parse().ok()?..=to.parse().ok()?)
-            })
-            .unwrap_or(1..=150);
+        let range = soak_seeds(1..=150);
         the_world_changes(range.clone(), 60, 4, true).await;
         the_world_changes(range, 40, 4, false).await;
     }
