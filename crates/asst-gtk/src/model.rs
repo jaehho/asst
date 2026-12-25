@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use asst_core::api::{Change, LinkView, ListView, StatusView, SyncState, TaskView};
 use asst_core::fmt;
-use asst_core::task::{Task, priority_level};
+use asst_core::quickadd::{Reminder, Unusable};
+use asst_core::task::{GRACE, Task, priority_level, trigger_instant};
 use asst_core::time::{Trigger, When, resolve, weekday_code};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
@@ -942,9 +943,11 @@ pub fn reorder(tasks: &[TaskView], moved: &str, target: &str, after: bool) -> Ve
         .all(|(i, t)| i == at || t.task.sort_order.is_some());
     if numbered {
         let single = match (prev, next, at == 0, at + 1 == order.len()) {
-            (Some(p), Some(n), _, _) if n - p >= 2 => Some(p + (n - p) / 2),
+            (Some(p), Some(n), _, _) if n.checked_sub(p).is_some_and(|room| room >= 2) => {
+                Some(p + (n - p) / 2)
+            }
             (None, Some(n), true, _) if n > STEP => Some(n - STEP),
-            (Some(p), None, _, true) => Some(p + STEP),
+            (Some(p), None, _, true) => p.checked_add(STEP),
             _ => None,
         };
         if let Some(v) = single {
@@ -2013,42 +2016,65 @@ fn plural(n: i64, unit: &str) -> String {
 }
 
 pub fn reminder_label(trigger: &Trigger, task: &Task, now: DateTime<Tz>) -> String {
+    capitalize(&reminder_words(trigger, task.due.as_ref(), now))
+}
+
+/// `reminder_label` as it reads within a line.
+pub fn reminder_words(trigger: &Trigger, due: Option<&When>, now: DateTime<Tz>) -> String {
     let zone = now.timezone();
     match trigger {
         // What iOS and asst write for "when it's due".
-        Trigger::Absolute { at }
-            if task
-                .due
-                .as_ref()
-                .is_some_and(|d| d.has_time() && d.instant(zone) == *at) =>
-        {
-            "At the due time".into()
+        Trigger::Absolute { at } if due.is_some_and(|d| d.has_time() && d.instant(zone) == *at) => {
+            "at the due time".into()
         }
-        Trigger::Absolute { at } => capitalize(&fmt::due_label(&When::Utc { at: *at }, now)),
+        Trigger::Absolute { at } => fmt::due_label(&When::Utc { at: *at }, now),
         Trigger::Relative { offset, .. } => match offset.num_seconds() {
-            0 => "At the due time".to_string(),
+            0 => "at the due time".to_string(),
             s if s < 0 => format!("{} before", span(*offset)),
             _ => format!("{} after", span(*offset)),
         },
     }
 }
 
-/// When a trigger goes off, for ordering and for "already past".
-pub fn trigger_at(trigger: &Trigger, task: &Task, zone: Tz) -> Option<DateTime<Utc>> {
-    match trigger {
-        Trigger::Absolute { at } => Some(*at),
-        Trigger::Relative { offset, .. } => {
-            let base = task.due.as_ref()?;
-            let at = match base {
-                // iOS rings an all-day reminder's relative alarms from 9:00.
-                When::Date { date } => {
-                    resolve(zone, date.and_time(NaiveTime::from_hms_opt(9, 0, 0)?))
+/// What will happen to a typed reminder once the task is added, for one due
+/// `due`; none was typed for a `Default` without a reason.
+pub fn typed_reminder_words(r: &Reminder, due: Option<&When>, now: DateTime<Tz>) -> String {
+    let zone = now.timezone();
+    match r {
+        Reminder::Typed(t) => reminder_words(t, due, now),
+        Reminder::FromNext(t) => {
+            let words = match t {
+                // Its clock time stays, but not the day that has gone by.
+                Trigger::Absolute { at } if due.is_none_or(|d| d.instant(zone) != *at) => {
+                    fmt::time_label(at.with_timezone(&zone).time())
                 }
-                other => other.instant(zone),
+                _ => reminder_words(t, due, now),
             };
-            Some(at + *offset)
+            format!("{words}, starting next time")
+        }
+        Reminder::Default(_, Some(Unusable::NoDate)) => "needs a due date".into(),
+        Reminder::Default(_, Some(Unusable::NoTime)) => "needs a due time".into(),
+        Reminder::Default(default, _) => {
+            let rings = default
+                .as_ref()
+                .and_then(|t| Some((t, trigger_instant(t, due, zone)?)));
+            match rings {
+                Some((t, at)) if at > now => {
+                    format!("already past, so {}", reminder_words(t, due, now))
+                }
+                // asstd still shows one missed by no more than this.
+                Some((_, at)) if now.with_timezone(&Utc) - at <= GRACE => {
+                    "already past, so it rings once added".into()
+                }
+                _ => "already past, so none".into(),
+            }
         }
     }
+}
+
+/// When a trigger goes off, for ordering and for "already past".
+pub fn trigger_at(trigger: &Trigger, task: &Task, zone: Tz) -> Option<DateTime<Utc>> {
+    trigger_instant(trigger, task.due.as_ref(), zone)
 }
 
 pub fn priority_name(level: u8) -> &'static str {
@@ -2688,6 +2714,139 @@ mod tests {
         assert_eq!(reminder_label(&absolute, &t, now()), "Tomorrow 5pm");
         t.due = Some(due);
         assert_eq!(reminder_label(&absolute, &t, now()), "At the due time");
+    }
+
+    /// #84: a reminder from the server absurdly far off ended the window.
+    #[test]
+    fn odd_tasks_from_the_server_can_be_drawn() {
+        let zone = now().timezone();
+        let mut open: Vec<TaskView> = (0..300)
+            .map(|seed| {
+                let file = asst_core::odd_files::task(&format!("odd-{seed}"), seed);
+                let ical = asst_core::ical::Ical::parse(&file);
+                let mut t = task(&format!("odd-{seed}"), "/work/", None);
+                t.task = Task::from_ical(&ical).unwrap();
+                t
+            })
+            .collect();
+        // A cache from before such an offset was refused still holds it.
+        open[0].task.due = Some(When::Utc {
+            at: now().with_timezone(&Utc),
+        });
+        open[0].task.alarms = vec![asst_core::task::Alarm {
+            trigger: Trigger::Relative {
+                offset: Duration::days(-100_000_000),
+                from_due: false,
+            },
+            acknowledged: None,
+        }];
+        for t in &open {
+            for alarm in &t.task.alarms {
+                reminder_label(&alarm.trigger, &t.task, now());
+                trigger_at(&alarm.trigger, &t.task, zone);
+            }
+            if let Some(due) = &t.task.due {
+                due_chip(due, now());
+                on_date(Some(due), date(9, 15), zone);
+                at_time(Some(due), NaiveTime::MIN, date(9, 14), zone);
+            }
+            Repeat::parse(
+                t.task.rrule.as_deref().unwrap_or_default(),
+                t.task.due.as_ref(),
+                zone,
+            );
+            place_start(&t.task, &[], date(9, 14), now());
+        }
+        let data = Data {
+            lists: &lists(),
+            open: &open,
+            completed: None,
+            sunday_first: false,
+        };
+        for nav in Nav::filters() {
+            plan(&nav, &data, &ViewOpts::default(), now());
+        }
+        Counts::new(&data, &[], now());
+        day_plan(&open, &[], now(), date(9, 14));
+        tasks_markdown(&open, now());
+        let custom = sorted(open, Sort::Custom, zone);
+        for pair in custom.windows(2) {
+            reorder(&custom, &custom[0].href, &pair[1].href, true);
+        }
+    }
+
+    #[test]
+    fn a_task_moves_between_the_furthest_sort_orders() {
+        let tasks: Vec<TaskView> = [i64::MIN, i64::MAX, i64::MAX]
+            .iter()
+            .zip(["a", "b", "c"])
+            .map(|(n, uid)| {
+                let mut t = task(uid, "/work/", None);
+                t.task.sort_order = Some(*n);
+                t
+            })
+            .collect();
+        let renumbered = [
+            ("/work/a.ics", 1024),
+            ("/work/c.ics", 2048),
+            ("/work/b.ics", 3072),
+        ];
+        let want: Vec<(String, i64)> = (renumbered.iter())
+            .map(|(href, n)| (href.to_string(), *n))
+            .collect();
+        assert_eq!(reorder(&tasks, "/work/c.ics", "/work/a.ics", true), want);
+        assert_eq!(reorder(&tasks, "/work/b.ics", "/work/c.ics", true), want);
+    }
+
+    #[test]
+    fn a_typed_reminder_says_what_the_task_will_get() {
+        let on = |d, h, m| When::local(date(9, d).and_hms_opt(h, m, 0).unwrap(), ny());
+        let day = |d| When::Date { date: date(9, d) };
+        let default = asst_core::config::Config::default().default_reminder();
+        // Now is Monday the 14th, 10:00.
+        for (typed, due, repeats, words) in [
+            ("!9am", None, false, "tomorrow 9am"),
+            ("!30m", None, false, "needs a due date"),
+            ("!", Some(day(14)), false, "needs a due time"),
+            ("!9am", Some(day(14)), false, "tomorrow 9am"),
+            ("!9am", Some(day(14)), true, "9am, starting next time"),
+            ("!30m", Some(day(14)), false, "already past, so none"),
+            (
+                "!30m",
+                Some(day(14)),
+                true,
+                "30 min before, starting next time",
+            ),
+            (
+                "!",
+                Some(on(14, 9, 0)),
+                true,
+                "at the due time, starting next time",
+            ),
+            ("!30m", Some(on(14, 15, 0)), false, "30 min before"),
+            ("!", Some(on(14, 15, 0)), false, "at the due time"),
+            (
+                "!9am",
+                Some(on(14, 15, 0)),
+                false,
+                "already past, so at the due time",
+            ),
+            (
+                "!9am",
+                Some(on(14, 9, 30)),
+                false,
+                "already past, so it rings once added",
+            ),
+            ("!9am", Some(on(11, 15, 0)), false, "already past, so none"),
+        ] {
+            let parsed = asst_core::quickadd::parse(&format!("x {typed}"), now(), &[]);
+            let r = parsed.reminder(due.as_ref(), repeats, default, now());
+            assert_eq!(
+                typed_reminder_words(&r, due.as_ref(), now()),
+                words,
+                "{typed} {due:?}"
+            );
+        }
     }
 
     #[test]

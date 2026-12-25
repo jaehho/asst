@@ -2,9 +2,12 @@
 
 use std::path::PathBuf;
 
+use chrono::Duration;
+use chrono_tz::Tz;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::github::FollowRename;
+use crate::time::{Trigger, When};
 
 pub const APP_ID: &str = "dev.jaeho.Asst";
 
@@ -59,6 +62,40 @@ pub struct Config {
     /// real one). Left out of a saved file while it is the default.
     #[serde(skip_serializing_if = "is_default_activitywatch")]
     pub activitywatch: String,
+}
+
+impl Config {
+    pub fn default_reminder(&self) -> DefaultReminder {
+        DefaultReminder {
+            at_due: self.alarm_at_due,
+            before: self.alarm_before,
+        }
+    }
+}
+
+/// The reminder a task with a due time gets unless it has its own: at that
+/// time, as iOS gives one, or the set minutes before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultReminder {
+    pub at_due: bool,
+    /// Minutes.
+    pub before: u32,
+}
+
+impl DefaultReminder {
+    pub fn on(self, due: Option<&When>, zone: Tz) -> Option<Trigger> {
+        let due = due.filter(|d| d.has_time())?;
+        self.at_due.then(|| match self.before {
+            0 => Trigger::Absolute {
+                at: due.instant(zone),
+            },
+            // Relative, as quick add's `!30m` is, so it moves with the date.
+            minutes => Trigger::Relative {
+                offset: -Duration::minutes(i64::from(minutes)),
+                from_due: false,
+            },
+        })
+    }
 }
 
 fn is_default_activitywatch(address: &str) -> bool {

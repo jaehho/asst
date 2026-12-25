@@ -235,12 +235,21 @@ impl Field {
 
     fn answered(&self, change: &Change, taken: bool) {
         let words = words_in(change);
+        let typed_here = self.sent.borrow().is_some();
         // Else later text is still on its way.
         if self.sent.borrow().as_ref() == Some(&words) {
             *self.sent.borrow_mut() = None;
+            // Text refused just before may have marked it.
+            if taken && self.saved() == words {
+                self.typed.set(false);
+            }
         }
         if taken {
-            *self.start.borrow_mut() = words;
+            // The words of "Use the Other" are not in the field while an
+            // input method holds it.
+            if typed_here {
+                *self.start.borrow_mut() = words;
+            }
             self.again.set(false);
         } else {
             self.typed.set(true);
@@ -942,18 +951,28 @@ impl Editor {
         }
     }
 
-    /// The words of `edit` in place of what is typed, about to be sent.
-    pub fn take(&self, edit: &TypedEdit) {
-        if self.href().as_ref() == Some(&edit.href) {
-            let field = self.field(&edit.change);
+    /// The words of `edit` in place of what is typed, about to be sent. The
+    /// edit that puts back what they replace: the open card's text, saved or
+    /// not, or what `task` says.
+    pub fn take(&self, edit: &TypedEdit, task: Option<&TaskView>) -> Option<TypedEdit> {
+        let field = self.field(&edit.change);
+        let now = if self.href().as_ref() == Some(&edit.href) {
+            let now = field.saved();
             field.stop_timer();
+            field.typed.set(false);
+            field.refused.set(false);
             self.remember(&edit.change);
-            if let Some(t) = self.task.borrow().as_ref() {
-                field.started_from((field.of)(&t.task));
-            }
             self.load_text();
-        }
+            Some(now)
+        } else {
+            task.map(|t| (field.of)(&t.task))
+        };
         self.sending.set(self.sending.get() + 1);
+        let now = now.filter(|now| *now != edit.text() && (field.optional || !now.is_empty()))?;
+        Some(TypedEdit {
+            change: (field.change)(now),
+            ..edit.clone()
+        })
     }
 
     /// Send what is still waiting on a pause in typing.

@@ -9,8 +9,9 @@
 //!   `this evening`, `tomorrow morning`
 //! - a repeat: `every day`, `daily`, `every weekday`, `every 2 weeks`,
 //!   `every mon, thu`, `every 15th`, `monthly`, with an optional time
-//! - `!`: remind at the due time; `!30m`, `!2h`, `!1d` before it; `!9am` at
-//!   that time on the due day, or the next 9am with no date or once that is past
+//! - `!`: remind at the due time; `!30m`, `!2h`, `!1d` before it, or before
+//!   9:00 on a day with no time; `!9am` at that time on the due day, or the
+//!   next 9am with no date (`Parsed::reminder` has the rest)
 //!
 //! The first date wins; a later date-like word stays in the title.
 //!
@@ -27,6 +28,8 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Weekd
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
+use crate::config::DefaultReminder;
+use crate::task::trigger_instant;
 use crate::time::{Trigger, When, resolve, weekday_code};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,7 +51,8 @@ pub struct Parsed {
     pub priority: Option<u8>,
     pub due: Option<When>,
     pub rrule: Option<String>,
-    /// The reminder for the date in the text; see `alarm_on` for another.
+    /// The typed reminder for the date in the text; `reminder` has it for
+    /// the date and repeat the task ends up with.
     pub alarm: Option<Trigger>,
     #[serde(skip)]
     typed_alarm: Option<AlarmSpec>,
@@ -56,29 +60,92 @@ pub struct Parsed {
     pub spans: Vec<(Range<usize>, Kind)>,
 }
 
+/// The reminder a new task gets: asstd stores it, and the add card says it
+/// before that.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reminder {
+    Typed(Trigger),
+    /// As typed, but gone by on the first date of a task that repeats. It
+    /// stays on that date, silent, since completing moves it along with the
+    /// date: a day late here would be a day late every time.
+    FromNext(Trigger),
+    /// The default one, if the task gets it, and why the typed one is not
+    /// used; none was typed without a reason.
+    Default(Option<Trigger>, Option<Unusable>),
+}
+
+/// Why a typed reminder cannot be for a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unusable {
+    NoDate,
+    NoTime,
+    /// It would ring as the task is added, or never.
+    Past,
+}
+
+impl Reminder {
+    pub fn trigger(&self) -> Option<&Trigger> {
+        match self {
+            Reminder::Typed(t) | Reminder::FromNext(t) => Some(t),
+            Reminder::Default(t, _) => t.as_ref(),
+        }
+    }
+}
+
 impl Parsed {
-    /// The typed reminder for a task due `due`, which may have been settled
-    /// outside the text: by a button, a flag or the view it is added in.
-    pub fn alarm_on(&self, due: Option<&When>, now: DateTime<Tz>) -> Option<Trigger> {
+    /// The reminder for a task due `due`, which may have been settled
+    /// outside the text, as whether it repeats may: by a button, a flag or
+    /// the view it is added in.
+    pub fn reminder(
+        &self,
+        due: Option<&When>,
+        repeats: bool,
+        default: DefaultReminder,
+        now: DateTime<Tz>,
+    ) -> Reminder {
         let zone = now.timezone();
-        match self.typed_alarm? {
-            AlarmSpec::AtDue => due.filter(|d| d.has_time()).map(|d| Trigger::Absolute {
+        let instead = |why| Reminder::Default(default.on(due, zone), why);
+        let Some(spec) = self.typed_alarm else {
+            return instead(None);
+        };
+        let on = |day: NaiveDate, t| Trigger::Absolute {
+            at: resolve(zone, day.and_time(t)),
+        };
+        let typed = match (spec, due) {
+            (AlarmSpec::At(t), due) => on(
+                due.map_or_else(|| now.date_naive(), |d| d.local_date(zone)),
+                t,
+            ),
+            (_, None) => return instead(Some(Unusable::NoDate)),
+            (AlarmSpec::AtDue, Some(d)) if !d.has_time() => {
+                return instead(Some(Unusable::NoTime));
+            }
+            (AlarmSpec::AtDue, Some(d)) => Trigger::Absolute {
                 at: d.instant(zone),
-            }),
-            AlarmSpec::Before(d) => due.map(|_| Trigger::Relative {
+            },
+            (AlarmSpec::Before(d), Some(_)) => Trigger::Relative {
                 offset: -d,
                 from_due: false,
-            }),
-            AlarmSpec::At(t) => {
-                let today = now.date_naive();
-                let due_day = due.map_or(today, |d| d.local_date(zone));
-                // A time gone by would ring at once: its next one instead.
-                [due_day, today, today + Duration::days(1)]
-                    .into_iter()
-                    .map(|day| resolve(zone, day.and_time(t)))
-                    .find(|at| *at > now)
-                    .map(|at| Trigger::Absolute { at })
+            },
+        };
+        let ahead = |t: &Trigger| trigger_instant(t, due, zone).is_some_and(|at| at > now);
+        if ahead(&typed) {
+            return Reminder::Typed(typed);
+        }
+        if repeats {
+            return Reminder::FromNext(typed);
+        }
+        match spec {
+            // With no time to be due at, only the clock time counts: its next.
+            AlarmSpec::At(t) if due.is_none_or(|d| !d.has_time()) => {
+                let today = on(now.date_naive(), t);
+                Reminder::Typed(if ahead(&today) {
+                    today
+                } else {
+                    on(now.date_naive() + Duration::days(1), t)
+                })
             }
+            _ => instead(Some(Unusable::Past)),
         }
     }
 }
@@ -277,7 +344,14 @@ pub fn parse_scoped(
         .map(|(t, _)| t.text)
         .collect::<Vec<_>>()
         .join(" ");
-    out.alarm = out.alarm_on(out.due.as_ref(), now);
+    let none = DefaultReminder {
+        at_due: false,
+        before: 0,
+    };
+    out.alarm = out
+        .reminder(out.due.as_ref(), out.rrule.is_some(), none, now)
+        .trigger()
+        .cloned();
     out
 }
 
@@ -314,7 +388,9 @@ fn match_at(
             return Some((1, Hit::Alarm(AlarmSpec::AtDue)));
         }
         let rest = Tok::new(rest, 0..0);
-        if let Some(d) = short_duration(&rest.lower) {
+        if let Some(d) = short_duration(&rest.lower)
+            && now.checked_sub_signed(d).is_some_and(|at| in_years(&at))
+        {
             return Some((1, Hit::Alarm(AlarmSpec::Before(d))));
         }
         if let Some((_, time)) = time_at(&[rest], 0, false) {
@@ -325,7 +401,21 @@ fn match_at(
     if let Some(hit) = repeat_at(toks, i, now) {
         return Some(hit);
     }
-    date_phrase_at(toks, i, now)
+    date_phrase_at(toks, i, now).filter(|(_, hit)| match hit {
+        Hit::Date {
+            exact: Some(at), ..
+        } => in_years(at),
+        Hit::Date { day: Some(day), .. } => YEARS.contains(&day.year()),
+        _ => true,
+    })
+}
+
+/// The years a date can be in: iCalendar writes four digits, and a time late
+/// in 9999 here is in 10000 in UTC.
+const YEARS: Range<i32> = 1..9999;
+
+fn in_years(at: &DateTime<Tz>) -> bool {
+    YEARS.contains(&at.naive_utc().year())
 }
 
 fn find_list(name: &str, lists: &[String], whole_only: &[String]) -> Option<String> {
@@ -350,13 +440,13 @@ fn find_list(name: &str, lists: &[String], whole_only: &[String]) -> Option<Stri
 fn short_duration(s: &str) -> Option<Duration> {
     let digits = s.find(|c: char| !c.is_ascii_digit())?;
     let n: i64 = s[..digits].parse().ok()?;
-    Some(match &s[digits..] {
-        "m" | "min" | "mins" => Duration::minutes(n),
-        "h" | "hr" | "hrs" => Duration::hours(n),
-        "d" => Duration::days(n),
-        "w" => Duration::weeks(n),
-        _ => return None,
-    })
+    match &s[digits..] {
+        "m" | "min" | "mins" => Duration::try_minutes(n),
+        "h" | "hr" | "hrs" => Duration::try_hours(n),
+        "d" => Duration::try_days(n),
+        "w" => Duration::try_weeks(n),
+        _ => None,
+    }
 }
 
 fn weekday(s: &str) -> Option<Weekday> {
@@ -547,10 +637,14 @@ fn day_at(toks: &[Tok], i: usize, today: NaiveDate) -> Option<(usize, NaiveDate)
                 other => other.parse().ok()?,
             };
             let date = match toks.get(i + 2)?.lower.as_str() {
-                "day" | "days" | "d" => today + Duration::days(n),
-                "week" | "weeks" | "w" => today + Duration::weeks(n),
-                "month" | "months" => today.checked_add_months(chrono::Months::new(n as u32))?,
-                "year" | "years" => today.with_year(today.year() + n as i32)?,
+                "day" | "days" | "d" => today.checked_add_signed(Duration::try_days(n)?)?,
+                "week" | "weeks" | "w" => today.checked_add_signed(Duration::try_weeks(n)?)?,
+                "month" | "months" => {
+                    today.checked_add_months(chrono::Months::new(n.try_into().ok()?))?
+                }
+                "year" | "years" => {
+                    today.with_year(today.year().checked_add(n.try_into().ok()?)?)?
+                }
                 _ => return None,
             };
             return Some((3, date));
@@ -613,7 +707,7 @@ fn date_phrase_at(toks: &[Tok], i: usize, now: DateTime<Tz>) -> Option<(usize, H
                 Hit::Date {
                     day: None,
                     time: None,
-                    exact: Some(now + d),
+                    exact: Some(now.checked_add_signed(d)?),
                 },
             ));
         }
@@ -622,8 +716,8 @@ fn date_phrase_at(toks: &[Tok], i: usize, now: DateTime<Tz>) -> Option<(usize, H
             toks.get(i + 2),
         ) {
             let d = match unit.lower.as_str() {
-                "minute" | "minutes" | "min" | "mins" => Some(Duration::minutes(n)),
-                "hour" | "hours" | "hr" | "hrs" => Some(Duration::hours(n)),
+                "minute" | "minutes" | "min" | "mins" => Some(Duration::try_minutes(n)?),
+                "hour" | "hours" | "hr" | "hrs" => Some(Duration::try_hours(n)?),
                 _ => None,
             };
             if let Some(d) = d {
@@ -632,7 +726,7 @@ fn date_phrase_at(toks: &[Tok], i: usize, now: DateTime<Tz>) -> Option<(usize, H
                     Hit::Date {
                         day: None,
                         time: None,
-                        exact: Some(now + d),
+                        exact: Some(now.checked_add_signed(d)?),
                     },
                 ));
             }
@@ -760,7 +854,10 @@ fn repeat_at(toks: &[Tok], i: usize, now: DateTime<Tz>) -> Option<(usize, Hit)> 
                             "years" | "year" => "YEARLY",
                             _ => return None,
                         };
-                        (3, (format!("FREQ={freq};INTERVAL={k}"), today))
+                        let rule = format!("FREQ={freq};INTERVAL={k}");
+                        // One asstd would refuse stays in the title.
+                        crate::recur::validate(&rule).ok()?;
+                        (3, (rule, today))
                     } else if let Some(d) =
                         day_number(other).filter(|_| other.ends_with(['t', 'd', 'h']))
                     {
@@ -1037,35 +1134,171 @@ mod tests {
         assert_eq!(p("Wow!").summary, "Wow!");
     }
 
-    #[test]
-    fn an_alarm_follows_a_date_settled_outside_the_text() {
-        let on = |text: &str, due: Option<When>| p(text).alarm_on(due.as_ref(), now());
-        let rings = |when: When| {
-            Some(Trigger::Absolute {
-                at: when.instant(now().timezone()),
-            })
+    /// What `reminder` says of `text` for a task due `due`: when it first
+    /// rings; `~` before that if it stays silent on the first date; else what
+    /// the default gives, and why the typed one is not used.
+    fn reminder_for(text: &str, due: Option<&When>, repeats: bool) -> String {
+        let zone = now().timezone();
+        let default = crate::config::Config::default().default_reminder();
+        let reminder = p(text).reminder(due, repeats, default, now());
+        let first = match reminder.trigger() {
+            Some(t) => trigger_instant(t, due, zone)
+                .unwrap()
+                .with_timezone(&zone)
+                .format("%a %-d %-H:%M")
+                .to_string(),
+            None => "none".into(),
         };
+        match reminder {
+            Reminder::Typed(_) => first,
+            Reminder::FromNext(_) => format!("~{first}"),
+            Reminder::Default(t, why) => {
+                let default = if t.is_some() { "default " } else { "" };
+                let why = why.map(|w| format!(", {w:?}")).unwrap_or_default();
+                format!("{default}{first}{why}")
+            }
+        }
+    }
+
+    #[test]
+    fn a_typed_reminder_by_its_kind_the_date_and_the_repeat() {
+        let dues = [
+            ("none", None),
+            ("today", Some(date(9, 14))),
+            ("tomorrow", Some(date(9, 15))),
+            ("overdue", Some(date(9, 11))),
+            ("today 3pm", Some(at(9, 14, 15, 0))),
+            ("today 9:30am", Some(at(9, 14, 9, 30))),
+            ("fri 3pm", Some(at(9, 18, 15, 0))),
+            ("overdue 3pm", Some(at(9, 11, 15, 0))),
+        ];
+        // It is 10:00 on Monday the 14th. The columns: due, typed, what a
+        // task done once gets, and what one that repeats gets.
+        let table = "
+            none         | !9am  | Tue 15 9:00                | -
+            none         | !11am | Mon 14 11:00               | -
+            none         | !30m  | none, NoDate               | -
+            none         | !     | none, NoDate               | -
+            today        | !9am  | Tue 15 9:00                | ~Mon 14 9:00
+            today        | !11am | Mon 14 11:00               | Mon 14 11:00
+            today        | !30m  | none, Past                 | ~Mon 14 8:30
+            today        | !1d   | none, Past                 | ~Sun 13 9:00
+            today        | !     | none, NoTime               | none, NoTime
+            tomorrow     | !9am  | Tue 15 9:00                | Tue 15 9:00
+            tomorrow     | !30m  | Tue 15 8:30                | Tue 15 8:30
+            tomorrow     | !1d   | none, Past                 | ~Mon 14 9:00
+            overdue      | !9am  | Tue 15 9:00                | ~Fri 11 9:00
+            overdue      | !11am | Mon 14 11:00               | ~Fri 11 11:00
+            overdue      | !30m  | none, Past                 | ~Fri 11 8:30
+            today 3pm    | !9am  | default Mon 14 15:00, Past | ~Mon 14 9:00
+            today 3pm    | !11am | Mon 14 11:00               | Mon 14 11:00
+            today 3pm    | !30m  | Mon 14 14:30               | Mon 14 14:30
+            today 3pm    | !1d   | default Mon 14 15:00, Past | ~Sun 13 15:00
+            today 3pm    | !     | Mon 14 15:00               | Mon 14 15:00
+            today 9:30am | !9am  | default Mon 14 9:30, Past  | ~Mon 14 9:00
+            today 9:30am | !30m  | default Mon 14 9:30, Past  | ~Mon 14 9:00
+            today 9:30am | !     | default Mon 14 9:30, Past  | ~Mon 14 9:30
+            fri 3pm      | !9am  | Fri 18 9:00                | Fri 18 9:00
+            fri 3pm      | !1d   | Thu 17 15:00               | Thu 17 15:00
+            fri 3pm      |       | default Fri 18 15:00       | default Fri 18 15:00
+            overdue 3pm  | !9am  | default Fri 11 15:00, Past | ~Fri 11 9:00";
+        let mut wrong = Vec::new();
+        for row in table.trim().lines() {
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            let (words, typed) = (cells[0], cells[1]);
+            let (_, due) = dues.iter().find(|(w, _)| *w == words).unwrap();
+            // The date beside the text (a button, a flag, the view), then the
+            // same one in it, where words can say it.
+            let mut texts = vec![format!("x {typed}")];
+            if p(&format!("x {words}")).due == *due {
+                texts.push(format!("x {words} {typed}"));
+            }
+            for (repeats, want) in [(false, cells[2]), (true, cells[3])] {
+                for text in texts.iter().filter(|_| want != "-") {
+                    let got = reminder_for(text, due.as_ref(), repeats);
+                    if got != want {
+                        wrong.push(format!("{row}\n{text:?}, repeats {repeats}: {got}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_repeat_in_the_text_keeps_its_reminder_on_the_day_it_is_due() {
+        // On Monday the 14th at 10:00 each of these is due today.
+        for text in [
+            "x every day !9am",
+            "x every weekday !9am",
+            "x every 14th !9am",
+            "x every day 5pm !9am",
+        ] {
+            let nine = at(9, 14, 9, 0).instant(now().timezone());
+            assert_eq!(
+                p(text).alarm,
+                Some(Trigger::Absolute { at: nine }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_too_big_for_a_date_stays_in_the_title() {
+        for text in [
+            "x in 200000000 days",
+            "x in 99999999999999999 days",
+            "x in 9999999 weeks",
+            "x in 4294967297 months",
+            "x in 99999999 years",
+            "x in -99999999 years",
+            "x in 99999999999999999 hours",
+            "x in 99999999999 hours",
+            "x in 99999999999999999m",
+            "x 9/20/262142",
+            "x 12/31/9999",
+            "x !99999999999999999m",
+            "x !99999999d",
+            "x !99999999999w",
+        ] {
+            let r = p(text);
+            assert_eq!(
+                (r.summary.as_str(), r.due, r.alarm),
+                (text, None, None),
+                "{text}"
+            );
+        }
+        let r = p("x fri !99999999d");
         assert_eq!(
-            on("x !9am", Some(date(9, 18))),
-            rings(at(9, 18, 9, 0)),
-            "on the due day"
+            (r.summary.as_str(), r.due),
+            ("x !99999999d", Some(date(9, 18)))
         );
-        assert_eq!(on("x !9am", Some(at(9, 18, 15, 0))), rings(at(9, 18, 9, 0)));
-        assert_eq!(on("x !9am", None), rings(at(9, 15, 9, 0)), "the next 9am");
-        assert_eq!(on("x !11am", None), rings(at(9, 14, 11, 0)));
-        // 10:00 now: 9am on a day that is today or gone would ring at once.
-        assert_eq!(on("x !9am", Some(date(9, 14))), rings(at(9, 15, 9, 0)));
-        assert_eq!(on("x !11am", Some(date(9, 11))), rings(at(9, 14, 11, 0)));
+        assert_eq!(p("x in 3 months").due, Some(date(12, 14)));
         assert_eq!(
-            on("x !30m", Some(at(9, 18, 15, 0))),
-            Some(Trigger::Relative {
-                offset: Duration::minutes(-30),
-                from_due: false,
-            })
+            p("x in 90000 hours").due,
+            Some(When::local(
+                NaiveDate::from_ymd_opt(2036, 12, 20)
+                    .unwrap()
+                    .and_hms_opt(9, 0, 0)
+                    .unwrap(),
+                now().timezone(),
+            )),
+            "far off, but a date"
         );
-        assert_eq!(on("x !", Some(at(9, 18, 15, 0))), rings(at(9, 18, 15, 0)));
-        assert_eq!(on("x !", Some(date(9, 18))), None, "no time to ring at");
-        assert_eq!(on("x", Some(at(9, 18, 15, 0))), None, "none typed");
+        assert_eq!(p("x 1/2/1 !9999d").alarm, None, "before the year 1");
+        assert!(p("x every 60000 years at 9am").due.is_some());
+    }
+
+    #[test]
+    fn a_repeat_too_long_for_a_rule_stays_in_the_title() {
+        let r = p("Vaccine every 70000 days");
+        assert_eq!(r.summary, "Vaccine every 70000 days");
+        assert_eq!((r.rrule, r.due), (None, None));
+        let r = p("x every 4000000000 days at 9am");
+        assert_eq!(r.summary, "x every 4000000000 days");
+        assert_eq!((r.rrule, r.due), (None, Some(at(9, 15, 9, 0))));
+        let longest = p("Vaccine every 65535 days");
+        assert_eq!(longest.rrule.as_deref(), Some("FREQ=DAILY;INTERVAL=65535"));
     }
 
     #[test]

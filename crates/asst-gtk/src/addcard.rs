@@ -14,11 +14,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use asst_core::api::{AddSpec, ListView};
+use asst_core::config::{Config, DefaultReminder};
 use asst_core::fmt;
 use asst_core::quickadd::{self, Kind};
 use asst_core::task::{Status, Task};
 use asst_core::time::{Trigger, When};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate};
+use chrono_tz::Tz;
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk::{self, gdk, glib, pango};
@@ -82,7 +84,14 @@ pub struct AddCard {
     making: RefCell<Option<String>>,
     add_when_made: Cell<bool>,
     chosen: RefCell<Chosen>,
+    /// `chosen` is all from a task `put_back` brought, and goes with it.
+    returned: Cell<bool>,
     target: RefCell<Target>,
+    /// Today, as it was when the target was set, for one that moves with it:
+    /// Tomorrow's, or the day on view while that is today.
+    today: Cell<Option<NaiveDate>>,
+    /// Something was typed when the text last changed.
+    begun: Cell<bool>,
     lists: RefCell<Vec<ListView>>,
     /// Hrefs of the archived lists: known by name, but not offered.
     archived: RefCell<Vec<String>>,
@@ -90,6 +99,8 @@ pub struct AddCard {
     /// 1 to 4: what a task gets when neither the text nor a button says.
     default_priority: Cell<u8>,
     read_dates: Cell<bool>,
+    /// What asstd falls back to for a task with a due time.
+    default_reminder: Cell<DefaultReminder>,
     /// The task, and whether it was added by leaving the card.
     on_add: Box<dyn Fn(AddSpec, bool)>,
     leaving: Cell<bool>,
@@ -256,12 +267,16 @@ impl AddCard {
             making: RefCell::default(),
             add_when_made: Cell::new(false),
             chosen: RefCell::default(),
+            returned: Cell::default(),
             target: RefCell::new(Target::Anywhere),
+            today: Cell::default(),
+            begun: Cell::default(),
             lists: RefCell::default(),
             archived: RefCell::default(),
             sunday_first: Cell::new(false),
             default_priority: Cell::new(4),
             read_dates: Cell::new(true),
+            default_reminder: Cell::new(Config::default().default_reminder()),
             on_add: Box::new(on_add),
             leaving: Cell::new(false),
             on_cancel: Rc::new(on_cancel),
@@ -286,7 +301,8 @@ impl AddCard {
             let weak = Rc::downgrade(&card);
             entry.connect_changed(move |_| {
                 if let Some(c) = weak.upgrade() {
-                    c.parse();
+                    c.typed();
+                    c.refresh();
                     // Once the cursor has moved past what was typed.
                     let weak = weak.clone();
                     glib::idle_add_local_once(move || {
@@ -294,6 +310,14 @@ impl AddCard {
                             c.suggest_lists();
                         }
                     });
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&card);
+            card.notes.buffer().connect_changed(move |_| {
+                if let Some(c) = weak.upgrade() {
+                    c.typed();
                 }
             });
         }
@@ -519,6 +543,33 @@ impl AddCard {
         self.notes.buffer().set_text(rest.trim());
     }
 
+    /// Put back a task that asstd did not add, with all it was sent with, and
+    /// so with the date and list it had, wherever the card adds to now.
+    /// `false` when something new is typed, which stays instead.
+    pub fn put_back(&self, spec: &AddSpec) -> bool {
+        if self.holds_draft() {
+            return false;
+        }
+        self.notes
+            .buffer()
+            .set_text(spec.description.as_deref().unwrap_or_default());
+        self.set_text(&spec.text);
+        let schedule = Schedule {
+            due: spec.due.clone(),
+            rrule: spec.rrule.clone(),
+        };
+        let dated_by_its_text = schedule == Schedule::default() && self.parsed().due.is_some();
+        *self.chosen.borrow_mut() = Chosen {
+            schedule: (!dated_by_its_text).then_some(schedule),
+            priority: spec.priority,
+            list: spec.list.clone(),
+            alarms: spec.alarms.clone(),
+        };
+        self.returned.set(true);
+        self.refresh();
+        true
+    }
+
     /// `archived` lists stay known, so a `#name` typed out in full still
     /// finds one, but are not suggested or offered in the picker, nor found
     /// by the start of their name (`parsed`).
@@ -538,6 +589,12 @@ impl AddCard {
         self.refresh();
     }
 
+    /// asstd's setting, for the chip of a typed reminder that has gone by.
+    pub fn set_default_reminder(&self, default: DefaultReminder) {
+        self.default_reminder.set(default);
+        self.refresh();
+    }
+
     /// Quick add's "Keep adding" button.
     pub fn show_keep(&self) {
         self.keep.set_visible(true);
@@ -552,6 +609,7 @@ impl AddCard {
     /// with the choices made for it.
     pub fn open(&self, target: Target) {
         *self.target.borrow_mut() = target;
+        self.today.set(None);
         if !self.holds_draft() {
             self.discard();
         }
@@ -561,6 +619,7 @@ impl AddCard {
     /// Throw away what is typed and chosen.
     fn discard(&self) {
         *self.chosen.borrow_mut() = Chosen::default();
+        self.returned.set(false);
         self.entry.set_text("");
         self.notes.buffer().set_text("");
     }
@@ -577,9 +636,40 @@ impl AddCard {
             .to_string()
     }
 
+    /// Today, when the day the card adds to is said from it and moves on at
+    /// midnight. The window sees to that within a minute; a first letter that
+    /// comes sooner has the card do it.
+    pub fn moves_with(&self, today: Option<NaiveDate>) {
+        self.today.set(today);
+    }
+
+    /// The text or the notes changed: a task begun now is for the day as it
+    /// is now, and keeps it from here on.
+    fn typed(&self) {
+        let begun = self.holds_draft();
+        if self.begun.replace(begun) || !begun {
+            return;
+        }
+        let now = pickers::now().date_naive();
+        let Some(was) = self.today.get().filter(|was| *was != now) else {
+            return;
+        };
+        if let Target::Day(day) = &mut *self.target.borrow_mut() {
+            *day += now - was;
+        }
+        self.today.set(Some(now));
+        self.refresh();
+    }
+
+    /// Say the card's day and the typed reminder as of now.
+    pub fn redate(&self) {
+        self.refresh();
+    }
+
     /// Where tasks go when nothing else says, keeping what was typed.
     pub fn set_target(&self, target: Target) {
         *self.target.borrow_mut() = target;
+        self.today.set(None);
         self.refresh();
     }
 
@@ -718,6 +808,52 @@ impl AddCard {
         }
     }
 
+    /// The task `parsed` would be stored as: what the buttons say goes before
+    /// what the text does.
+    fn settled(&self, parsed: &quickadd::Parsed) -> Settled {
+        let due = self.due(parsed);
+        let chosen = self.chosen.borrow();
+        let rrule = chosen
+            .schedule
+            .as_ref()
+            .and_then(|s| s.rrule.clone())
+            .or_else(|| parsed.rrule.clone());
+        let list = match &chosen.list {
+            Some(href) => {
+                let lists = self.lists.borrow();
+                let list = lists.iter().find(|l| l.href == *href);
+                list.map(|l| l.name.clone())
+            }
+            None => parsed.list.clone(),
+        };
+        let now = pickers::now();
+        let reminder = match &chosen.alarms {
+            Some(picked) if picked.is_empty() => "none".to_string(),
+            Some(picked) => picked
+                .iter()
+                .map(|t| model::reminder_words(t, due.as_ref(), now))
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => model::typed_reminder_words(
+                &parsed.reminder(
+                    due.as_ref(),
+                    rrule.is_some(),
+                    self.default_reminder.get(),
+                    now,
+                ),
+                due.as_ref(),
+                now,
+            ),
+        };
+        Settled {
+            priority: chosen.priority.or(parsed.priority),
+            due,
+            rrule,
+            list,
+            reminder,
+        }
+    }
+
     /// The task as it would be added, for the reminder picker to work from.
     fn draft(&self) -> Task {
         let due = self.due(&self.parsed());
@@ -763,7 +899,7 @@ impl AddCard {
             .set_label(if titled { ADD } else { ADD_NEEDS_TITLE });
         self.chips.remove_all();
         let text = self.entry.text();
-        for (label, class) in chips(&p, self.due(&p).as_ref()) {
+        for (label, class) in chips(&p, &self.settled(&p), pickers::now()) {
             let chip = gtk::Label::new(Some(&label));
             chip.add_css_class("chip");
             chip.add_css_class(class);
@@ -1016,6 +1152,9 @@ impl AddCard {
             let mut chosen = self.chosen.borrow_mut();
             chosen.schedule = None;
             chosen.alarms = None;
+            if self.returned.take() {
+                *chosen = Chosen::default();
+            }
         }
         self.refresh();
         self.entry.grab_focus();
@@ -1023,20 +1162,29 @@ impl AddCard {
     }
 }
 
-/// What the parser understood, as small labels, for a task that will be due
-/// `due`.
-fn chips(p: &quickadd::Parsed, due: Option<&When>) -> Vec<(String, &'static str)> {
-    let now = pickers::now();
+/// What a task would be stored with, for the chips.
+struct Settled {
+    due: Option<When>,
+    rrule: Option<String>,
+    list: Option<String>,
+    priority: Option<u8>,
+    /// In words; only shown for a reminder typed.
+    reminder: String,
+}
+
+/// A small label for each thing the parser understood, saying what the task
+/// gets for it.
+fn chips(p: &quickadd::Parsed, task: &Settled, now: DateTime<Tz>) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
     for (_, kind) in &p.spans {
         match kind {
             Kind::List => {
-                if let Some(l) = &p.list {
+                if let Some(l) = &task.list {
                     out.push((format!("#{l}"), "list"));
                 }
             }
             Kind::Priority => {
-                if let Some(level) = p.priority {
+                if let Some(level) = task.priority {
                     out.push((
                         format!("p{level}"),
                         if level == 1 { "p1" } else { "priority" },
@@ -1044,12 +1192,12 @@ fn chips(p: &quickadd::Parsed, due: Option<&When>) -> Vec<(String, &'static str)
                 }
             }
             Kind::Date => {
-                if let Some(d) = &p.due {
+                if let Some(d) = &task.due {
                     out.push((fmt::due_label(d, now), "due"));
                 }
             }
             Kind::Repeat => {
-                if let (Some(r), Some(d)) = (&p.rrule, &p.due) {
+                if let (Some(r), Some(d)) = (&task.rrule, &task.due) {
                     out.push((
                         format!("↻ {}", fmt::repeat_label(r, Some(d), now.timezone())),
                         "repeat",
@@ -1057,21 +1205,7 @@ fn chips(p: &quickadd::Parsed, due: Option<&When>) -> Vec<(String, &'static str)
                     out.push((format!("from {}", fmt::due_label(d, now)), "due"));
                 }
             }
-            Kind::Alarm => match p.alarm_on(due, now) {
-                Some(Trigger::Relative { offset, .. }) => {
-                    let text = match offset.num_minutes() {
-                        0 => "at the due time".to_string(),
-                        _ => format!("{} before", model::span(offset)),
-                    };
-                    out.push((format!("⏰ {text}"), "alarm"))
-                }
-                Some(Trigger::Absolute { at }) => out.push((
-                    format!("⏰ {}", fmt::due_label(&When::Utc { at }, now)),
-                    "alarm",
-                )),
-                None if due.is_some() => out.push(("⏰ needs a due time".into(), "alarm")),
-                None => out.push(("⏰ needs a due date".into(), "alarm")),
-            },
+            Kind::Alarm => out.push((format!("⏰ {}", task.reminder), "alarm")),
         }
     }
     out
@@ -1111,4 +1245,34 @@ fn notes_enter(view: &gtk::TextView, add: impl Fn() + 'static) {
             glib::idle_add_local_once(move || add());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    /// #76: a button's date, repeat, list, priority or reminder is what is
+    /// stored, over the text's.
+    #[test]
+    fn the_chips_say_what_the_task_gets_and_not_what_the_text_says() {
+        let ny: Tz = "America/New_York".parse().unwrap();
+        let now = ny.with_ymd_and_hms(2026, 9, 14, 10, 0, 0).unwrap();
+        let text = "x every day !9am #errands p1";
+        let p = quickadd::parse(text, now, &["Errands".to_string()]);
+        let friday = NaiveDate::from_ymd_opt(2026, 9, 18).unwrap();
+        let task = Settled {
+            due: Some(When::Date { date: friday }),
+            rrule: Some("FREQ=WEEKLY".into()),
+            list: Some("Work".into()),
+            priority: Some(3),
+            reminder: "1 day before".into(),
+        };
+        let said: Vec<String> = chips(&p, &task, now).into_iter().map(|c| c.0).collect();
+        let want = ["↻ weekly", "from Fri", "⏰ 1 day before", "#Work", "p3"];
+        assert_eq!(said, want);
+        let p = quickadd::parse("x tomorrow", now, &[]);
+        assert_eq!(chips(&p, &task, now), [("Fri".to_string(), "due")]);
+    }
 }

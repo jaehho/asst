@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use futures_util::future::join_all;
 use relm4::adw::prelude::*;
 use relm4::gtk::{self, gdk, gio, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp, adw};
+use tokio::time::timeout;
 
 use crate::addcard::{AddCard, Target};
 use crate::content::{self, Opts};
@@ -49,6 +51,8 @@ const UNDO_SECS: u32 = 6;
 
 /// How long quitting waits for asstd to answer what was sent.
 const QUIT_WAIT: Duration = Duration::from_secs(5);
+/// How long it then takes to send what was still in line, no answers awaited.
+const LEAVE_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -478,7 +482,7 @@ pub enum Cmd {
     ListDeleted(String, client::Result<String>),
     Completed(String, client::Result<TaskView>),
     /// Whether it was added by leaving the add card, which says so.
-    Added(bool, client::Result<Added>),
+    Added(bool, Box<AddSpec>, client::Result<Added>),
     Opened(client::Result<TaskView>),
     /// The icon a list just made is to have, and the list.
     /// A task the snooze chooser is for, as the daemon has it, and the
@@ -586,7 +590,8 @@ pub struct Window {
     /// folding finish on the widgets they started on.
     settle_until: Option<Instant>,
     serial: u64,
-    hidden: HashSet<String>,
+    /// Deleted tasks, each with the Undo toast its delete waits for, if any.
+    hidden: HashMap<String, Option<adw::Toast>>,
     load_generation: u64,
     completed_generation: u64,
     blocks_generation: u64,
@@ -622,7 +627,8 @@ pub struct SignIn {
 pub struct Widgets {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
-    staying: Rc<RefCell<Vec<Staying>>>,
+    /// How many toasts are up, or waiting to be, that only a press ends.
+    staying: Rc<Cell<usize>>,
     outer: adw::OverlaySplitView,
     sidebar: Rc<Sidebar>,
     header_title: gtk::Label,
@@ -748,46 +754,29 @@ fn toast(w: &Widgets, text: &str) {
     );
 }
 
-/// A toast that `stay` put up. It is made anew when the window hides, which
-/// dismisses them all.
-#[derive(Clone)]
-struct Staying {
-    toast: adw::Toast,
-    text: String,
-    button: &'static str,
-    act: Rc<dyn Fn()>,
-}
-
 /// A toast that is there until it is dismissed or its button is pressed.
-fn stay(w: &Widgets, text: &str, button: &'static str, act: impl Fn() + 'static) {
-    stay_with(w, text.to_string(), button, Rc::new(act));
-}
-
-fn stay_with(w: &Widgets, text: String, button: &'static str, act: Rc<dyn Fn()>) {
+/// Not over a held delete's toast, whose delete goes out only as it ends.
+fn stay(w: &Widgets, delete_held: bool, text: &str, button: &str, act: impl Fn() + 'static) {
     let toast = adw::Toast::builder()
-        .title(glib::markup_escape_text(&text))
+        .title(glib::markup_escape_text(text))
         .button_label(button)
         .timeout(0)
         .build();
-    {
-        let act = act.clone();
-        toast.connect_button_clicked(move |_| act());
-    }
+    toast.connect_button_clicked(move |_| act());
     let staying = w.staying.clone();
-    toast.connect_dismissed(move |t| staying.borrow_mut().retain(|s| s.toast != *t));
-    w.toasts.add_toast(toast.clone());
-    w.staying.borrow_mut().push(Staying {
-        toast,
-        text,
-        button,
-        act,
-    });
+    toast.connect_dismissed(move |_| staying.set(staying.get() - 1));
+    if delete_held {
+        w.toasts.add_toast(toast);
+    } else {
+        add_toast(w, toast);
+    }
+    w.staying.set(w.staying.get() + 1);
 }
 
 /// Over a toast that stays, which would hold the next ones back, a held
 /// delete's among them, and comes back after them.
 fn add_toast(w: &Widgets, toast: adw::Toast) {
-    if !w.staying.borrow().is_empty() {
+    if w.staying.get() > 0 {
         toast.set_priority(adw::ToastPriority::High);
     }
     w.toasts.add_toast(toast);
@@ -1301,7 +1290,7 @@ impl Component for Window {
             built: Built::default(),
             settle_until: None,
             serial: 0,
-            hidden: HashSet::new(),
+            hidden: HashMap::new(),
             load_generation: 0,
             completed_generation: 0,
             blocks_generation: 0,
@@ -1377,6 +1366,7 @@ impl Component for Window {
                 if self.nav == Nav::Day && matches!(self.adding, Some(Target::Day(_))) {
                     self.adding = Some(Target::Day(day));
                     w.add_card.set_target(Target::Day(day));
+                    self.say_whether_the_card_moves(w);
                 }
                 self.reload_blocks(&sender, day);
                 self.shown = 0;
@@ -1481,6 +1471,9 @@ impl Component for Window {
             // Rebuild only when the clock or the blocks actually moved:
             // tearing the Day column down every minute is the flash.
             Msg::Tick => {
+                if self.adding.is_some() {
+                    w.add_card.redate();
+                }
                 if self.nav == Nav::Day {
                     let day = self.day_day;
                     self.reload_blocks(&sender, day);
@@ -1545,9 +1538,10 @@ impl Component for Window {
                 }
             }
             Msg::Reopen(href) => {
+                let reopened = client::reopen(&href);
                 sender.oneshot_command(async move {
                     Cmd::Toast(
-                        client::reopen(&href)
+                        reopened
                             .await
                             .map(|t| format!("Reopened {}", quoted(&t.task.summary))),
                     )
@@ -1570,13 +1564,29 @@ impl Component for Window {
             }
             Msg::Typed(edit) => self.send_typed(&sender, edit),
             Msg::TakeBack(edit) => {
-                w.editor.take(&edit);
+                let task = self.find(&edit.href).or_else(|| self.find_uid(&edit.uid));
+                if let Some(back) = w.editor.take(&edit, task) {
+                    let said = match &edit.change.summary {
+                        Some(title) => format!("Title changed to {}", quoted(title)),
+                        None => "Notes changed".into(),
+                    };
+                    let toast = adw::Toast::builder()
+                        .title(glib::markup_escape_text(&said))
+                        .button_label("Undo")
+                        .timeout(4)
+                        .build();
+                    toast.connect_button_clicked(move |_| {
+                        tx.emit(Msg::TakeBack(Box::new(back.clone())));
+                    });
+                    add_toast(w, toast);
+                }
                 self.send_typed(&sender, edit);
             }
             Msg::Edit(href, change) => {
-                sender.oneshot_command(async move {
-                    Cmd::Toast(client::edit(&href, &change).await.map(|_| String::new()))
-                });
+                let edited = client::edit(&href, &change);
+                sender.oneshot_command(
+                    async move { Cmd::Toast(edited.await.map(|_| String::new())) },
+                );
             }
             Msg::Reorder(orders) => {
                 // Move the rows now; the daemon's copy catches up.
@@ -1585,28 +1595,21 @@ impl Component for Window {
                         t.task.sort_order = Some(*n);
                     }
                 }
-                sender.oneshot_command(async move {
-                    for (href, n) in orders {
-                        let change = Change {
-                            sort_order: Some(Some(n)),
-                            ..Change::default()
-                        };
-                        if let Err(e) = client::edit(&href, &change).await {
-                            return Cmd::Toast(Err(e));
-                        }
-                    }
-                    Cmd::Toast(Ok(String::new()))
-                });
+                let place = |n| Change {
+                    sort_order: Some(Some(n)),
+                    ..Change::default()
+                };
+                let edits = orders.into_iter().map(|(href, n)| (href, place(n)));
+                let edited = client::edit_all(edits.collect());
+                sender.oneshot_command(
+                    async move { Cmd::Toast(edited.await.map(|()| String::new())) },
+                );
             }
             Msg::EditMany(edits) => {
                 let n = edits.len();
+                let edited = client::edit_all(edits);
                 sender.oneshot_command(async move {
-                    for (href, change) in edits {
-                        if let Err(e) = client::edit(&href, &change).await {
-                            return Cmd::Toast(Err(e));
-                        }
-                    }
-                    Cmd::Toast(Ok(match n {
+                    Cmd::Toast(edited.await.map(|()| match n {
                         1 => "Moved 1 task".to_string(),
                         n => format!("Moved {n} tasks"),
                     }))
@@ -1620,7 +1623,6 @@ impl Component for Window {
                     self.close_editor(w, &sender);
                     self.refocus = Refocus::Row;
                 }
-                self.hidden.insert(href.clone());
                 let toast = adw::Toast::builder()
                     .title(glib::markup_escape_text(&format!(
                         "Deleted {}",
@@ -1637,28 +1639,31 @@ impl Component for Window {
                     let (tx, h) = (tx.clone(), href.clone());
                     toast.connect_dismissed(move |_| tx.emit(Msg::DeleteNow(h.clone())));
                 }
+                self.hidden.insert(href, Some(toast.clone()));
                 add_toast(w, toast);
             }
             Msg::Undelete(href) => {
                 self.hidden.remove(&href);
             }
             Msg::DeleteNow(href) => {
-                if self.hidden.contains(&href)
+                if self.hidden.contains_key(&href)
                     && self
                         .open
                         .iter()
                         .chain(self.completed.iter().flatten())
                         .any(|t| t.href == href)
                 {
+                    let deleted = client::delete(&href);
                     sender.oneshot_command(async move {
-                        Cmd::Toast(client::delete(&href).await.map(|()| String::new()))
+                        Cmd::Toast(deleted.await.map(|()| String::new()))
                     });
                 }
             }
             Msg::Duplicate(href) => {
+                let copied = client::duplicate(&href);
                 sender.oneshot_command(async move {
                     Cmd::Toast(
-                        client::duplicate(&href)
+                        copied
                             .await
                             .map(|t| format!("Duplicated {}", quoted(&t.task.summary))),
                     )
@@ -1695,13 +1700,14 @@ impl Component for Window {
                     .map(|l| l.name.clone())
                     .unwrap_or_default();
                 let summary = t.task.summary.clone();
+                let change = Change {
+                    list: Some(list),
+                    ..Change::default()
+                };
+                let moved = client::edit(&href, &change);
                 sender.oneshot_command(async move {
-                    let change = Change {
-                        list: Some(list),
-                        ..Change::default()
-                    };
                     Cmd::Toast(
-                        client::edit(&href, &change)
+                        moved
                             .await
                             .map(|_| format!("Moved {} to {name}", quoted(&summary))),
                     )
@@ -1766,9 +1772,8 @@ impl Component for Window {
                     return;
                 }
                 let said = format!("Moved to {}", q.title());
-                sender.oneshot_command(async move {
-                    Cmd::Toast(client::edit(&href, &change).await.map(|_| said))
-                });
+                let edited = client::edit(&href, &change);
+                sender.oneshot_command(async move { Cmd::Toast(edited.await.map(|_| said)) });
             }
             Msg::PlanSet(href, start, duration) => {
                 let day = self.plan_day();
@@ -1780,13 +1785,13 @@ impl Component for Window {
                 {
                     self.prefs.save();
                     self.shown = 0;
-                    // Away from the Day view the plan is out of sight, so
-                    // the toast says which day it went on.
-                    let on_day = if self.nav == Nav::Day {
-                        String::new()
-                    } else {
-                        format!(" {}", fmt::day_label(day, self.now().date_naive()))
-                    };
+                    // The toast says which day it went on when that is not
+                    // the one on view: away from Day, or for a drag held over
+                    // midnight, once Day moves on (`follow_today`).
+                    let today = self.now().date_naive();
+                    let on_view = day_after_midnight(self.day_day, self.today, today);
+                    let on_view = (self.nav == Nav::Day).then_some(on_view);
+                    let on_day = on_day(day, on_view, today);
                     let said = match prior {
                         None => format!(
                             "Planned {}{on_day} at {}",
@@ -1795,7 +1800,7 @@ impl Component for Window {
                         ),
                         Some((s, d)) if s == start && d == duration => return,
                         Some(_) => format!(
-                            "Moved {} to {}",
+                            "Moved {} to {}{on_day}",
                             quoted(&t.task.summary),
                             model::clock_label(start)
                         ),
@@ -1899,8 +1904,8 @@ impl Component for Window {
                 }
             }
             Msg::Add(spec, implicit) => {
-                sender
-                    .oneshot_command(async move { Cmd::Added(implicit, client::add(&spec).await) });
+                let added = client::add(&spec);
+                sender.oneshot_command(async move { Cmd::Added(implicit, spec, added.await) });
             }
             Msg::ShowAdd(target) => {
                 self.show_add(w, &sender, target);
@@ -1979,10 +1984,11 @@ impl Component for Window {
                 );
             }
             Msg::Unadd(href) => {
-                self.hidden.insert(href.clone());
-                sender.oneshot_command(async move {
-                    Cmd::Toast(client::delete(&href).await.map(|()| String::new()))
-                });
+                self.hidden.insert(href.clone(), None);
+                let deleted = client::delete(&href);
+                sender.oneshot_command(
+                    async move { Cmd::Toast(deleted.await.map(|()| String::new())) },
+                );
             }
             Msg::OpenUrl(url) => {
                 gtk::UriLauncher::new(&url).launch(
@@ -2119,10 +2125,9 @@ impl Component for Window {
                 if self.nav == Nav::List(href.clone()) {
                     self.nav = self.prefs.home();
                 }
+                let deleted = client::delete_list(&href);
                 sender.oneshot_command(async move {
-                    let said = client::delete_list(&href)
-                        .await
-                        .map(|()| format!("Deleted {}", quoted(&name)));
+                    let said = deleted.await.map(|()| format!("Deleted {}", quoted(&name)));
                     Cmd::ListDeleted(href, said)
                 });
             }
@@ -2150,16 +2155,13 @@ impl Component for Window {
                 }
             }
             Msg::DeleteCompleted(list) => {
+                let deleted = client::delete_completed(list.as_deref());
                 sender.oneshot_command(async move {
-                    Cmd::Toast(
-                        client::delete_completed(list.as_deref())
-                            .await
-                            .map(|n| match n {
-                                0 => String::new(),
-                                1 => "Deleted 1 completed task".into(),
-                                n => format!("Deleted {n} completed tasks"),
-                            }),
-                    )
+                    Cmd::Toast(deleted.await.map(|n| match n {
+                        0 => String::new(),
+                        1 => "Deleted 1 completed task".into(),
+                        n => format!("Deleted {n} completed tasks"),
+                    }))
                 });
             }
             Msg::ReorderLists(order) => {
@@ -2468,8 +2470,17 @@ impl Component for Window {
                 if self.add_once_loaded
                     && self.page() == "loading"
                     && !matches!(key, Key::Close | Key::Quit) => {}
-            Msg::Key(key) => self.key(w, key, &sender),
-            Msg::Drive(command) => self.drive(w, &sender, &command),
+            // A key pressed first thing after midnight is for the new day.
+            // Not every message can have this: the Today button's step is
+            // from the day it was clicked on.
+            Msg::Key(key) => {
+                self.follow_today(w, &sender);
+                self.key(w, key, &sender);
+            }
+            Msg::Drive(command) => {
+                self.drive(w, &sender, &command);
+                eprintln!("drove: {command}");
+            }
             Msg::Dump(path) => self.dump(w, &path),
             Msg::CloseWindow => {
                 if self.prefs.background && w.tray.as_ref().is_some_and(|t| t.online()) {
@@ -2497,13 +2508,17 @@ impl Component for Window {
                 for href in checked {
                     self.send_complete(&sender, href);
                 }
-                let deletes: Vec<String> = self.hidden.iter().cloned().collect();
+                let deletes = join_all(self.hidden.keys().map(|href| client::delete(href)));
+                let settled = client::settled();
                 sender.oneshot_command(async move {
-                    let answered = async {
-                        join_all(deletes.iter().map(|href| client::delete(href))).await;
-                        client::settled().await;
-                    };
-                    let _ = tokio::time::timeout(QUIT_WAIT, answered).await;
+                    let mut answered = pin!(async {
+                        deletes.await;
+                        settled.await;
+                    });
+                    if timeout(QUIT_WAIT, &mut answered).await.is_err() {
+                        client::leave();
+                        let _ = timeout(LEAVE_WAIT, answered).await;
+                    }
                     Cmd::Closed
                 });
                 return;
@@ -2651,7 +2666,7 @@ impl Component for Window {
                 }
             },
             Cmd::Settings(result) => match result {
-                Ok(s) => self.take_settings(s, &sender),
+                Ok(s) => self.take_settings(w, s, &sender),
                 Err(e) => {
                     if self.settings.is_some() {
                         toast(w, &e);
@@ -2665,7 +2680,7 @@ impl Component for Window {
                 }
                 // Unanswered, the dialog opens on the last copy.
                 if let Ok(s) = result {
-                    self.take_settings(s, &sender);
+                    self.take_settings(w, s, &sender);
                 }
                 w.preferences = Some(settings::open(
                     &w.window,
@@ -2682,7 +2697,7 @@ impl Component for Window {
                 eprintln!("asst-gtk: asstd refused a setting: {raw}");
                 let why = settings::plain_refusal(&raw);
                 if let Some(s) = daemon {
-                    self.take_settings(s, &sender);
+                    self.take_settings(w, s, &sender);
                 }
                 let said = w
                     .preferences
@@ -2711,7 +2726,7 @@ impl Component for Window {
                     Ok(()) => {
                         if let Some(back) = edit.back() {
                             let said = self.changed_too(&back);
-                            stay(w, &said, "Use the Other", move || {
+                            stay(w, self.delete_held(), &said, "Use the Other", move || {
                                 tx.emit(Msg::TakeBack(Box::new(back.clone())));
                             });
                         }
@@ -2720,7 +2735,7 @@ impl Component for Window {
                     Err(_) => {
                         let (window, text) = (w.window.downgrade(), edit.text());
                         let said = format!("Not saved: {}", quoted(&text));
-                        stay(w, &said, "Copy Text", move || {
+                        stay(w, self.delete_held(), &said, "Copy Text", move || {
                             if let Some(window) = window.upgrade() {
                                 window.clipboard().set_text(&text);
                             }
@@ -2775,7 +2790,7 @@ impl Component for Window {
                     toast(w, &e);
                 }
             },
-            Cmd::Added(implicit, result) => match result {
+            Cmd::Added(implicit, spec, result) => match result {
                 Ok(a) if a.existed => toast(
                     w,
                     &format!("Already there: {}", quoted(&a.task.task.summary)),
@@ -2823,6 +2838,12 @@ impl Component for Window {
                         };
                         toast(w, &format!("Added to {where_}"));
                     }
+                }
+                Err(e) if !w.add_card.put_back(&spec) => {
+                    toast(w, &format!("{} was not added: {e}", quoted(&spec.text)));
+                }
+                Err(e) if self.adding.is_none() => {
+                    toast(w, &format!("Not added, but kept in the add card: {e}"));
                 }
                 Err(e) => toast(w, &e),
             },
@@ -2956,6 +2977,11 @@ impl Component for Window {
 }
 
 impl Window {
+    /// Whether a delete waits for its toast to end.
+    fn delete_held(&self) -> bool {
+        self.hidden.values().any(Option::is_some)
+    }
+
     fn now(&self) -> DateTime<Tz> {
         Utc::now().with_timezone(&self.zone)
     }
@@ -2971,7 +2997,7 @@ impl Window {
     fn view_data(&self) -> (Vec<ListView>, Vec<TaskView>, Option<Vec<TaskView>>) {
         let lists = self.ordered_lists();
         let kept = |t: &&TaskView| {
-            !self.hidden.contains(&t.href)
+            !self.hidden.contains_key(&t.href)
                 && (!self.prefs.is_archived(&t.list, &self.lists)
                     || self.nav == Nav::List(t.list.clone()))
         };
@@ -3009,7 +3035,7 @@ impl Window {
     fn visible_open(&self) -> Vec<TaskView> {
         self.open
             .iter()
-            .filter(|t| !self.hidden.contains(&t.href))
+            .filter(|t| !self.hidden.contains_key(&t.href))
             .cloned()
             .collect()
     }
@@ -3053,7 +3079,8 @@ impl Window {
     }
 
     /// The daemon's settings as it has them now.
-    fn take_settings(&mut self, s: Settings, sender: &ComponentSender<Self>) {
+    fn take_settings(&mut self, w: &Widgets, s: Settings, sender: &ComponentSender<Self>) {
+        w.add_card.set_default_reminder(s.default_reminder());
         // Another list is the inbox: the Inbox view, its tile's list and
         // the add card's chip are all of the old one until the lists are
         // read again.
@@ -3147,21 +3174,37 @@ impl Window {
         let typing = (self.editing.is_some() && w.editor.typing())
             || (self.adding.is_some() && w.add_card.holds_draft());
         if typing || dragging() {
+            // The day stays, but is no longer called today.
+            w.add_card.redate();
             self.dirty = true;
             return;
         }
         let was = std::mem::replace(&mut self.today, today);
-        if self.adding == Some(Target::Day(was)) {
-            self.adding = Some(Target::Day(today));
-            w.add_card.set_target(Target::Day(today));
-        }
         let day = day_after_midnight(self.day_day, was, today);
+        if let Some(adding) = &self.adding {
+            let inbox = model::inbox(&self.lists).map(|l| l.href.as_str());
+            let adds = |today, viewed| add_target(&self.nav, inbox, today, viewed);
+            let old = adds(was, self.day_day);
+            let target = target_after_midnight(adding, was, today, &old, adds(today, day));
+            w.add_card.set_target(target.clone());
+            self.adding = Some(target);
+        }
         if day != self.day_day {
             self.day_day = day;
             if self.nav == Nav::Day {
                 self.reload_blocks(sender, day);
             }
         }
+        self.say_whether_the_card_moves(w);
+    }
+
+    /// Tell the add card if its day moves on at midnight.
+    fn say_whether_the_card_moves(&self, w: &Widgets) {
+        let inbox = model::inbox(&self.lists).map(|l| l.href.as_str());
+        let moves = self.adding.as_ref().is_some_and(|adding| {
+            moves_at_midnight(adding, &self.nav, inbox, self.today, self.day_day)
+        });
+        w.add_card.moves_with(moves.then_some(self.today));
     }
 
     /// Load the events of the day on view, or of its week, then pull the
@@ -3231,7 +3274,7 @@ impl Window {
             .chain(self.completed.iter().flatten())
             .map(|t| t.href.as_str())
             .collect();
-        self.hidden.retain(|h| known.contains(h.as_str()));
+        self.hidden.retain(|h, _| known.contains(h.as_str()));
         self.selected.retain(|h| known.contains(h.as_str()));
     }
 
@@ -3258,10 +3301,8 @@ impl Window {
         self.add_folding = false;
         self.add_once_loaded = false;
         self.close_editor(w, sender);
-        let staying = w.staying.take();
-        w.toasts.dismiss_all();
-        for s in staying {
-            stay_with(w, s.text, s.button, s.act);
+        for toast in self.hidden.values().flatten() {
+            toast.dismiss();
         }
         w.window.set_visible(false);
     }
@@ -3277,10 +3318,23 @@ impl Window {
         self.follow_today(w, sender);
         let target = target.unwrap_or_else(|| self.default_target());
         if self.adding.as_ref() != Some(&target) {
-            let _ = w.add_card.save_draft();
+            // A closed card holds only what asstd did not add, to be shown
+            // again before it is sent again.
+            if self.adding.is_some() {
+                let _ = w.add_card.save_draft();
+            }
             w.add_card.open(target.clone());
         }
         self.adding = Some(target);
+        self.say_whether_the_card_moves(w);
+        // Its chips tell of asstd's default reminder, which `asst settings`
+        // can change without this window hearing of it.
+        sender.oneshot_command(async {
+            match client::settings().await {
+                Ok(s) => Cmd::Settings(Ok(s)),
+                Err(_) => Cmd::Toast(Ok(String::new())),
+            }
+        });
         self.add_folding = false;
         self.shown = 0;
         self.render(w, sender, false);
@@ -3449,8 +3503,9 @@ impl Window {
 
     fn send_typed(&mut self, sender: &ComponentSender<Self>, edit: Box<TypedEdit>) {
         self.apply_typed(&edit);
+        let edited = client::edit_moved(&edit.href, &edit.uid, &edit.change);
         sender.oneshot_command(async move {
-            let r = client::edit(&edit.uid, &edit.change).await.map(|_| ());
+            let r = edited.await.map(|_| ());
             Cmd::Typed(edit, r)
         });
     }
@@ -3515,10 +3570,8 @@ impl Window {
 
     fn send_complete(&mut self, sender: &ComponentSender<Self>, href: String) {
         self.mark_sent(&href);
-        sender.oneshot_command(async move {
-            let r = client::complete(&href).await;
-            Cmd::Completed(href, r)
-        });
+        let completed = client::complete(&href);
+        sender.oneshot_command(async move { Cmd::Completed(href, completed.await) });
     }
 
     fn batch(&mut self, w: &Widgets, sender: &ComponentSender<Self>, b: Batch) {
@@ -3530,9 +3583,6 @@ impl Window {
         let tasks: Vec<TaskView> = hrefs.iter().filter_map(|h| self.find(h).cloned()).collect();
         match b {
             Batch::Delete => {
-                for h in &hrefs {
-                    self.hidden.insert(h.clone());
-                }
                 let toast_widget = adw::Toast::builder()
                     .title(if n == 1 {
                         "Deleted 1 task".to_string()
@@ -3559,19 +3609,20 @@ impl Window {
                         }
                     });
                 }
+                for h in hrefs {
+                    self.hidden.insert(h, Some(toast_widget.clone()));
+                }
                 add_toast(w, toast_widget);
             }
             Batch::Complete => {
+                let completed = client::complete_all(hrefs);
                 sender.oneshot_command(async move {
-                    for h in hrefs {
-                        if let Err(e) = client::complete(&h).await {
-                            return Cmd::Toast(Err(e));
+                    Cmd::Toast(completed.await.map(|()| {
+                        if n == 1 {
+                            "Completed 1 task".into()
+                        } else {
+                            format!("Completed {n} tasks")
                         }
-                    }
-                    Cmd::Toast(Ok(if n == 1 {
-                        "Completed 1 task".into()
-                    } else {
-                        format!("Completed {n} tasks")
                     }))
                 });
             }
@@ -3588,14 +3639,10 @@ impl Window {
                         )
                     })
                     .collect();
-                sender.oneshot_command(async move {
-                    for (h, c) in edits {
-                        if let Err(e) = client::edit(&h, &c).await {
-                            return Cmd::Toast(Err(e));
-                        }
-                    }
-                    Cmd::Toast(Ok(String::new()))
-                });
+                let edited = client::edit_all(edits);
+                sender.oneshot_command(
+                    async move { Cmd::Toast(edited.await.map(|()| String::new())) },
+                );
             }
             Batch::Date(date) => {
                 let zone = self.zone;
@@ -3614,20 +3661,19 @@ impl Window {
                 sender.input(Msg::EditMany(edits));
             }
             Batch::Move(list) => {
+                let change = Change {
+                    list: Some(list),
+                    ..Change::default()
+                };
+                let edits = hrefs.into_iter().map(|h| (h, change.clone()));
+                let edited = client::edit_all(edits.collect());
                 sender.oneshot_command(async move {
-                    for h in hrefs {
-                        let c = Change {
-                            list: Some(list.clone()),
-                            ..Change::default()
-                        };
-                        if let Err(e) = client::edit(&h, &c).await {
-                            return Cmd::Toast(Err(e));
+                    Cmd::Toast(edited.await.map(|()| {
+                        if n == 1 {
+                            "Moved 1 task".into()
+                        } else {
+                            format!("Moved {n} tasks")
                         }
-                    }
-                    Cmd::Toast(Ok(if n == 1 {
-                        "Moved 1 task".into()
-                    } else {
-                        format!("Moved {n} tasks")
                     }))
                 });
             }
@@ -4495,11 +4541,14 @@ impl Window {
         }
     }
 
+    /// A line starting `drive: ` says what it could not do; `scripts/dev drive`
+    /// then sends the command again, since the tasks may not be read yet.
+    ///
     /// Development builds: `nav today`, `key j`, `open <words>`, `reveal <words>`, `close`,
     /// `menu <words>`, `popup date|list|link|priority|reminders|menu|view|more`,
     /// `popdown`, `search <text>` and `searchfocus` (the open popover's search field),
     /// `title <text>`, `notes <text>`, `add`, `type <text>`,
-    /// `submit`, `select <words>`, `prefs`, `hide <view>`, `show <view>`,
+    /// `submit`, `select <words>`, `complete-selected`, `prefs`, `hide <view>`, `show <view>`,
     /// `tile-menu <view>`, `lists-menu` (the sidebar's `...`), `sort-lists`,
     /// `hidden-lists` (the Hidden lists row),
     /// `undo` (the toast's button), `find [text]`,
@@ -4517,19 +4566,25 @@ impl Window {
     /// No date section, open or shut).
     fn drive(&mut self, w: &mut Widgets, sender: &ComponentSender<Self>, command: &str) {
         let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
+        // The one with this title before one that only has the words in it.
         let task = |text: &str| {
             let text = text.to_lowercase();
-            self.open
-                .iter()
-                .chain(self.completed.iter().flatten())
-                .find(|t| t.task.summary.to_lowercase().contains(&text))
-                .map(|t| t.href.clone())
+            let tasks = || self.open.iter().chain(self.completed.iter().flatten());
+            let title = |t: &TaskView| t.task.summary.to_lowercase();
+            let found = tasks()
+                .find(|t| title(t) == text)
+                .or_else(|| tasks().find(|t| title(t).contains(&text)));
+            if found.is_none() {
+                eprintln!("drive: no task says {text:?}");
+            }
+            found.map(|t| t.href.clone())
         };
         let list = |name: &str| {
-            self.lists
-                .iter()
-                .find(|l| l.name.eq_ignore_ascii_case(name.trim()))
-                .map(|l| l.href.clone())
+            let found = (self.lists.iter()).find(|l| l.name.eq_ignore_ascii_case(name.trim()));
+            if found.is_none() {
+                eprintln!("drive: no list {name:?}");
+            }
+            found.map(|l| l.href.clone())
         };
         match verb {
             "clear" | "clear!" => {
@@ -4551,10 +4606,11 @@ impl Window {
                 }
             }
             // A list row's menu, as its right-click opens it.
-            "list-menu" => match list(arg) {
-                Some(h) => w.sidebar.open_list_menu(&h),
-                None => eprintln!("drive: no list {arg:?}"),
-            },
+            "list-menu" => {
+                if let Some(h) = list(arg) {
+                    w.sidebar.open_list_menu(&h);
+                }
+            }
             "delete-list" | "delete-list!" => {
                 if let Some(h) = list(arg) {
                     if verb == "delete-list" {
@@ -4782,6 +4838,8 @@ impl Window {
                     sender.input(Msg::SelectToggle(h));
                 }
             }
+            // The selection bar's Complete button.
+            "complete-selected" => sender.input(Msg::Batch(Batch::Complete)),
             "menu" => {
                 let Some(h) = task(arg) else { return };
                 let Some((_, row)) = w.rows.iter().find(|(x, _)| *x == h) else {
@@ -4798,6 +4856,7 @@ impl Window {
             "popup" => match arg {
                 "view" => w.view_button.popup(),
                 "more" => w.more_button.popup(),
+                _ if self.editing.is_none() => eprintln!("drive: no task is open"),
                 button => {
                     if !w.editor.popup(button) {
                         eprintln!("drive: no {button:?} button in the editor");
@@ -5484,6 +5543,49 @@ fn day_after_midnight(viewed: NaiveDate, was: NaiveDate, today: NaiveDate) -> Na
     if viewed == was { today } else { viewed }
 }
 
+/// Where an add card with nothing in it adds once today is no longer `was`:
+/// to today if it did, and where its view adds now if it stood at `old`,
+/// where the view added then. A day it was opened for stays.
+fn target_after_midnight(
+    adding: &Target,
+    was: NaiveDate,
+    today: NaiveDate,
+    old: &Target,
+    new: Target,
+) -> Target {
+    if *adding == Target::Day(was) {
+        Target::Day(today)
+    } else if adding == old {
+        new
+    } else {
+        adding.clone()
+    }
+}
+
+/// Whether an empty add card at `adding` adds to another day once `today` is
+/// over, in a view that shows the day `viewed`.
+fn moves_at_midnight(
+    adding: &Target,
+    nav: &Nav,
+    inbox: Option<&str>,
+    today: NaiveDate,
+    viewed: NaiveDate,
+) -> bool {
+    let next = today + Days::days(1);
+    let old = add_target(nav, inbox, today, viewed);
+    let new = add_target(nav, inbox, next, day_after_midnight(viewed, today, next));
+    target_after_midnight(adding, today, next, &old, new) != *adding
+}
+
+/// The day a toast says a task was planned on: none for the one on view.
+fn on_day(day: NaiveDate, on_view: Option<NaiveDate>, today: NaiveDate) -> String {
+    if on_view == Some(day) {
+        String::new()
+    } else {
+        format!(" {}", fmt::day_label(day, today))
+    }
+}
+
 /// Where the add card still is for `add-task` to leave it, or none to open it
 /// where the view adds. An empty one whose day has passed starts over: left
 /// open overnight, it would date the next task yesterday.
@@ -5741,6 +5843,29 @@ fn key_action(
 mod tests {
     use super::*;
 
+    /// #63: which cards a first letter just after midnight finds a day behind.
+    #[test]
+    fn only_a_day_said_from_today_moves_at_midnight() {
+        let today = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
+        let later = today + Days::days(3);
+        let moves = |adding: Target, nav: Nav, viewed| {
+            moves_at_midnight(&adding, &nav, Some("/inbox/"), today, viewed)
+        };
+        let tomorrow = today + Days::days(1);
+        assert!(moves(Target::Day(today), Nav::Today, today));
+        assert!(moves(Target::Day(tomorrow), Nav::Tomorrow, today));
+        assert!(moves(Target::Day(today), Nav::Day, today));
+        assert!(
+            !moves(Target::Day(tomorrow), Nav::Day, tomorrow),
+            "stepped to"
+        );
+        assert!(
+            !moves(Target::Day(later), Nav::Scheduled, today),
+            "opened for it"
+        );
+        assert!(!moves(Target::List("/inbox/".into()), Nav::Inbox, today));
+    }
+
     #[test]
     fn the_sidebar_and_buttons_keep_the_task_keys_to_themselves() {
         use gdk::Key as K;
@@ -5947,6 +6072,41 @@ mod tests {
         assert_eq!(day_after_midnight(dec(26), dec(24), dec(25)), dec(26));
         // West across midnight, today is the day before.
         assert_eq!(day_after_midnight(dec(25), dec(25), dec(24)), dec(24));
+    }
+
+    #[test]
+    fn a_new_day_moves_an_empty_card_with_its_view() {
+        let dec = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let day = |d| Target::Day(dec(d));
+        // (view, day on view before and after, card at, card then), from the
+        // 24th to the 25th
+        for (nav, viewed, at, then) in [
+            (Nav::Tomorrow, (24, 25), day(25), day(26)),
+            (Nav::Today, (24, 25), day(24), day(25)),
+            (Nav::Day, (24, 25), day(24), day(25)),
+            (Nav::Day, (27, 27), day(27), day(27)),
+            // The + of tomorrow's section, and a list's card.
+            (Nav::Scheduled, (24, 25), day(25), day(25)),
+            (
+                Nav::List("/l/".into()),
+                (24, 25),
+                Target::List("/l/".into()),
+                Target::List("/l/".into()),
+            ),
+        ] {
+            let old = add_target(&nav, None, dec(24), dec(viewed.0));
+            let new = add_target(&nav, None, dec(25), dec(viewed.1));
+            let moved = target_after_midnight(&at, dec(24), dec(25), &old, new);
+            assert_eq!(moved, then, "{nav:?} {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_toast_names_the_day_planned_on_unless_it_is_on_view() {
+        let dec = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        assert_eq!(on_day(dec(25), Some(dec(25)), dec(25)), "");
+        assert_eq!(on_day(dec(24), Some(dec(25)), dec(25)), " yesterday");
+        assert_eq!(on_day(dec(25), None, dec(25)), " today", "away from Day");
     }
 
     #[test]

@@ -1144,6 +1144,10 @@ pub fn list_popover_with(
         // `search-changed` waits a moment for more keys, and Enter can come
         // sooner.
         search.connect_activate(move |e| {
+            // Text an input method is still composing is not in it yet.
+            if e.text().trim().is_empty() {
+                return;
+            }
             filter(e);
             let mut i = 0;
             while let Some(row) = listbox.row_at_index(i) {

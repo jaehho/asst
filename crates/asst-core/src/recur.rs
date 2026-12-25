@@ -1,7 +1,7 @@
 //! Recurrence: where a repeating task goes when it is completed, and when
 //! a repeating event falls.
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use rrule::{RRule, RRuleSet, Unvalidated};
 
@@ -37,6 +37,8 @@ pub fn next(
     Ok(set
         .into_iter()
         .take(100_000)
+        // A later year could not be written in iCalendar's four digits.
+        .take_while(|occurrence| occurrence.year() <= 9999)
         .map(|occurrence| occurrence.with_timezone(&Utc))
         .find(|at| *at > after)
         .map(|at| anchor.with_instant(at, zone)))
