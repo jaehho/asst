@@ -631,7 +631,7 @@ fn item(task: &Task) -> Ref {
         id: task.uid.clone(),
         title: task.summary.clone(),
         open: task.is_open(),
-        body: task.description.clone(),
+        body: task.description.as_deref().map(github::plain_lines),
         priority: task.priority,
         labels: Vec::new(),
     }
@@ -2445,6 +2445,58 @@ mod tests {
             "{said}"
         );
         assert_eq!(rig.log().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn notes_that_a_read_only_list_refuses_are_not_logged_as_replaced() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.serve_issues("jaehho/demo", &[issue(1, "One", Some("Theirs."), &[])]);
+        let old = [Edit::Description(Some("Mine.".into()))];
+        let uid = rig.typed("jaehho/demo", "One", &old);
+        assert_eq!(rig.go().await, Round::Done);
+        let mut lists: Vec<RemoteList> = (rig.daemon.store().lists().unwrap().iter())
+            .map(remote)
+            .collect();
+        for list in &mut lists {
+            list.writable = false;
+        }
+        rig.daemon.store().apply_lists(&lists).unwrap();
+
+        assert!(rig.daemon.restore_notes(rig.log()[0].id).is_err());
+        assert_eq!(notes_of(&rig, &uid), "Theirs.");
+        assert_eq!(rig.log().len(), 1, "nothing was replaced");
+    }
+
+    #[tokio::test]
+    async fn a_task_another_client_wrote_with_cr_is_sent_once() {
+        for text in ["new\r\\ntwo", "new\rtwo"] {
+            let mut rig = Rig::new(&["jaehho/demo"]).await;
+            rig.publish(9, "jaehho/demo", false);
+            let issues = rig.serve_issues("jaehho/demo", &[issue(1, "One", Some("old"), &[])]);
+            let list = rig.row("jaehho/demo").list;
+            let (daemon, now) = (rig.daemon.clone(), rig.now);
+            let put = |tag: &str, notes: &str| {
+                let ics = format!(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:U-1\r\n\
+                     SUMMARY:One\r\nDESCRIPTION:{notes}\r\nSTATUS:NEEDS-ACTION\r\n\
+                     END:VTODO\r\nEND:VCALENDAR\r\n"
+                );
+                let href = format!("{list}U-1.ics");
+                let mut store = daemon.store();
+                store.put_server(&list, &href, tag, &ics, now).unwrap();
+            };
+            put("1", "old");
+            assert_eq!(rig.go().await, Round::Done);
+            put("2", text);
+            for _ in 0..3 {
+                assert_eq!(rig.go().await, Round::Done);
+            }
+            let seen = rig.fake.seen();
+            let sent = seen.iter().filter(|r| r.method == "PATCH").count();
+            assert_eq!(sent, 1, "{text:?}");
+            assert_eq!(issues.lock().unwrap()[0]["body"], "new\ntwo");
+        }
     }
 
     #[tokio::test]

@@ -37,7 +37,7 @@ pub type Ref = Item<String>;
 /// An issue's text with the line ends a task's has (`ical::escape_text`
 /// writes any kind as one): GitHub keeps what was sent, and its own editor
 /// sends CR LF.
-fn plain_lines(text: &str) -> String {
+pub fn plain_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 

@@ -1097,6 +1097,10 @@ impl Daemon {
                 kept: None,
             });
         }
+        let list = store.find_list(&row.list)?;
+        if !list.writable {
+            return Err(StoreError::ReadOnly(list.name).into());
+        }
         let kept = if now.trim().is_empty() {
             None
         } else {
