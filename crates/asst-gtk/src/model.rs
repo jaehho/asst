@@ -982,6 +982,17 @@ pub fn cursor_after_leaving<'a>(
         .find_map(|h| after.iter().find(|a| *a == h).copied())
 }
 
+/// How many rows of `after` stand before the place `cursor` had in `before`,
+/// for a step from there when no row takes the cursor. Nothing when it was
+/// not in `before`.
+pub fn gap_after_leaving(before: &[&str], cursor: &str, after: &[&str]) -> Option<usize> {
+    let at = before.iter().position(|h| *h == cursor)?;
+    let next = before[at + 1..]
+        .iter()
+        .find_map(|h| after.iter().position(|a| a == h));
+    Some(next.unwrap_or(after.len()))
+}
+
 // -- day plan ----------------------------------------------------------------
 
 /// First hour row of the Plan grid (inclusive).
@@ -2618,6 +2629,18 @@ mod tests {
         // view): nowhere.
         assert_eq!(cursor_after_leaving(&["a"], "a", &[]), None);
         assert_eq!(cursor_after_leaving(&before, "z", &["a", "b"]), None);
+    }
+
+    /// #88: `j` goes to the row at the gap, `k` to the one before it.
+    #[test]
+    fn a_row_gone_without_a_cursor_leaves_its_place() {
+        let before = ["a", "b", "c", "d"];
+        assert_eq!(gap_after_leaving(&before, "b", &["a", "c", "d"]), Some(1));
+        assert_eq!(gap_after_leaving(&before, "a", &["b", "c", "d"]), Some(0));
+        assert_eq!(gap_after_leaving(&before, "d", &["a", "b", "c"]), Some(3));
+        assert_eq!(gap_after_leaving(&before, "b", &["new", "a", "d"]), Some(2));
+        assert_eq!(gap_after_leaving(&["a"], "a", &[]), Some(0));
+        assert_eq!(gap_after_leaving(&before, "z", &["a", "b"]), None);
     }
 
     #[test]
