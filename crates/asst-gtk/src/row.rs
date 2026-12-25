@@ -62,6 +62,15 @@ pub struct RowOpts {
 /// `(moved, target, after)`
 pub type Dropped = std::rc::Rc<dyn Fn(&str, &str, bool)>;
 
+/// Why a task in the list of the public `repo` has no issue there. asst can
+/// have put it in the list itself, or another app.
+pub fn why_kept_off(repo: &str) -> String {
+    format!(
+        "{repo} is public, so a task you did not add to its list yourself opens no issue there. \
+         Publish it from the ⋮ menu."
+    )
+}
+
 /// The grey caption after a row's title and its tooltip, or none. Only an
 /// origin that tells the reader something is named (`steno`, `github`);
 /// `asst`, `phone` and `other` would sit on every row of an ordinary list.
@@ -93,10 +102,7 @@ fn origin_caption(
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" · ");
-            format!(
-                "{from}{repo} is public, so a task another app filed opens no issue \
-                 there. Publish it from the ⋮ menu."
-            )
+            format!("{from}{}", why_kept_off(repo))
         }
         None => tip.to_string(),
     };
@@ -827,6 +833,8 @@ mod tests {
         assert_eq!(text, "steno · not on GitHub");
         assert!(tip.starts_with("Filed from a Steno meeting. jaehho/demo is public"));
         assert!(tip.ends_with("Publish it from the ⋮ menu."));
+        // One that asst put there itself is held off too.
+        assert!(!tip.contains("app"), "{tip}");
         // Another app's stamp has no name of its own, so the reason stands
         // alone
         let (text, tip) = origin_caption("other", None, Some("jaehho/demo")).unwrap();

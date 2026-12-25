@@ -13,6 +13,7 @@ use std::time::Duration;
 use asst_core::api::{Change, ListView, TaskView};
 use asst_core::fmt;
 use asst_core::nominatim::Place;
+use asst_core::store::TextField;
 use asst_core::task::{Task, priority_level};
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, gdk, glib, pango};
@@ -81,6 +82,13 @@ pub struct TypedEdit {
 impl TypedEdit {
     pub fn text(&self) -> String {
         words_in(&self.change)
+    }
+
+    pub fn field(&self) -> TextField {
+        match self.change.summary {
+            Some(_) => TextField::Title,
+            None => TextField::Notes,
+        }
     }
 
     /// The edit that puts back what this one replaced.
@@ -983,7 +991,7 @@ impl Editor {
     }
 
     /// What is still waiting on a pause in typing, as edits to send.
-    fn pending_edits(&self) -> Vec<TypedEdit> {
+    pub fn pending_edits(&self) -> Vec<TypedEdit> {
         [&self.title, &self.notes]
             .into_iter()
             .filter_map(|field| self.edit(field))
@@ -1043,10 +1051,8 @@ impl Editor {
                 self.issue.set_visible(t.kept_off.is_some());
                 if let Some(repo) = &t.kept_off {
                     self.issue.set_text("not on GitHub");
-                    self.issue.set_tooltip_text(Some(&format!(
-                        "{repo} is public, so a task another app filed opens no issue \
-                         there. Publish it from the ⋮ menu."
-                    )));
+                    self.issue
+                        .set_tooltip_text(Some(&crate::row::why_kept_off(repo)));
                 }
             }
         }

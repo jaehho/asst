@@ -3,9 +3,10 @@
 
 use asst_core::api::{
     self, AddSpec, Added, AsstProxy, BlockRange, BlockView, Change, EventView, LinkView,
-    ListChange, ListSpec, ListView, Settings, SettingsChange, StatusView, TaskView, TrackIngested,
+    ListChange, ListSpec, ListView, RestoredNotes, Settings, SettingsChange, StatusView, TaskView,
+    TrackIngested,
 };
-use asst_core::store::Query;
+use asst_core::store::{Query, StoreError};
 
 use crate::model::LinkEdit;
 use futures_util::FutureExt;
@@ -324,6 +325,20 @@ pub async fn sync() -> Result<()> {
 
 pub async fn get(id: &str) -> Result<TaskView> {
     json(proxy().await?.get(id).await)
+}
+
+/// The task with this UID, or `None` when asstd says that it has none.
+pub async fn known(uid: &str) -> Result<Option<TaskView>> {
+    match look::<_, TaskView>("Get", uid).await {
+        Ok(task) => Ok((task.task.uid == uid).then_some(task)),
+        Err(e) if e == StoreError::NotFound(uid.into()).to_string() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Give a task back the title or notes that a row of asstd's log keeps.
+pub fn restore_notes(row: i64) -> impl Future<Output = Result<RestoredNotes>> + Send + use<> {
+    change("RestoreNotes", row)
 }
 
 pub fn duplicate(id: &str) -> impl Future<Output = Result<TaskView>> + Send + use<> {

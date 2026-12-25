@@ -11,11 +11,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use asst_core::api::{
-    Added, Change, LinkView, ListChange, ListSpec, ListView, RESTART_GRACE, Settings,
-    SettingsChange, StatusView, SyncState, TaskView, query,
+    Added, Change, LinkView, ListChange, ListSpec, ListView, RESTART_GRACE, ReplacedText,
+    RestoredNotes, Settings, SettingsChange, StatusView, SyncState, TaskView, query,
 };
 use asst_core::fmt;
-use asst_core::store::{Query, View};
+use asst_core::github::plain_lines;
+use asst_core::store::{Query, TextField, View};
 use asst_core::time::When;
 use chrono::{DateTime, Duration as Days, NaiveDate, Timelike, Utc};
 use chrono_tz::Tz;
@@ -205,6 +206,8 @@ pub enum Msg {
     Typed(Box<TypedEdit>),
     /// Put back the words elsewhere that a typed edit replaced.
     TakeBack(Box<TypedEdit>),
+    /// Put back words that asstd's log keeps.
+    Restore(ReplacedText),
     EditMany(Vec<(String, Change)>),
     /// New custom-order numbers after a drag.
     Reorder(Vec<(String, i64)>),
@@ -478,6 +481,12 @@ pub enum Cmd {
     Toast(client::Result<String>),
     /// asstd's answer to `Msg::Typed`.
     Typed(Box<TypedEdit>, client::Result<()>),
+    /// A sync replaced a text that was changed elsewhere.
+    Replaced(ReplacedText),
+    /// The task it is in, `None` when there is none any more.
+    ReplacedIn(ReplacedText, client::Result<Option<Box<TaskView>>>),
+    /// asstd's answer to `Msg::Restore`, with what `times_sent` was then.
+    Restored(ReplacedText, u32, client::Result<Box<RestoredNotes>>),
     /// A list was deleted on the server: its href, and what to say.
     ListDeleted(String, client::Result<String>),
     Completed(String, client::Result<TaskView>),
@@ -601,6 +610,10 @@ pub struct Window {
     serial: u64,
     /// Deleted tasks, each with the Undo toast its delete waits for, if any.
     hidden: HashMap<String, Option<adw::Toast>>,
+    /// Lost texts of tasks in `hidden`, offered once the delete is undone.
+    under_delete: Vec<ReplacedText>,
+    /// How often a typed text was sent, by the task's UID and the field.
+    sent: HashMap<(String, TextField), u32>,
     load_generation: u64,
     completed_generation: u64,
     blocks_generation: u64,
@@ -638,6 +651,8 @@ pub struct Widgets {
     toasts: adw::ToastOverlay,
     /// How many toasts are up, or waiting to be, that only a press ends.
     staying: Rc<Cell<usize>>,
+    /// The words that those toasts offer back.
+    offered: Rc<RefCell<Vec<Lost>>>,
     outer: adw::OverlaySplitView,
     sidebar: Rc<Sidebar>,
     header_title: gtk::Label,
@@ -765,7 +780,13 @@ fn toast(w: &Widgets, text: &str) {
 
 /// A toast that is there until it is dismissed or its button is pressed.
 /// Not over a held delete's toast, whose delete goes out only as it ends.
-fn stay(w: &Widgets, delete_held: bool, text: &str, button: &str, act: impl Fn() + 'static) {
+fn stay(
+    w: &Widgets,
+    delete_held: bool,
+    text: &str,
+    button: &str,
+    act: impl Fn() + 'static,
+) -> adw::Toast {
     let toast = adw::Toast::builder()
         .title(glib::markup_escape_text(text))
         .button_label(button)
@@ -775,11 +796,69 @@ fn stay(w: &Widgets, delete_held: bool, text: &str, button: &str, act: impl Fn()
     let staying = w.staying.clone();
     toast.connect_dismissed(move |_| staying.set(staying.get() - 1));
     if delete_held {
-        w.toasts.add_toast(toast);
+        w.toasts.add_toast(toast.clone());
     } else {
-        add_toast(w, toast);
+        add_toast(w, toast.clone());
     }
     w.staying.set(w.staying.get() + 1);
+    toast
+}
+
+/// Words that a task's title or notes had elsewhere, and lost to those from
+/// here.
+#[derive(Debug, Clone, PartialEq)]
+struct Lost {
+    uid: String,
+    field: TextField,
+    words: String,
+}
+
+impl Lost {
+    /// A card trims the text that asstd keeps whole.
+    fn new(uid: &str, field: TextField, text: &str) -> Lost {
+        Lost {
+            uid: uid.into(),
+            field,
+            words: plain_lines(text).trim().into(),
+        }
+    }
+}
+
+/// Offer lost words back for `task` (its title). The open card and asstd can
+/// both report the same ones, and one toast is enough.
+fn offer(w: &Widgets, delete_held: bool, lost: Lost, task: Option<&str>, act: impl Fn() + 'static) {
+    if w.offered.borrow().contains(&lost) {
+        return;
+    }
+    let said = match (lost.field, task) {
+        (TextField::Title, _) => format!(
+            "The title also changed elsewhere, to {}",
+            quoted(&lost.words)
+        ),
+        (TextField::Notes, Some(task)) => {
+            format!("The notes of {} also changed elsewhere", quoted(task))
+        }
+        (TextField::Notes, None) => "The notes also changed elsewhere".into(),
+    };
+    let toast = stay(w, delete_held, &said, "Use the Other", act);
+    w.offered.borrow_mut().push(lost.clone());
+    let offered = w.offered.clone();
+    toast.connect_dismissed(move |_| offered.borrow_mut().retain(|o| *o != lost));
+}
+
+/// That the title, if it was one, or the notes are the others now.
+fn taken(w: &Widgets, title: Option<&str>, undo: impl Fn() + 'static) {
+    let said = match title {
+        Some(title) => format!("Title changed to {}", quoted(title)),
+        None => "Notes changed".into(),
+    };
+    let toast = adw::Toast::builder()
+        .title(glib::markup_escape_text(&said))
+        .button_label("Undo")
+        .timeout(4)
+        .build();
+    toast.connect_button_clicked(move |_| undo());
+    add_toast(w, toast);
 }
 
 /// Over a toast that stays, which would hold the next ones back, a held
@@ -1203,16 +1282,18 @@ impl Component for Window {
             ui::when_popovers_close(move || tx.emit(Msg::Resume));
         }
 
-        // Follow the daemon: Changed, StatusChanged, LoginDone, restarts.
+        // Follow the daemon: Changed, StatusChanged, LoginDone, TextReplaced,
+        // restarts.
         sender.command(|out, shutdown| {
             shutdown
                 .register(async move {
                     loop {
                         if let Ok(proxy) = client::proxy().await
-                            && let (Ok(mut changed), Ok(mut status), Ok(mut login), Ok(mut owner)) = (
+                            && let (Ok(mut changed), Ok(mut status), Ok(mut login), Ok(mut replaced), Ok(mut owner)) = (
                                 proxy.receive_changed().await,
                                 proxy.receive_status_changed().await,
                                 proxy.receive_login_done().await,
+                                proxy.receive_text_replaced().await,
                                 proxy.inner().receive_owner_changed().await,
                             )
                         {
@@ -1227,6 +1308,11 @@ impl Component for Window {
                                     Some(l) = login.next() => {
                                         if let Ok(a) = l.args() {
                                             out.emit(Cmd::LoginDone(a.ok, a.message.to_string()));
+                                        }
+                                    }
+                                    Some(r) = replaced.next() => {
+                                        if let Some(old) = r.args().ok().and_then(|a| serde_json::from_str(a.replaced).ok()) {
+                                            out.emit(Cmd::Replaced(old));
                                         }
                                     }
                                     Some(new) = owner.next() => {
@@ -1312,6 +1398,8 @@ impl Component for Window {
             settle_until: None,
             serial: 0,
             hidden: HashMap::new(),
+            under_delete: Vec::new(),
+            sent: HashMap::new(),
             load_generation: 0,
             completed_generation: 0,
             blocks_generation: 0,
@@ -1332,6 +1420,7 @@ impl Component for Window {
             window: window.clone(),
             toasts,
             staying: Rc::default(),
+            offered: Rc::default(),
             outer,
             sidebar,
             header_title,
@@ -1604,21 +1693,23 @@ impl Component for Window {
             Msg::TakeBack(edit) => {
                 let task = self.find(&edit.href).or_else(|| self.find_uid(&edit.uid));
                 if let Some(back) = w.editor.take(&edit, task) {
-                    let said = match &edit.change.summary {
-                        Some(title) => format!("Title changed to {}", quoted(title)),
-                        None => "Notes changed".into(),
-                    };
-                    let toast = adw::Toast::builder()
-                        .title(glib::markup_escape_text(&said))
-                        .button_label("Undo")
-                        .timeout(4)
-                        .build();
-                    toast.connect_button_clicked(move |_| {
+                    taken(w, edit.change.summary.as_deref(), move || {
                         tx.emit(Msg::TakeBack(Box::new(back.clone())));
                     });
-                    add_toast(w, toast);
                 }
                 self.send_typed(&sender, edit);
+            }
+            Msg::Restore(old) => {
+                // First, so that asstd keeps it too when it puts the others
+                // back.
+                for edit in w.editor.pending_edits() {
+                    self.send_typed(&sender, Box::new(edit));
+                }
+                let sent = self.times_sent(&old);
+                let restored = client::restore_notes(old.row);
+                sender.oneshot_command(async move {
+                    Cmd::Restored(old, sent, restored.await.map(Box::new))
+                });
             }
             Msg::Edit(href, change) => {
                 let edited = client::edit(&href, &change);
@@ -1682,6 +1773,11 @@ impl Component for Window {
             }
             Msg::Undelete(href) => {
                 self.hidden.remove(&href);
+                // asstd is asked again about each, so one whose task was
+                // deleted meanwhile is dropped then.
+                for old in self.under_delete.drain(..) {
+                    sender.command_sender().emit(Cmd::Replaced(old));
+                }
             }
             Msg::DeleteNow(href) => {
                 if self.hidden.contains_key(&href)
@@ -2773,8 +2869,9 @@ impl Component for Window {
                 match result {
                     Ok(()) => {
                         if let Some(back) = edit.back() {
-                            let said = self.changed_too(&back);
-                            stay(w, self.delete_held(), &said, "Use the Other", move || {
+                            let lost = Lost::new(&back.uid, back.field(), &back.text());
+                            let task = self.find_uid(&back.uid).map(|t| &*t.task.summary);
+                            offer(w, self.delete_held(), lost, task, move || {
                                 tx.emit(Msg::TakeBack(Box::new(back.clone())));
                             });
                         }
@@ -2788,6 +2885,54 @@ impl Component for Window {
                                 window.clipboard().set_text(&text);
                             }
                         });
+                    }
+                }
+                self.reload(&sender);
+            }
+            Cmd::Replaced(old) => {
+                sender.oneshot_command(async move {
+                    let task = client::known(&old.uid).await;
+                    Cmd::ReplacedIn(old, task.map(|t| t.map(Box::new)))
+                });
+                return;
+            }
+            Cmd::ReplacedIn(old, task) => {
+                let task = match &task {
+                    Ok(None) => return,
+                    Ok(Some(t)) => Some(&**t),
+                    Err(_) => self.find_uid(&old.uid),
+                };
+                if task.is_some_and(|t| self.hidden.contains_key(&t.href)) {
+                    self.under_delete.push(old);
+                } else {
+                    let lost = Lost::new(&old.uid, old.field, &old.text);
+                    let task = task.map(|t| &*t.task.summary);
+                    offer(w, self.delete_held(), lost, task, move || {
+                        tx.emit(Msg::Restore(old.clone()));
+                    });
+                }
+            }
+            Cmd::Restored(old, sent, result) => {
+                match result {
+                    // What was typed since the press has replaced them again.
+                    Ok(_) if self.times_sent(&old) != sent => {
+                        sender.command_sender().emit(Cmd::Replaced(old));
+                    }
+                    Ok(done) => {
+                        if let Some(row) = done.kept {
+                            let title = &*done.task.task.summary;
+                            let title = (done.field == TextField::Title).then_some(title);
+                            let his = ReplacedText {
+                                row,
+                                text: done.was,
+                                ..old
+                            };
+                            taken(w, title, move || tx.emit(Msg::Restore(his.clone())));
+                        }
+                    }
+                    Err(e) => {
+                        toast(w, &e);
+                        sender.command_sender().emit(Cmd::Replaced(old));
                     }
                 }
                 self.reload(&sender);
@@ -3564,31 +3709,21 @@ impl Window {
         }
     }
 
+    /// How often a typed text was sent for the field that `old` was in.
+    fn times_sent(&self, old: &ReplacedText) -> u32 {
+        let field = (old.uid.clone(), old.field);
+        self.sent.get(&field).copied().unwrap_or_default()
+    }
+
     fn send_typed(&mut self, sender: &ComponentSender<Self>, edit: Box<TypedEdit>) {
         self.apply_typed(&edit);
+        let field = (edit.uid.clone(), edit.field());
+        *self.sent.entry(field).or_default() += 1;
         let edited = client::edit_moved(&edit.href, &edit.uid, &edit.change);
         sender.oneshot_command(async move {
             let r = edited.await.map(|_| ());
             Cmd::Typed(edit, r)
         });
-    }
-
-    /// That a field typed in here changed elsewhere too, to the words of
-    /// `other`.
-    fn changed_too(&self, other: &TypedEdit) -> String {
-        if other.change.summary.is_some() {
-            return format!(
-                "The title also changed elsewhere, to {}",
-                quoted(&other.text())
-            );
-        }
-        match self.find_uid(&other.uid) {
-            Some(t) => format!(
-                "The notes of {} also changed elsewhere",
-                quoted(&t.task.summary)
-            ),
-            None => "The notes also changed elsewhere".into(),
-        }
     }
 
     fn toggle_selected(&mut self, href: &str) {
@@ -4637,7 +4772,7 @@ impl Window {
     /// `menu <words>`, `popup date|list|link|priority|reminders|menu|view|more`,
     /// `popdown`, `search <text>` and `searchfocus` (the open popover's search field),
     /// `title <text>`, `notes <text>`, `add`, `type <text>`,
-    /// `submit`, `select <words>`, `complete-selected`, `prefs`, `hide <view>`, `show <view>`,
+    /// `submit`, `select <words>`, `complete-selected`, `replaced <title> in <words>`, `prefs`, `hide <view>`, `show <view>`,
     /// `tile-menu <view>`, `lists-menu` (the sidebar's `...`), `sort-lists`,
     /// `hidden-lists` (the Hidden lists row),
     /// `undo` (the toast's button), `find [text]`,
@@ -4925,6 +5060,20 @@ impl Window {
             "select" => {
                 if let Some(h) = task(arg) {
                     sender.input(Msg::SelectToggle(h));
+                }
+            }
+            // `replaced <title> in <words>`: as asstd tells that a sync
+            // replaced this title of the task.
+            "replaced" => {
+                if let Some((text, words)) = arg.split_once(" in ")
+                    && let Some(t) = task(words).and_then(|h| self.find(&h))
+                {
+                    sender.command_sender().emit(Cmd::Replaced(ReplacedText {
+                        row: 0,
+                        uid: t.task.uid.clone(),
+                        field: TextField::Title,
+                        text: text.into(),
+                    }));
                 }
             }
             // The selection bar's Complete button.
@@ -5931,6 +6080,17 @@ fn key_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #83: a clash that the open card has shown is told by asstd with the
+    /// text as the server has it.
+    #[test]
+    fn the_card_and_asstd_name_the_same_lost_words() {
+        let card = Lost::new("a", TextField::Notes, "one\ntwo");
+        assert_eq!(card, Lost::new("a", TextField::Notes, "one\r\ntwo\n"));
+        assert_ne!(card, Lost::new("a", TextField::Notes, "one\nthree"));
+        assert_ne!(card, Lost::new("a", TextField::Title, "one\ntwo"));
+        assert_ne!(card, Lost::new("b", TextField::Notes, "one\ntwo"));
+    }
 
     /// #63: which cards a first letter just after midnight finds a day behind.
     #[test]
