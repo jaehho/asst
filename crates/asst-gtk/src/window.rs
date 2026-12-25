@@ -1913,7 +1913,9 @@ impl Component for Window {
             }
             Msg::AddText(text) => {
                 self.show_add(w, &sender, None);
-                w.add_card.fill(&text);
+                if w.add_card.fill(&text) {
+                    toast(w, "What was in the card is kept for when you leave it");
+                }
                 return;
             }
             Msg::Paste => {
@@ -2845,7 +2847,9 @@ impl Component for Window {
                     let said = if self.adding.is_none() {
                         format!("Not added, but kept in the add card: {e}")
                     } else if !shown {
-                        format!("{title} was not added, but comes back after this one: {e}")
+                        format!(
+                            "{title} was not added, but goes again when you leave the card: {e}"
+                        )
                     } else {
                         e
                     };

@@ -62,6 +62,8 @@ pub struct Sent {
     pub spec: AddSpec,
     chosen: Chosen,
     target: Target,
+    /// When its text was read, for the day its "tomorrow" is.
+    read_at: DateTime<Tz>,
 }
 
 pub struct AddCard {
@@ -97,7 +99,8 @@ pub struct AddCard {
     /// The task `put_back` brought. `chosen` is all from it and goes with it.
     returned: RefCell<Option<Sent>>,
     /// Tasks that came back, or were pasted over, while the card held
-    /// something else: each is put back once the card is empty.
+    /// something else. They go when the card is left; one without a title is
+    /// put back when it next opens.
     waiting: RefCell<VecDeque<Sent>>,
     target: RefCell<Target>,
     /// Today, as it was when the target was set, for one that moves with it:
@@ -328,9 +331,22 @@ impl AddCard {
             });
         }
         {
+            // Typing over a selection says `changed` only once the new text
+            // is in, but the buffer is empty in between.
+            let weak = Rc::downgrade(&card);
+            entry.buffer().connect_length_notify(move |buffer| {
+                if let Some(c) = weak.upgrade()
+                    && buffer.length() == 0
+                {
+                    c.forget_returned();
+                }
+            });
+        }
+        {
             let weak = Rc::downgrade(&card);
             card.notes.buffer().connect_changed(move |_| {
                 if let Some(c) = weak.upgrade() {
+                    c.forget_returned();
                     c.typed();
                 }
             });
@@ -549,22 +565,25 @@ impl AddCard {
     }
 
     /// Text from elsewhere (the clipboard): its first line is the title, the
-    /// rest goes in the notes. What the card held comes back after it.
-    pub fn fill(&self, text: &str) {
-        if self.holds_draft() {
-            let held = self.typed_task();
-            self.waiting.borrow_mut().push_back(held);
+    /// rest goes in the notes. Whether the card held something else, which
+    /// waits now.
+    pub fn fill(&self, text: &str) -> bool {
+        let held = self.holds_draft();
+        if held {
+            let task = self.typed_task();
+            self.waiting.borrow_mut().push_back(task);
             self.clear();
         }
         let text = text.trim();
         let (title, rest) = text.split_once('\n').unwrap_or((text, ""));
         self.set_text(title.trim());
         self.notes.buffer().set_text(rest.trim());
+        held
     }
 
     /// Put back a task that asstd did not add, with all it was sent with, and
     /// so with the date and list it had, wherever the card adds to now.
-    /// `false` when the card holds something else, which goes first.
+    /// `false` when the card holds something else, which stays.
     pub fn put_back(&self, sent: Sent) -> bool {
         let empty = !self.holds_draft();
         if empty {
@@ -585,7 +604,7 @@ impl AddCard {
         self.refresh();
     }
 
-    /// The card is empty again: the next task that waited for that.
+    /// Put the next task that waited in the empty card.
     fn show_waiting(&self) {
         let next = self.waiting.borrow_mut().pop_front();
         if let Some(sent) = next {
@@ -643,6 +662,16 @@ impl AddCard {
     fn discard(&self) {
         self.clear();
         self.show_waiting();
+    }
+
+    /// With the title and the notes empty, what came back is gone: the next
+    /// task is for this view, on the day as it is then.
+    fn forget_returned(&self) {
+        if !self.holds_draft() && self.returned.take().is_some() {
+            *self.chosen.borrow_mut() = Chosen::default();
+            self.begun.set(false);
+            self.refresh();
+        }
     }
 
     fn clear(&self) {
@@ -767,24 +796,22 @@ impl AddCard {
     }
 
     /// Add the task being typed, if there is one and this card keeps what
-    /// is left in it. For leaving the card by any way but its cancel button.
+    /// is left in it, and those that waited. For leaving the card by any way
+    /// but its cancel button.
     pub fn save_draft(&self) -> bool {
         if !self.save_on_leave {
             return false;
         }
-        if !self.holds_draft() {
-            self.show_waiting();
-        }
-        let save = self.has_title();
         self.leaving.set(true);
-        // After each task the next that waited is in the card, and goes too.
-        while self.has_title() {
-            self.submit();
-            if self.making.borrow().is_some() {
-                break; // It goes once its list exists.
+        let save = self.submit();
+        self.leaving.set(false);
+        for sent in self.waiting.take() {
+            if self.read(&sent.spec.text, sent.read_at).summary.is_empty() {
+                self.waiting.borrow_mut().push_back(sent);
+            } else {
+                (self.on_add)(sent, true);
             }
         }
-        self.leaving.set(false);
         save
     }
 
@@ -824,10 +851,23 @@ impl AddCard {
             .unwrap_or(self.default_priority.get())
     }
 
-    /// What the text says. A `#word` finds the lists the suggestions offer
+    fn parsed(&self) -> quickadd::Parsed {
+        self.read(&self.entry.text(), self.read_at())
+    }
+
+    /// The moment the text's dates are from: for one that came back, until its
+    /// text is changed, when it was first read.
+    fn read_at(&self) -> DateTime<Tz> {
+        match &*self.returned.borrow() {
+            Some(sent) if sent.spec.text == self.entry.text().trim() => sent.read_at,
+            _ => pickers::now(),
+        }
+    }
+
+    /// What `text` says. A `#word` finds the lists the suggestions offer
     /// by the start of their name, and the others (`pickable`) only by the
     /// whole of it, so what resolves is what the popover shows.
-    fn parsed(&self) -> quickadd::Parsed {
+    fn read(&self, text: &str, at: DateTime<Tz>) -> quickadd::Parsed {
         let offered = self.pickable();
         let lists = self.lists.borrow();
         let names: Vec<String> = lists.iter().map(|l| l.name.clone()).collect();
@@ -836,13 +876,7 @@ impl AddCard {
             .filter(|l| !offered.iter().any(|o| o.href == l.href))
             .map(|l| l.name.clone())
             .collect();
-        quickadd::parse_scoped(
-            &self.entry.text(),
-            pickers::now(),
-            &names,
-            &whole_only,
-            self.read_dates.get(),
-        )
+        quickadd::parse_scoped(text, at, &names, &whole_only, self.read_dates.get())
     }
 
     /// The date the task would get, as asstd settles it: a button's, else the
@@ -1164,12 +1198,8 @@ impl AddCard {
             let mut chosen = self.chosen.borrow_mut();
             chosen.schedule = None;
             chosen.alarms = None;
-            if self.returned.take().is_some() {
-                *chosen = Chosen::default();
-            }
         }
         self.refresh();
-        self.show_waiting();
         self.focus();
         true
     }
@@ -1189,17 +1219,10 @@ impl AddCard {
             alarms: chosen.alarms.clone(),
             ..AddSpec::default()
         };
-        match &chosen.schedule {
-            Some(s) => {
-                spec.due = s.due.clone();
-                spec.rrule = s.rrule.clone();
-            }
-            None => {
-                if let (None, Target::Day(d)) = (&parsed.due, &target) {
-                    spec.due = Some(When::Date { date: *d });
-                }
-            }
-        }
+        // The text's own date too: asstd reads the text when it gets it, which
+        // may be another day.
+        spec.due = self.due(&parsed);
+        spec.rrule = chosen.schedule.as_ref().and_then(|s| s.rrule.clone());
         spec.priority = chosen.priority.or_else(|| {
             let default = self.default_priority.get();
             (parsed.priority.is_none() && default < 4).then_some(default)
@@ -1219,6 +1242,7 @@ impl AddCard {
             spec,
             chosen,
             target,
+            read_at: self.read_at(),
         }
     }
 }
