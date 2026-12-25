@@ -30,6 +30,16 @@ pub struct Item<Id> {
     pub body: Option<String>,
     pub priority: u8,
     pub labels: Vec<String>,
+    /// `None` for a task.
+    pub opened: Option<Opened>,
+}
+
+/// When an issue was opened, on GitHub's clock, and by whom: an account that
+/// is gone has no name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opened {
+    pub at: DateTime<Utc>,
+    pub by: Option<String>,
 }
 
 pub type Issue = Item<u32>;
@@ -118,6 +128,21 @@ impl Sent {
 /// before GitHub was done with it.
 const SETTLES_WITHIN: chrono::Duration = chrono::Duration::minutes(1);
 
+/// An issue opened this long before or after a request to open one is not
+/// what came of it. A request is given up after 30 seconds, so the rest is
+/// for the two clocks to differ by, and is what Kerberos allows them. With a
+/// clock further off a lost issue is opened a second time, which can be seen
+/// and undone; a wider window would take more of what other people open.
+const OPENED_WITHIN: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Whether the issue was opened by `me` when `s` was sent. `me` is `None`
+/// when GitHub does not say whose the token is; the time decides then.
+fn opened_by(i: &Issue, s: &Sent, me: Option<&str>) -> bool {
+    i.opened.as_ref().is_some_and(|o| {
+        (o.at - s.at).abs() < OPENED_WITHIN && (me.is_none() || o.by.as_deref() == me)
+    })
+}
+
 /// What an issue listing says of requests whose answers were lost.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Settled {
@@ -133,13 +158,20 @@ pub struct Settled {
 ///
 /// A field is agreed on only where the issue says exactly what it was sent,
 /// so an issue changed by someone since still counts as moved. A new issue
-/// is known by the title and the notes it was sent with, both: one with only
-/// that title can be anyone's, and is paired by `plan` or not at all. The
+/// is known by the title and the notes it was sent with, both, by its author
+/// (`me`, whose token it is) and by the time: any other issue can be someone
+/// else's, and is paired by `plan` or not at all. The
 /// task may have been renamed, completed or deleted by then, which is what
 /// the merge with the pair made here is for. A pair that
 /// is not the one the request was made from has been through a merge since,
 /// by a build that keeps no requests, and stands.
-pub fn settle(sent: &[Sent], issues: &[Issue], pairs: &[Pair], now: DateTime<Utc>) -> Settled {
+pub fn settle(
+    sent: &[Sent],
+    issues: &[Issue],
+    pairs: &[Pair],
+    now: DateTime<Utc>,
+    me: Option<&str>,
+) -> Settled {
     let mut out = Settled::default();
     for s in sent {
         let early = (now - s.at).abs() < SETTLES_WITHIN;
@@ -151,6 +183,7 @@ pub fn settle(sent: &[Sent], issues: &[Issue], pairs: &[Pair], now: DateTime<Utc
                 let found = issues.iter().find(|i| {
                     let mut taken = pairs.iter().chain(&out.pairs);
                     (i.open && i.title == t.title && i.body == t.body)
+                        && opened_by(i, s, me)
                         && !taken.any(|p| p.number == i.id)
                 });
                 match found {
@@ -776,6 +809,11 @@ struct RawLabel {
 }
 
 #[derive(Deserialize)]
+struct RawUser {
+    login: String,
+}
+
+#[derive(Deserialize)]
 struct RawIssue {
     number: u32,
     title: String,
@@ -784,6 +822,10 @@ struct RawIssue {
     body: Option<String>,
     #[serde(default)]
     labels: Vec<RawLabel>,
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    user: Option<RawUser>,
     #[serde(default)]
     pull_request: Option<serde_json::Value>,
 }
@@ -801,6 +843,10 @@ impl RawIssue {
                 .map(|b| plain_lines(&b)),
             priority: priority_of(&labels),
             labels,
+            opened: self.created_at.map(|at| Opened {
+                at,
+                by: self.user.map(|u| u.login),
+            }),
         }
     }
 }
@@ -1032,6 +1078,17 @@ impl GitHub {
         Ok(())
     }
 
+    /// Whose token this is; `None` when GitHub does not say, as it does not
+    /// for an app's.
+    pub async fn login(&self) -> Result<Option<String>, RemoteError> {
+        let url = format!("{}/user", self.base);
+        match self.call(Method::GET, &url, None, None).await {
+            Ok((_, _, body)) => Ok(Some(parse::<RawUser>(&body)?.login)),
+            Err(RemoteError::Status(403) | RemoteError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Whether the issue is still in `repo`: a transferred one answers
     /// with a redirect, a deleted one 404 or 410.
     pub async fn exists(&self, repo: &str, number: u32) -> Result<bool, RemoteError> {
@@ -1145,6 +1202,7 @@ mod tests {
             body: None,
             priority: 0,
             labels: vec![],
+            opened: None,
         }
     }
 
@@ -1156,6 +1214,7 @@ mod tests {
             body: None,
             priority: 0,
             labels: vec![],
+            opened: None,
         }
     }
 
@@ -1498,6 +1557,10 @@ mod tests {
         let at = DateTime::from_timestamp(1_792_000_000, 0).unwrap();
         let call = |n: u32, body: &str, open: bool| Issue {
             body: Some(body.into()),
+            opened: Some(Opened {
+                at,
+                by: Some("me".into()),
+            }),
             ..issue(n, "Call", open)
         };
         let sent = |uid: &str, body: &str| Sent {
@@ -1528,7 +1591,7 @@ mod tests {
         // e has an issue by now, and so has 7 a task
         let pairs = [pair(8, "e", "Call", true), pair(7, "x", "Call", true)];
         let found = |now: DateTime<Utc>| {
-            let out = settle(&sent, &issues, &pairs, now);
+            let out = settle(&sent, &issues, &pairs, now, Some("me"));
             let pairs: Vec<(u32, String)> =
                 out.pairs.into_iter().map(|p| (p.number, p.uid)).collect();
             let mut waiting: Vec<String> = out.waiting.into_iter().collect();

@@ -634,6 +634,7 @@ fn item(task: &Task) -> Ref {
         body: task.description.as_deref().map(github::plain_lines),
         priority: task.priority,
         labels: Vec::new(),
+        opened: None,
     }
 }
 
@@ -655,6 +656,11 @@ async fn pass(
 ) -> Result<bool> {
     let started = Instant::now();
     let (repo, list) = (row.repo.as_str(), row.list.as_str());
+    let unanswered = daemon.store().gh_sent(repo)?;
+    let me = match unanswered.iter().any(|s| matches!(s.asked, Asked::Open(_))) {
+        true => gh.login().await?,
+        false => None,
+    };
     let etag = memory.issues.get(repo).map(|(e, _)| e.as_str());
     let fetched = match gh.issues(repo, etag).await {
         // Moved since the repo was looked at (a 304 can be minutes old):
@@ -695,8 +701,8 @@ async fn pass(
         let Some(store) = if_linked(daemon, repo, list)? else {
             return Ok(false);
         };
-        let unanswered = store.gh_sent(repo)?;
-        let settled = github::settle(&unanswered, &issues, &store.gh_pairs(repo)?, now);
+        let pairs = store.gh_pairs(repo)?;
+        let settled = github::settle(&unanswered, &issues, &pairs, now, me.as_deref());
         for pair in &settled.pairs {
             store.gh_pair(repo, pair)?;
         }
@@ -1253,6 +1259,16 @@ mod tests {
         }
     }
 
+    /// Whose token the rig's client has.
+    const ME: &str = "me";
+
+    /// The issue as GitHub gives it, opened by `who` at `at`.
+    fn opened(mut issue: serde_json::Value, who: &str, at: DateTime<Utc>) -> serde_json::Value {
+        issue["user"] = serde_json::json!({ "login": who });
+        issue["created_at"] = at.to_rfc3339().into();
+        issue
+    }
+
     /// Change an issue as GitHub does when asked to with `body`.
     fn patch(issue: &mut serde_json::Value, body: &str) {
         let sent: serde_json::Map<String, serde_json::Value> = serde_json::from_str(body).unwrap();
@@ -1340,6 +1356,8 @@ mod tests {
             let lists = FakeLists::of(&store);
             let (daemon, events) = Daemon::new(config, store, zone);
             let fake = FakeGitHub::start().await;
+            let user = serde_json::json!({ "login": ME }).to_string();
+            fake.reply("GET", "/user", Reply::json(200, &user));
             let gh = GitHub::with_base("tok", &fake.base())
                 .unwrap()
                 .with_timeout(Duration::from_millis(300));
@@ -2180,10 +2198,8 @@ mod tests {
 
         // One was made. Two was not, and someone else opened an issue with
         // that title and nothing in it
-        let there = [
-            issue(1, "One", Some("Old."), &[]),
-            issue(2, "Two", None, &[]),
-        ];
+        let one = issue(1, "One", Some("Old."), &[]);
+        let there = [opened(one, ME, rig.now), issue(2, "Two", None, &[])];
         let issues = rig.serve_issues("jaehho/demo", &there);
         rig.daemon
             .edit(&uid, &notes("Old. And a new paragraph."))
@@ -2628,7 +2644,7 @@ mod tests {
                 patch(&mut issues.lock().unwrap()[0], &req.body);
             }
             match lose {
-                true => Reply::hang(),
+                true => Reply::cut(),
                 false => Reply::json(200, "{}"),
             }
         });
@@ -2841,18 +2857,20 @@ mod tests {
         issues.lock().unwrap().clear();
         let all = issues.clone();
         let first = Mutex::new(true);
+        let now = rig.now;
         let post = "/repos/jaehho/demo/issues";
         rig.fake.on("POST", post, move |req| {
             let lose = std::mem::take(&mut *first.lock().unwrap());
             if lose && lost == Lost::Request {
-                return Reply::hang();
+                return Reply::cut();
             }
             let mut all = all.lock().unwrap();
-            let mut new = issue(all.len() as u32 + 1, "", None, &[]);
+            let new = issue(all.len() as u32 + 1, "", None, &[]);
+            let mut new = opened(new, ME, now);
             patch(&mut new, &req.body);
             all.push(new.clone());
             match lose {
-                true => Reply::hang(),
+                true => Reply::cut(),
                 false => Reply::json(201, &new.to_string()),
             }
         });
@@ -2861,7 +2879,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_edit_after_a_lost_answer_to_a_new_issue_stands() {
-        type Act = fn(&Rig, &str);
         let edits: [(&str, Act); 6] = [
             ("nothing", |_, _| {}),
             ("renamed", |rig, uid| {
@@ -3015,6 +3032,74 @@ mod tests {
             assert_eq!(pairs.len(), there.len(), "{other}");
             assert!(pairs.iter().all(|p| p.uid != ben), "{other}");
         }
+    }
+
+    /// Something he does to a task.
+    type Act = fn(&Rig, &str);
+
+    /// A request to open an issue never arrives, and an issue of that very
+    /// title appears before the next listing.
+    #[tokio::test]
+    async fn an_issue_someone_else_opened_is_not_taken_for_a_lost_one() {
+        let acts: [(&str, Act); 3] = [
+            ("done", |rig, uid| {
+                rig.daemon.complete(uid).unwrap();
+            }),
+            ("renamed", |rig, uid| {
+                rig.daemon.edit(uid, &say("title", "Mine")).unwrap();
+            }),
+            ("deleted", |rig, uid| rig.daemon.delete(uid).unwrap()),
+        ];
+        let minutes = chrono::Duration::minutes;
+        for (what, act) in acts {
+            // (who opened it, how long after the request, whether GitHub
+            // says whose the token is)
+            for (who, later, known) in [
+                ("someone", minutes(0), true),
+                (ME, minutes(5), true),
+                (ME, minutes(-5), true),
+                ("someone", minutes(5), false),
+            ] {
+                let case = format!("{what}, {who} {later} later, {known}");
+                let mut rig = Rig::new(&["jaehho/demo"]).await;
+                rig.publish(9, "jaehho/demo", false);
+                if !known {
+                    rig.fake.reply("GET", "/user", Reply::status(403));
+                }
+                let issues = lose_first_issue(&rig, Lost::Request);
+                let uid = rig.typed("jaehho/demo", "Fix typo", &[]);
+                let before = rig.now;
+                assert_eq!(rig.go().await, Round::Offline, "{case}");
+                // The request went out a moment after the round began
+                let edge = match later > minutes(0) {
+                    true => chrono::Duration::seconds(5),
+                    false => minutes(0),
+                };
+                let theirs = issue(1, "Fix typo", None, &[]);
+                let theirs = opened(theirs, who, before + later + edge);
+                issues.lock().unwrap().push(theirs.clone());
+                act(&rig, &uid);
+                for _ in 0..3 {
+                    rig.now += chrono::Duration::minutes(5);
+                    assert_eq!(rig.go().await, Round::Done, "{case}");
+                }
+                assert_eq!(issues.lock().unwrap()[0], theirs, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_issue_is_found_when_github_does_not_say_whose_the_token_is() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.fake.reply("GET", "/user", Reply::status(403));
+        let issues = lose_first_issue(&rig, Lost::Answer);
+        let uid = rig.typed("jaehho/demo", "One", &[]);
+        assert_eq!(rig.go().await, Round::Offline);
+        rig.daemon.edit(&uid, &say("title", "Two")).unwrap();
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo"), ["One"]);
+        assert_eq!(issues.lock().unwrap()[0]["title"], "Two");
     }
 
     #[tokio::test]

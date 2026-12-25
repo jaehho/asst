@@ -45,6 +45,8 @@ pub struct Reply {
     pub body: String,
     /// Take the request and never answer it.
     pub hang: bool,
+    /// Take the request and drop the connection.
+    pub cut: bool,
     /// Send the body in `PIECES`, each this long after the one before.
     pub drip: Option<Duration>,
 }
@@ -62,6 +64,7 @@ impl Reply {
             )],
             body: body.into(),
             hang: false,
+            cut: false,
             drip: None,
         }
     }
@@ -73,6 +76,7 @@ impl Reply {
             headers: Vec::new(),
             body: String::new(),
             hang: false,
+            cut: false,
             drip: None,
         }
     }
@@ -81,6 +85,14 @@ impl Reply {
     pub fn hang() -> Reply {
         Reply {
             hang: true,
+            ..Reply::status(200)
+        }
+    }
+
+    /// Read the request, then drop the connection without a word.
+    pub fn cut() -> Reply {
+        Reply {
+            cut: true,
             ..Reply::status(200)
         }
     }
@@ -254,6 +266,9 @@ async fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
         return;
     };
     let reply = shared.answer(req);
+    if reply.cut {
+        return;
+    }
     if reply.hang {
         // Until the client gives up and the connection drops.
         let _ = stream.read(&mut [0u8; 1]).await;
