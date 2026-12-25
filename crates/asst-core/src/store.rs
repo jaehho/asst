@@ -993,6 +993,16 @@ impl Store {
     }
 
     pub fn edit(&mut self, href: &str, edits: &[Edit], now: DateTime<Utc>) -> Result<Row> {
+        let edited = self.edited(href, edits, now)?;
+        let tx = self.conn.transaction()?;
+        write_edited(&tx, href, &edited, self.zone)?;
+        tx.commit()?;
+        self.get(href)?
+            .ok_or_else(|| StoreError::NotFound(href.to_string()))
+    }
+
+    /// What `edits` make of a task, not yet written.
+    fn edited(&self, href: &str, edits: &[Edit], now: DateTime<Utc>) -> Result<Edited> {
         let (list, ics, stored): (String, String, String) = self
             .conn
             .query_row(
@@ -1014,19 +1024,12 @@ impl Store {
         let mut all: Vec<Edit> =
             serde_json::from_str(&stored).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         all.extend_from_slice(edits);
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "UPDATE tasks SET edits = ?2, ics = ?3 WHERE href = ?1",
-            params![
-                href,
-                serde_json::to_string(&all).expect("serialize"),
-                ical.to_string()
-            ],
-        )?;
-        write_derived(&tx, href, &task, self.zone)?;
-        tx.commit()?;
-        self.get(href)?
-            .ok_or_else(|| StoreError::NotFound(href.to_string()))
+        Ok(Edited {
+            list,
+            task,
+            edits: serde_json::to_string(&all).expect("serialize"),
+            ics: ical.to_string(),
+        })
     }
 
     /// Complete a task. A repeating one moves on to its next occurrence and,
@@ -1036,13 +1039,19 @@ impl Store {
             .ics(href)?
             .ok_or_else(|| StoreError::NotFound(href.to_string()))?;
         let before = Ical::parse(&before);
-        let row = self.edit(href, &[Edit::Complete(at)], at)?;
-        if row.task.is_open()
-            && let Some(copy) = task::completed_copy(&before, at)
-        {
-            self.insert_new(&row.list, &copy)?;
+        let edited = self.edited(href, &[Edit::Complete(at)], at)?;
+        let copy = match task::completed_copy(&before, at) {
+            Some(copy) if edited.task.is_open() => Some(self.unsent(&edited.list, &copy)?),
+            _ => None,
+        };
+        let tx = self.conn.transaction()?;
+        write_edited(&tx, href, &edited, self.zone)?;
+        if let Some(copy) = &copy {
+            insert_unsent(&tx, copy, self.zone)?;
         }
-        Ok(row)
+        tx.commit()?;
+        self.get(href)?
+            .ok_or_else(|| StoreError::NotFound(href.to_string()))
     }
 
     /// A copy of a task as a new one in the same list (see `task::duplicate`).
@@ -1066,28 +1075,25 @@ impl Store {
         self.insert_new(&row.list, &copy)
     }
 
-    /// A whole object, new to the server, in a file named for its UID:
-    /// `<uid>.ics`, or `<uid>-2.ics` and on while that name is taken.
+    /// A whole object, new to the server.
     fn insert_new(&mut self, list: &str, ical: &Ical) -> Result<Row> {
-        let task = Task::from_ical(ical).ok_or_else(|| StoreError::Corrupt("not a task".into()))?;
-        let stem = format!("{list}{}", file_safe(&task.uid));
-        let mut href = format!("{stem}.ics");
-        for n in 2.. {
-            if !self.name_taken(&href, &task.uid)? {
-                break;
-            }
-            href = format!("{stem}-{n}.ics");
-        }
-        let text = ical.to_string();
+        let new = self.unsent(list, ical)?;
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
-             VALUES (?1, ?2, ?3, NULL, ?4, '[]', ?4, '', '', 0, '{}')",
-            params![href, list, task.uid, text],
-        )?;
-        write_derived(&tx, &href, &task, self.zone)?;
+        insert_unsent(&tx, &new, self.zone)?;
         tx.commit()?;
-        self.get(&href)?.ok_or(StoreError::NotFound(href))
+        self.get(&new.href)?.ok_or(StoreError::NotFound(new.href))
+    }
+
+    /// An object as a new task of a list, with a file name of its own, not
+    /// yet written.
+    fn unsent(&self, list: &str, ical: &Ical) -> Result<Unsent> {
+        let task = Task::from_ical(ical).ok_or_else(|| StoreError::Corrupt("not a task".into()))?;
+        Ok(Unsent {
+            href: free_name(list, &task.uid, |name| self.name_taken(name, &task.uid))?,
+            list: list.to_string(),
+            task,
+            ics: ical.to_string(),
+        })
     }
 
     /// Whether a new file for the task `uid` needs another name than `href`.
@@ -1110,13 +1116,7 @@ impl Store {
     /// holds for one without an etag too: its upload may be under way, or
     /// have arrived with its answer lost.
     pub fn delete(&mut self, href: &str) -> Result<()> {
-        let marked = self
-            .conn
-            .execute("UPDATE tasks SET deleted = 1 WHERE href = ?1", [href])?;
-        match marked {
-            0 => Err(StoreError::NotFound(href.to_string())),
-            _ => Ok(()),
-        }
+        mark_deleted(&self.conn, href)
     }
 
     /// Delete the completed tasks of one list, or of every list that can be
@@ -1164,9 +1164,13 @@ impl Store {
                 .query_row("SELECT ics FROM tasks WHERE href = ?1", [href], |r| {
                     r.get(0)
                 })?;
-        let moved = self.insert_new(&target.href, &Ical::parse(&ics))?;
-        self.delete(href)?;
-        Ok(moved)
+        let moved = self.unsent(&target.href, &Ical::parse(&ics))?;
+        let tx = self.conn.transaction()?;
+        insert_unsent(&tx, &moved, self.zone)?;
+        mark_deleted(&tx, href)?;
+        tx.commit()?;
+        self.get(&moved.href)?
+            .ok_or(StoreError::NotFound(moved.href))
     }
 
     pub fn get(&self, href: &str) -> Result<Option<Row>> {
@@ -1754,6 +1758,59 @@ fn remove_list_rows(conn: &Connection, href: &str) -> Result<bool> {
     conn.execute("DELETE FROM gh_links WHERE list = ?1", [href])?;
     conn.execute("DELETE FROM meta WHERE key = 'full-sync:' || ?1", [href])?;
     Ok(conn.execute("DELETE FROM lists WHERE href = ?1", [href])? > 0)
+}
+
+/// A task as an edit leaves it: its row's list, and what the row will hold.
+struct Edited {
+    list: String,
+    task: Task,
+    edits: String,
+    ics: String,
+}
+
+fn write_edited(conn: &Connection, href: &str, e: &Edited, zone: Tz) -> Result<()> {
+    conn.execute(
+        "UPDATE tasks SET edits = ?2, ics = ?3 WHERE href = ?1",
+        params![href, e.edits, e.ics],
+    )?;
+    write_derived(conn, href, &e.task, zone)
+}
+
+/// The row of a task the server has not seen.
+struct Unsent {
+    href: String,
+    list: String,
+    task: Task,
+    ics: String,
+}
+
+fn insert_unsent(conn: &Connection, new: &Unsent, zone: Tz) -> Result<()> {
+    conn.execute(
+        "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
+         VALUES (?1, ?2, ?3, NULL, ?4, '[]', ?4, '', '', 0, '{}')",
+        params![new.href, new.list, new.task.uid, new.ics],
+    )?;
+    write_derived(conn, &new.href, &new.task, zone)
+}
+
+fn mark_deleted(conn: &Connection, href: &str) -> Result<()> {
+    match conn.execute("UPDATE tasks SET deleted = 1 WHERE href = ?1", [href])? {
+        0 => Err(StoreError::NotFound(href.to_string())),
+        _ => Ok(()),
+    }
+}
+
+/// The first name for a new file that is not taken: `<uid>.ics`, then
+/// `<uid>-2.ics` and on.
+fn free_name(list: &str, uid: &str, taken: impl Fn(&str) -> Result<bool>) -> Result<String> {
+    let stem = format!("{list}{}", file_safe(uid));
+    let mut name = format!("{stem}.ics");
+    let mut n = 1;
+    while taken(&name)? {
+        n += 1;
+        name = format!("{stem}-{n}.ics");
+    }
+    Ok(name)
 }
 
 fn file_safe(uid: &str) -> String {
@@ -2409,6 +2466,54 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         assert_eq!(s.zone().name(), "Asia/Seoul");
         assert_eq!(s.query(&q, today).unwrap().len(), 0, "the 15th in Seoul");
         assert_eq!(s.meta("zone").unwrap().as_deref(), Some("Asia/Seoul"));
+    }
+
+    /// Have the next statement of this kind on a task fail, as when the
+    /// program ends right before it.
+    fn cut_at(s: &Store, statement: &str) {
+        s.conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER cut BEFORE {statement} ON tasks
+                 BEGIN SELECT RAISE(ABORT, 'cut'); END"
+            ))
+            .unwrap();
+    }
+
+    fn uncut(s: &Store) {
+        s.conn.execute_batch("DROP TRIGGER cut").unwrap();
+    }
+
+    #[test]
+    fn a_move_cut_short_leaves_the_task_where_it_was() {
+        let mut s = store();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", SERVER, now())
+            .unwrap();
+        let tasks = |s: &Store, list: &str| s.list_tasks(list).unwrap().len();
+        cut_at(&s, "UPDATE OF deleted");
+        assert!(s.move_to("/cal/inbox/a.ics", "Work").is_err());
+        uncut(&s);
+        let both = (tasks(&s, "/cal/inbox/"), tasks(&s, "/cal/work/"));
+        assert_eq!(both, (1, 0));
+        s.move_to("/cal/inbox/a.ics", "Work").unwrap();
+        let both = (tasks(&s, "/cal/inbox/"), tasks(&s, "/cal/work/"));
+        assert_eq!(both, (0, 1));
+    }
+
+    #[test]
+    fn a_completion_cut_short_changes_nothing() {
+        let mut s = store();
+        let daily = SERVER.replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", &daily, now())
+            .unwrap();
+        cut_at(&s, "INSERT");
+        assert!(s.complete("/cal/inbox/a.ics", now()).is_err());
+        uncut(&s);
+        assert!(s.pending().unwrap().is_empty());
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!(due_day(&row), 14);
+        let row = s.complete("/cal/inbox/a.ics", now()).unwrap();
+        assert_eq!(due_day(&row), 15);
+        assert_eq!(s.list_tasks("/cal/inbox/").unwrap().len(), 2);
     }
 
     #[test]
