@@ -140,6 +140,7 @@ impl AddCard {
             .build();
         entry.add_css_class("flat");
         entry.add_css_class("add-entry");
+        ui::keep_selection(&entry);
         root.append(&entry);
 
         let chips = adw::WrapBox::builder()
