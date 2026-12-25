@@ -403,13 +403,16 @@ pub fn duplicate(src: &Ical, now: DateTime<Utc>) -> Option<Ical> {
 }
 
 /// What iOS leaves behind when a repeating reminder is completed: this
-/// occurrence, done, as its own task with a new UID and no RRULE. `before` is
-/// the task as it was before completing.
+/// occurrence, done, as its own task with a new UID and no RRULE, stamped as
+/// a copy is (`api::copy_source`), since it can be reopened. `before` is the
+/// task as it was before completing.
 pub fn completed_copy(before: &Ical, at: DateTime<Utc>) -> Option<Ical> {
     let mut copy = before.clone();
     let todo = copy.todo_mut()?;
     todo.property("RRULE")?;
-    for name in ["RRULE", "RDATE", "EXDATE", SOURCE, "PERCENT-COMPLETE"] {
+    let stamp = crate::api::copy_source(todo.property(SOURCE).map(|p| p.text_value()).as_deref());
+    set_text(todo, SOURCE, stamp.as_deref());
+    for name in ["RRULE", "RDATE", "EXDATE", "PERCENT-COMPLETE"] {
         todo.remove(name);
     }
     todo.retain_components(|c| !c.is("VALARM"));
@@ -976,7 +979,12 @@ DUE;VALUE=DATE:20260910\r\nRRULE:FREQ=DAILY;INTERVAL=2\r\nEND:VTODO\r\nEND:VCALE
         let t = Task::from_ical(&copy).unwrap();
         assert_ne!(t.uid, "0F276A13-FBF3-49A1-8369-65EEA9C6F891");
         assert_eq!(t.status, Status::Completed);
-        assert_eq!((t.rrule, t.source, t.alarms.len()), (None, None, 0));
+        assert_eq!((t.rrule, t.alarms.len()), (None, 0));
+        let stamp = t.source.expect("kept off a public repo as the task was");
+        assert!(stamp.starts_with("copy:"), "{stamp}");
+        let typed = Ical::parse(&src.replace("steno:a/b", "asst:abc123"));
+        let copy = completed_copy(&typed, now()).unwrap();
+        assert_eq!(Task::from_ical(&copy).unwrap().source, None);
         assert_eq!(
             t.due,
             Task::from_ical(&Ical::parse(&src)).unwrap().due,

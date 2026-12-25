@@ -82,6 +82,11 @@ pub trait Asst {
     /// (the log keeps 500) → `[store::LogRow]`, newest first: what asstd
     /// changed or decided about a link by itself, and why.
     fn link_log(&self, repo: &str, limit: u32) -> zbus::Result<String>;
+    /// The id of a `notes-replaced` row of that log → `RestoredNotes`: its
+    /// task gets the notes the row keeps, and the ones it had are kept in a
+    /// row of their own. An error, and nothing changed, when the row or the
+    /// task is not there.
+    fn restore_notes(&self, row: i64) -> zbus::Result<String>;
     /// → `Settings`
     fn settings(&self) -> zbus::Result<String>;
     /// `SettingsChange` → `Settings`, saved to `config.toml`.
@@ -187,6 +192,16 @@ pub struct PendingRename {
     pub from: String,
     /// When asstd saw the rename.
     pub since: DateTime<Utc>,
+}
+
+/// What putting notes back from the log did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoredNotes {
+    pub task: TaskView,
+    /// False when the task had these very notes already.
+    pub changed: bool,
+    /// The log row that keeps the notes the task had until now, if any.
+    pub kept: Option<i64>,
 }
 
 /// A GitHub repo whose issues are synced with a list.
@@ -319,6 +334,15 @@ pub fn origin_of(source: Option<&str>, has_issue: bool) -> &'static str {
 /// two tasks, while `--source` from a tool stays idempotent.
 pub fn local_source() -> String {
     format!("asst:{}", uuid::Uuid::new_v4().simple())
+}
+
+/// The stamp for a copy of a task, which has the original's notes. A copy of
+/// a task that is kept off a public repo (`github::publishable`) gets a stamp
+/// of a kind of its own, so that it is kept off too and `by_source` still
+/// finds the original. Any other copy has none.
+pub fn copy_source(original: Option<&str>) -> Option<String> {
+    (!crate::github::publishable(false, original))
+        .then(|| format!("copy:{}", uuid::Uuid::new_v4().simple()))
 }
 
 /// A new task. With `parse`, `text` is quick-add syntax; fields given
@@ -733,5 +757,10 @@ mod tests {
     fn local_sources_are_unique_stamps() {
         assert_ne!(local_source(), local_source());
         assert!(local_source().starts_with("asst:"));
+        let copy = copy_source(Some("mail:1")).unwrap();
+        assert_ne!(copy_source(Some("mail:1")).unwrap(), copy);
+        assert!(copy_source(Some(&copy)).is_some(), "a copy of the copy");
+        assert_eq!(copy_source(Some("asst:abc123")), None);
+        assert_eq!(copy_source(None), None);
     }
 }

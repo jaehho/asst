@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use asst_core::api::{
     AddSpec, Added, Change, LinkState, LinkView, ListChange, ListSpec, ListView, PendingRename,
-    Settings, SettingsChange, StatusView, SyncState, TaskView, short_ids,
+    RestoredNotes, Settings, SettingsChange, StatusView, SyncState, TaskView, copy_source,
+    short_ids,
 };
 use asst_core::caldav::{self, Account, CalDav, RemoteError, RemoteList};
 use asst_core::config::{self, AccountConfig, Config};
-use asst_core::github;
+use asst_core::github::{self, ReplacedNotes};
 use asst_core::quickadd;
 use asst_core::store::{GH_LOG_KEEP, GhLinkRow, LogRow, Query, Row, Store, StoreError};
 use asst_core::sync::{self, Report, SyncError};
@@ -93,6 +94,10 @@ struct GhState {
     /// Tasks another app filed that the user asked to publish anyway
     /// (`publish`). In memory: the pair the next pass makes is what lasts.
     publish: HashSet<String>,
+    /// uid → a task sent to be opened as an issue, as it was then, until
+    /// the two are paired. When the answer is lost, this tells the next pass
+    /// what the issue it finds was opened with (`plan_holding`).
+    sent: HashMap<String, github::Ref>,
 }
 
 /// A finding that stops a link's pass until the repo is confirmed to be
@@ -965,10 +970,14 @@ impl Daemon {
     }
 
     pub fn duplicate(&self, id: &str) -> Result<TaskView> {
+        let now = Utc::now();
         let mut store = self.store();
-        let row = store.find(id)?;
-        let row = store.duplicate(&row.href, Utc::now())?;
-        let view = self.view(&store, row)?;
+        let original = store.find(id)?;
+        let mut copy = store.duplicate(&original.href, now)?;
+        if let Some(stamp) = copy_source(original.task.source.as_deref()) {
+            copy = store.edit(&copy.href, &[Edit::Source(Some(stamp))], now)?;
+        }
+        let view = self.view(&store, copy)?;
         drop(store);
         self.changed_locally();
         Ok(view)
@@ -1054,17 +1063,91 @@ impl Daemon {
             .collect())
     }
 
-    /// A GitHub pass over `repo` ended: it worked, or this is why not.
+    /// Give a task back the notes that a `notes-replaced` row of the log
+    /// keeps. The ones it has now go to the log first, so this is undone the
+    /// same way; the next pass gives the issue what the task then says.
+    pub fn restore_notes(&self, id: i64) -> Result<RestoredNotes> {
+        let mut store = self.store();
+        let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
+        let rows = store.gh_log_recent(None, kept)?;
+        let found = rows
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| Some((r, ReplacedNotes::of(r)?)));
+        let Some((logged, old)) = found else {
+            return Err(Error::Invalid(format!(
+                "the log has no replaced notes in row {id}"
+            )));
+        };
+        let row = match store.find(&old.uid) {
+            Ok(row) if row.task.uid == old.uid => row,
+            Ok(_) | Err(StoreError::NotFound(_) | StoreError::Ambiguous(..)) => {
+                return Err(Error::Invalid(format!(
+                    "the task those notes were in is gone; `asst projects log --notes {id}` \
+                     prints them"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let now = row.task.description.clone().unwrap_or_default();
+        if now == old.notes {
+            return Ok(RestoredNotes {
+                task: self.view(&store, row)?,
+                changed: false,
+                kept: None,
+            });
+        }
+        let list = store.find_list(&row.list)?;
+        if !list.writable {
+            return Err(StoreError::ReadOnly(list.name).into());
+        }
+        let kept = if now.trim().is_empty() {
+            None
+        } else {
+            let text = format!(
+                "replaced the notes of {:?} with those kept in row {id}",
+                row.task.summary
+            );
+            let lost = ReplacedNotes {
+                notes: now,
+                ..old.clone()
+            };
+            Some(crate::github::keep_notes(
+                &store,
+                &logged.repo,
+                &row.list,
+                &lost,
+                &text,
+                "cli",
+            )?)
+        };
+        let edit = Edit::Description(Some(old.notes));
+        let row = store.edit(&row.href, &[edit], Utc::now())?;
+        let task = self.view(&store, row)?;
+        drop(store);
+        self.changed_locally();
+        Ok(RestoredNotes {
+            task,
+            changed: true,
+            kept,
+        })
+    }
+
+    /// A GitHub pass over `repo` ended: it worked, or this is why not. The
+    /// window is told when that changes, since it marks the list.
     pub fn gh_pass_done(&self, repo: &str, outcome: std::result::Result<(), String>) {
-        let mut state = self.gh_state.lock().expect("not poisoned");
-        let entry = state.entry(repo.to_string()).or_default();
-        match outcome {
-            Ok(()) => {
+        let error = outcome.err();
+        let was = {
+            let mut state = self.gh_state.lock().expect("not poisoned");
+            let entry = state.entry(repo.to_string()).or_default();
+            if error.is_none() {
                 entry.synced = Some(Utc::now());
-                entry.error = None;
                 entry.hold = None;
             }
-            Err(e) => entry.error = Some(e),
+            std::mem::replace(&mut entry.error, error.clone())
+        };
+        if was != error {
+            self.emit(Event::Changed);
         }
     }
 
@@ -1098,6 +1181,28 @@ impl Daemon {
     pub fn gh_publish_anyway(&self, repo: &str) -> HashSet<String> {
         let all = self.gh_state.lock().expect("not poisoned");
         all.get(repo).map(|s| s.publish.clone()).unwrap_or_default()
+    }
+
+    /// The tasks of `repo`'s list sent to be opened as issues and not paired
+    /// yet, as they were then.
+    pub fn gh_sent(&self, repo: &str) -> HashMap<String, github::Ref> {
+        let all = self.gh_state.lock().expect("not poisoned");
+        all.get(repo).map(|s| s.sent.clone()).unwrap_or_default()
+    }
+
+    /// `task` is about to be sent to be opened as an issue.
+    pub fn gh_sending(&self, repo: &str, task: github::Ref) {
+        let mut all = self.gh_state.lock().expect("not poisoned");
+        let entry = all.entry(repo.to_string()).or_default();
+        entry.sent.insert(task.id.clone(), task);
+    }
+
+    /// The task has its issue: what it was opened with is in the pair.
+    pub fn gh_paired(&self, repo: &str, uid: &str) {
+        let mut all = self.gh_state.lock().expect("not poisoned");
+        if let Some(entry) = all.get_mut(repo) {
+            entry.sent.remove(uid);
+        }
     }
 
     /// Open an issue for a task another app filed into a public repo's
@@ -1172,6 +1277,11 @@ impl Daemon {
             )));
         }
         store.gh_link(repo, &l.href)?;
+        // What is remembered of a repo, such as a request to publish a task,
+        // was about the link it had, which may have ended with its list.
+        if !links.iter().any(|(r, _)| r == repo) {
+            self.gh_state.lock().expect("not poisoned").remove(repo);
+        }
         drop(store);
         self.wake_github.notify_one();
         Ok(LinkView {
