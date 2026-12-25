@@ -113,7 +113,7 @@ pub enum Op {
         priority: u8,
     },
     /// The task left the list: close the issue as not planned, unpair.
-    CloseIssue { number: u32 },
+    CloseIssue { number: u32, uid: String },
     /// The issue left GitHub (deleted, transferred): complete the task,
     /// unpair.
     CompleteTask { number: u32, uid: String },
@@ -141,6 +141,20 @@ pub enum Op {
         body: Option<String>,
         priority: u8,
     },
+}
+
+impl Op {
+    /// The task whose state the op was planned on.
+    pub fn task(&self) -> Option<&str> {
+        match self {
+            Op::Merge { uid, .. }
+            | Op::CloseIssue { uid, .. }
+            | Op::CompleteTask { uid, .. }
+            | Op::Adopt { uid, .. }
+            | Op::NewIssue { uid, .. } => Some(uid),
+            Op::Unpair { .. } | Op::NewTask { .. } => None,
+        }
+    }
 }
 
 /// Whether a task may be published as an issue on the repo. A private repo
@@ -180,7 +194,10 @@ pub fn plan_holding(
         let task = tasks.iter().find(|t| t.id == p.uid);
         let op = match (issue, task) {
             (Some(i), Some(t)) => merge(p, i, t),
-            (Some(i), None) if i.open => Some(Op::CloseIssue { number: p.number }),
+            (Some(i), None) if i.open => Some(Op::CloseIssue {
+                number: p.number,
+                uid: p.uid.clone(),
+            }),
             (None, Some(t)) if t.open => Some(Op::CompleteTask {
                 number: p.number,
                 uid: p.uid.clone(),
@@ -1030,7 +1047,13 @@ mod tests {
         // Task deleted: close its issue; closed already: just unpair
         assert_eq!(
             plan(&[issue(1, "One", true), issue(2, "Two", false)], &[], &base),
-            [Op::CloseIssue { number: 1 }, Op::Unpair { number: 2 }]
+            [
+                Op::CloseIssue {
+                    number: 1,
+                    uid: "a".into()
+                },
+                Op::Unpair { number: 2 }
+            ]
         );
         // Issue gone: complete the open task; a completed one just unpairs
         assert_eq!(

@@ -8,7 +8,7 @@
 //! rename the list to match.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use asst_core::api::LinkState;
@@ -17,7 +17,7 @@ use asst_core::github::{
     self, Change, GitHub, Issue, Observed, Op, Pair, Ref, RepoInfo, Target, Verdict, limits,
 };
 use asst_core::store::{GhLinkRow, NewLog, Store};
-use asst_core::task::Edit;
+use asst_core::task::{Edit, Task};
 use chrono::{DateTime, Utc};
 
 use crate::daemon::{Daemon, Error, Result};
@@ -195,7 +195,7 @@ async fn link_round(
     let (gate, private) = identify(daemon, gh, memory, row, now).await?;
     let synced = match gate {
         Gate::Go => pass(daemon, gh, memory, row, private).await,
-        Gate::Moved | Gate::Stop => Ok(()),
+        Gate::Moved | Gate::Stop => Ok(false),
     };
     // The list's name is not the issues' business: a listing that fails
     // (issues turned off, a token that cannot read them) must not leave the
@@ -205,8 +205,7 @@ async fn link_round(
     if gate != Gate::Stop && !lost {
         follow::follow(daemon, lists, &row.list, now).await;
     }
-    synced?;
-    Ok(gate == Gate::Go)
+    synced
 }
 
 /// Look at the link's repo and judge it against what is stored. Nothing is
@@ -625,9 +624,22 @@ fn log_once(store: &Store, row: &NewLog) -> Result<bool> {
     Ok(true)
 }
 
-/// One repo against its list. An op that fails is logged and left for the
-/// next pass, its pair as it was; a lost connection stops the pass. On a
-/// repo that is not `private`, a task another app filed opens no issue
+/// A task as `plan` takes it.
+fn item(task: &Task) -> Ref {
+    Ref {
+        id: task.uid.clone(),
+        title: task.summary.clone(),
+        open: task.is_open(),
+        body: task.description.clone(),
+        priority: task.priority,
+        labels: Vec::new(),
+    }
+}
+
+/// One repo against its list: whether it got to the end. It stops when the
+/// repo is unlinked, or linked to another list. An op that fails is logged
+/// and left for the next pass, its pair as it was; a lost connection stops
+/// the pass. On a repo that is not `private`, a task another app filed opens no issue
 /// (`github::publishable`).
 async fn pass(
     daemon: &Daemon,
@@ -635,7 +647,7 @@ async fn pass(
     memory: &mut Memory,
     row: &GhLinkRow,
     private: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let (repo, list) = (row.repo.as_str(), row.list.as_str());
     let etag = memory.issues.get(repo).map(|(e, _)| e.as_str());
     let fetched = match gh.issues(repo, etag).await {
@@ -673,20 +685,10 @@ async fn pass(
             }
         },
     };
-    let (ops, hrefs) = {
+    let (ops, tasks) = {
         let store = daemon.store();
         let rows = store.list_tasks(list)?;
-        let tasks: Vec<Ref> = rows
-            .iter()
-            .map(|r| Ref {
-                id: r.task.uid.clone(),
-                title: r.task.summary.clone(),
-                open: r.task.is_open(),
-                body: r.task.description.clone(),
-                priority: r.task.priority,
-                labels: Vec::new(),
-            })
-            .collect();
+        let tasks: Vec<Ref> = rows.iter().map(|r| item(&r.task)).collect();
         let pairs = store.gh_pairs(repo)?;
         let anyway = daemon.gh_publish_anyway(repo);
         let held: HashSet<&str> = rows
@@ -707,20 +709,23 @@ async fn pass(
                  tasks and open no issue (`asst publish ID` opens one)"
             );
         }
-        let hrefs: HashMap<String, String> =
-            rows.into_iter().map(|r| (r.task.uid, r.href)).collect();
-        (ops, hrefs)
+        (ops, tasks)
     };
     if ops.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     // What this pass writes changes the listing: read it whole next time.
     memory.issues.remove(repo);
     let mut changed = false;
-    let mut out = Ok(());
+    let mut out = Ok(true);
     for op in ops {
-        match apply(daemon, gh, repo, list, &hrefs, op, &mut changed).await {
-            Ok(()) => {}
+        match apply(daemon, gh, repo, list, &tasks, op, &mut changed).await {
+            Ok(true) => {}
+            Ok(false) => {
+                log::info!("{repo} is no longer linked to {list}; its pass stops");
+                out = Ok(false);
+                break;
+            }
             Err(Error::Remote(e)) if e.is_fatal() => {
                 out = Err(e.into());
                 break;
@@ -734,38 +739,149 @@ async fn pass(
     out
 }
 
-/// One op. `changed` is set once it changes the store, even if the op
-/// then fails.
+/// The store, locked, while `repo` is linked to `list`. The link can go, or
+/// go to another list, whenever the lock is let go, so every write of a pass
+/// asks again.
+fn if_linked<'a>(
+    daemon: &'a Daemon,
+    repo: &str,
+    list: &str,
+) -> Result<Option<MutexGuard<'a, Store>>> {
+    let store = daemon.store();
+    let links = store.gh_links()?;
+    let linked = links.iter().any(|(r, l)| r == repo && l == list);
+    Ok(linked.then_some(store))
+}
+
+/// How far an op got on this side.
+enum Here {
+    /// The repo is not linked to the list any more, and nothing was done.
+    Unlinked,
+    /// Nothing is left to do.
+    Done,
+    /// GitHub's side is left.
+    Send,
+}
+
+/// The part of an op that is on this side, under one lock of the store.
+/// `tasks` is what the op was planned on: when its task has changed since,
+/// nothing is done, and the next pass plans it again.
+fn apply_here(
+    daemon: &Daemon,
+    repo: &str,
+    list: &str,
+    tasks: &[Ref],
+    op: &Op,
+    changed: &mut bool,
+) -> Result<Here> {
+    let Some(mut store) = if_linked(daemon, repo, list)? else {
+        return Ok(Here::Unlinked);
+    };
+    let mut href = String::new();
+    if let Some(uid) = op.task() {
+        let rows = store.list_tasks(list)?;
+        let now = rows.into_iter().find(|r| r.task.uid == uid);
+        let planned = tasks.iter().find(|t| t.id == uid);
+        if now.as_ref().map(|r| item(&r.task)).as_ref() != planned {
+            return Ok(Here::Done);
+        }
+        href = now.map(|r| r.href).unwrap_or_default();
+    }
+    match op {
+        Op::Merge { task, .. } => {
+            if !task.is_empty() {
+                edit_task(&mut store, &href, task)?;
+                *changed = true;
+            }
+            return Ok(Here::Send);
+        }
+        Op::CloseIssue { .. } | Op::NewIssue { .. } => return Ok(Here::Send),
+        Op::CompleteTask { number, .. } => {
+            let done = Change {
+                open: Some(false),
+                ..Change::default()
+            };
+            edit_task(&mut store, &href, &done)?;
+            *changed = true;
+            store.gh_unpair(repo, *number)?;
+        }
+        Op::Unpair { number } => {
+            store.gh_unpair(repo, *number)?;
+        }
+        Op::Adopt { number, uid, title } => {
+            let pair = Pair {
+                number: *number,
+                uid: uid.clone(),
+                title: title.clone(),
+                open: true,
+                body: None,
+                priority: 0,
+            };
+            store.gh_pair(repo, &pair)?;
+        }
+        Op::NewTask {
+            number,
+            title,
+            body,
+            priority,
+        } => {
+            let mut edits = vec![Edit::Summary(title.clone())];
+            if let Some(b) = body {
+                edits.push(Edit::Description(Some(b.clone())));
+            }
+            if *priority > 0 {
+                edits.push(Edit::Priority(*priority));
+            }
+            let row = store.create(list, &edits, Utc::now())?;
+            *changed = true;
+            let pair = Pair {
+                number: *number,
+                uid: row.task.uid,
+                title: title.clone(),
+                open: true,
+                body: body.clone(),
+                priority: *priority,
+            };
+            store.gh_pair(repo, &pair)?;
+        }
+    }
+    Ok(Here::Done)
+}
+
+/// One op, and whether the repo is still linked to the list. `changed` is
+/// set once it changes the store, even if the op then fails.
 async fn apply(
     daemon: &Daemon,
     gh: &GitHub,
     repo: &str,
     list: &str,
-    hrefs: &HashMap<String, String>,
+    tasks: &[Ref],
     op: Op,
     changed: &mut bool,
-) -> Result<()> {
-    let href = |uid: &str| {
-        hrefs
-            .get(uid)
-            .cloned()
-            .ok_or_else(|| Error::Invalid(format!("no task {uid} in the list")))
-    };
+) -> Result<bool> {
+    // Missing from a listing right after a write may just be the listing
+    // lagging; ask for the issue itself before completing.
+    if let Op::CompleteTask { number, .. } = &op
+        && gh.exists(repo, *number).await?
+    {
+        return Ok(true);
+    }
+    match apply_here(daemon, repo, list, tasks, &op, changed)? {
+        Here::Unlinked => return Ok(false),
+        Here::Done => return Ok(true),
+        Here::Send => {}
+    }
     match op {
         Op::Merge {
             number,
             uid,
-            task,
             issue,
             title,
             open,
             body,
             priority,
+            ..
         } => {
-            if !task.is_empty() {
-                edit_task(&mut daemon.store(), &href(&uid)?, &task)?;
-                *changed = true;
-            }
             if !issue.is_empty() {
                 gh.update(repo, number, &issue, false).await?;
             }
@@ -777,9 +893,12 @@ async fn apply(
                 body,
                 priority,
             };
-            daemon.store().gh_pair(repo, &pair)?;
+            let Some(store) = if_linked(daemon, repo, list)? else {
+                return Ok(false);
+            };
+            store.gh_pair(repo, &pair)?;
         }
-        Op::CloseIssue { number } => {
+        Op::CloseIssue { number, .. } => {
             let close = Change {
                 open: Some(false),
                 ..Change::default()
@@ -788,62 +907,10 @@ async fn apply(
                 Ok(()) | Err(RemoteError::NotFound) => {}
                 Err(e) => return Err(e.into()),
             }
-            daemon.store().gh_unpair(repo, number)?;
-        }
-        Op::CompleteTask { number, uid } => {
-            // Missing from a listing right after a write may just be the
-            // listing lagging; ask for the issue itself before completing.
-            if gh.exists(repo, number).await? {
-                return Ok(());
-            }
-            let done = Change {
-                open: Some(false),
-                ..Change::default()
+            let Some(store) = if_linked(daemon, repo, list)? else {
+                return Ok(false);
             };
-            let mut store = daemon.store();
-            edit_task(&mut store, &href(&uid)?, &done)?;
-            *changed = true;
             store.gh_unpair(repo, number)?;
-        }
-        Op::Unpair { number } => {
-            daemon.store().gh_unpair(repo, number)?;
-        }
-        Op::Adopt { number, uid, title } => {
-            let pair = Pair {
-                number,
-                uid,
-                title,
-                open: true,
-                body: None,
-                priority: 0,
-            };
-            daemon.store().gh_pair(repo, &pair)?;
-        }
-        Op::NewTask {
-            number,
-            title,
-            body,
-            priority,
-        } => {
-            let mut edits = vec![Edit::Summary(title.clone())];
-            if let Some(b) = &body {
-                edits.push(Edit::Description(Some(b.clone())));
-            }
-            if priority > 0 {
-                edits.push(Edit::Priority(priority));
-            }
-            let mut store = daemon.store();
-            let row = store.create(list, &edits, Utc::now())?;
-            *changed = true;
-            let pair = Pair {
-                number,
-                uid: row.task.uid,
-                title,
-                open: true,
-                body,
-                priority,
-            };
-            store.gh_pair(repo, &pair)?;
         }
         Op::NewIssue {
             uid,
@@ -860,10 +927,18 @@ async fn apply(
                 body,
                 priority,
             };
-            daemon.store().gh_pair(repo, &pair)?;
+            let Some(store) = if_linked(daemon, repo, list)? else {
+                log::warn!(
+                    "{repo} was unlinked while issue #{} was being opened; it stays there",
+                    pair.number
+                );
+                return Ok(false);
+            };
+            store.gh_pair(repo, &pair)?;
         }
+        Op::CompleteTask { .. } | Op::Unpair { .. } | Op::Adopt { .. } | Op::NewTask { .. } => {}
     }
-    Ok(())
+    Ok(true)
 }
 
 fn edit_task(store: &mut Store, href: &str, change: &Change) -> Result<()> {
@@ -1199,12 +1274,21 @@ mod tests {
         /// GitHub opens each issue asked for as the next number, and lists
         /// it from then on.
         fn take_new_issues(&self, repo: &str) {
+            self.take_new_issues_while(repo, |_| {});
+        }
+
+        /// `take_new_issues`, and `first` happens, given the title, while
+        /// the answer to the first is still on its way.
+        fn take_new_issues_while(&self, repo: &str, first: impl Fn(&str) + Send + Sync + 'static) {
             let opened = Arc::new(Mutex::new(Vec::<String>::new()));
             let listing = opened.clone();
             self.fake
                 .on("POST", &format!("/repos/{repo}/issues"), move |req| {
                     let sent: serde_json::Value = serde_json::from_str(&req.body).unwrap();
                     let mut all = opened.lock().unwrap();
+                    if all.is_empty() {
+                        first(sent["title"].as_str().unwrap());
+                    }
                     let issue = serde_json::json!({
                         "number": all.len() + 1,
                         "title": sent["title"],
@@ -1263,6 +1347,19 @@ mod tests {
             let list = self.row(repo).list;
             let row = self.daemon.store().create(&list, &edits, self.now);
             row.unwrap().task.uid
+        }
+
+        /// The uids of the open tasks of `repo`'s list but the one titled
+        /// `title`.
+        fn all_but(daemon: &Daemon, repo: &str, title: &str) -> Vec<String> {
+            let store = daemon.store();
+            let links = store.gh_links().unwrap();
+            let (_, list) = links.into_iter().find(|(r, _)| r == repo).unwrap();
+            let rows = store.list_tasks(&list).unwrap();
+            rows.into_iter()
+                .filter(|r| r.task.is_open() && r.task.summary != title)
+                .map(|r| r.task.uid)
+                .collect()
         }
 
         /// The titles of the issues asked for, sorted: a pass takes a
@@ -1700,6 +1797,150 @@ mod tests {
         rig.daemon.publish(&copy.task.uid).unwrap();
         assert_eq!(rig.go().await, Round::Done);
         assert_eq!(rig.opened("jaehho/demo").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn unlinking_stops_the_pass_that_is_posting() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let daemon = rig.daemon.clone();
+        rig.take_new_issues_while("jaehho/demo", move |_| {
+            assert!(daemon.unlink("jaehho/demo").unwrap());
+        });
+        for title in ["One", "Two", "Three"] {
+            rig.file("jaehho/demo", title, None);
+        }
+
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo").len(), 1, "the one under way");
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo").len(), 1);
+
+        // Linked again, the issue that was under way is that task's
+        rig.daemon.link("demo", "jaehho/demo").unwrap();
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo"), ["One", "Three", "Two"]);
+        assert_eq!(rig.daemon.store().gh_pairs("jaehho/demo").unwrap().len(), 3);
+        let list = rig.row("jaehho/demo").list;
+        assert_eq!(rig.daemon.store().list_tasks(&list).unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_repo_linked_to_another_list_during_a_pass_gets_nothing_of_the_first() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let daemon = rig.daemon.clone();
+        rig.take_new_issues_while("jaehho/demo", move |_| {
+            daemon.unlink("jaehho/demo").unwrap();
+            daemon.link("Inbox", "jaehho/demo").unwrap();
+        });
+        for title in ["One", "Two", "Three"] {
+            rig.file("jaehho/demo", title, None);
+        }
+
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo").len(), 1);
+        assert!(
+            rig.daemon
+                .store()
+                .gh_pairs("jaehho/demo")
+                .unwrap()
+                .is_empty()
+        );
+        let link = rig.link("jaehho/demo");
+        assert_eq!((link.synced, link.error), (None, None), "not read yet");
+
+        // The new list gets the open issue as any other, and nothing closes it
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.daemon.store().list_tasks(INBOX).unwrap().len(), 1);
+        assert!(rig.fake.seen().iter().all(|r| r.method != "PATCH"));
+        assert_eq!(rig.opened("jaehho/demo").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unlinking_during_a_pass_leaves_the_tasks_as_they_are() {
+        // An issue is gone, and the link goes while GitHub is asked for it
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.pair_up("jaehho/demo", 7, "One");
+        rig.serve_issues("jaehho/demo", &[]);
+        let daemon = rig.daemon.clone();
+        rig.fake.on("GET", "/repos/jaehho/demo/issues/7", move |_| {
+            daemon.unlink("jaehho/demo").unwrap();
+            Reply::status(404)
+        });
+        assert_eq!(rig.go().await, Round::Done);
+        let tasks = |rig: &Rig| -> Vec<(String, bool)> {
+            let rows = rig.daemon.store().list_tasks("/cal/demo/").unwrap();
+            rows.into_iter()
+                .map(|r| (r.task.summary.clone(), r.task.is_open()))
+                .collect()
+        };
+        assert_eq!(tasks(&rig), [("One".to_string(), true)]);
+
+        // A change is sent, and the link goes before the next issue is a task
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.pair_up("jaehho/demo", 7, "One");
+        rig.serve_issues(
+            "jaehho/demo",
+            &[issue(7, "One", None, &[]), issue(8, "Theirs", None, &[])],
+        );
+        let one = Rig::all_but(&rig.daemon, "jaehho/demo", "").remove(0);
+        rig.daemon.complete(&one).unwrap();
+        let daemon = rig.daemon.clone();
+        rig.fake
+            .on("PATCH", "/repos/jaehho/demo/issues/7", move |_| {
+                daemon.unlink("jaehho/demo").unwrap();
+                Reply::json(200, "{}")
+            });
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(tasks(&rig), [("One".to_string(), false)]);
+    }
+
+    #[tokio::test]
+    async fn a_task_gone_or_changed_since_the_pass_was_planned_is_not_posted_as_it_was() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let daemon = rig.daemon.clone();
+        rig.take_new_issues_while("jaehho/demo", move |title| {
+            let mut others = Rig::all_but(&daemon, "jaehho/demo", title).into_iter();
+            let mut next = || others.next().unwrap();
+            daemon.delete(&next()).unwrap();
+            daemon.complete(&next()).unwrap();
+            let list = asst_core::api::Change {
+                list: Some("Inbox".into()),
+                ..Default::default()
+            };
+            daemon.edit(&next(), &list).unwrap();
+            let notes = asst_core::api::Change {
+                description: Some(Some("What anyone may read.".into())),
+                ..Default::default()
+            };
+            daemon.edit(&next(), &notes).unwrap();
+        });
+        for title in ["One", "Two", "Three", "Four", "Five"] {
+            rig.file("jaehho/demo", title, None);
+        }
+        rig.drain_wake().await;
+
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo").len(), 1, "the one under way");
+        assert_eq!(rig.link("jaehho/demo").error, None, "nothing went wrong");
+        assert!(
+            rig.woken().await,
+            "the change asked for the pass it waits for"
+        );
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo").len(), 2);
+        let mut seen = rig.fake.seen().into_iter();
+        let sent = seen.rfind(|r| r.method == "POST").unwrap();
+        let last: serde_json::Value = serde_json::from_str(&sent.body).unwrap();
+        assert_eq!(last["body"], "What anyone may read.");
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo").len(), 2);
     }
 
     #[tokio::test]
