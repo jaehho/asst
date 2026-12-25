@@ -430,9 +430,9 @@ pub(crate) mod fake {
         etag_counter: Mutex<u64>,
         /// Apply the next write but report a network failure.
         pub lose_next_response: Mutex<bool>,
-        /// What happens on this side once the next new file is stored and
-        /// before its answer arrives. It is given the file's href.
-        pub during_next_create: Mutex<Option<During>>,
+        /// What happens on this side once the next file is stored and before
+        /// the answer arrives. It is given the file's href.
+        pub during_next_write: Mutex<Option<During>>,
         pub requests: Mutex<Vec<String>>,
     }
 
@@ -527,6 +527,13 @@ pub(crate) mod fake {
 
         fn log(&self, what: String) {
             self.requests.lock().unwrap().push(what);
+        }
+
+        fn happens(&self, href: &str) {
+            let during = self.during_next_write.lock().unwrap().take();
+            if let Some(during) = during {
+                during(href);
+            }
         }
 
         fn lose(&self) -> bool {
@@ -644,9 +651,7 @@ pub(crate) mod fake {
                 let etag = self.lists.lock().unwrap()[&Server::list_of(href)].objects[href]
                     .0
                     .clone();
-                if let Some(happens) = self.during_next_create.lock().unwrap().take() {
-                    happens(href);
-                }
+                self.happens(href);
                 if self.lose() {
                     Err(RemoteError::Network("connection reset".into()))
                 } else {
@@ -675,6 +680,7 @@ pub(crate) mod fake {
                     let etag = self.lists.lock().unwrap()[&Server::list_of(href)].objects[href]
                         .0
                         .clone();
+                    self.happens(href);
                     if self.lose() {
                         Err(RemoteError::Network("connection reset".into()))
                     } else {
@@ -958,7 +964,7 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
             let (store, server) = two_lists().await;
             let new = add(&store, &edits);
             let here = store.clone();
-            *server.during_next_create.lock().unwrap() = Some(Box::new(move |href| {
+            *server.during_next_write.lock().unwrap() = Some(Box::new(move |href| {
                 deletes(&mut here.lock().unwrap(), href)
             }));
             settle(&store, &server).await;
@@ -972,7 +978,7 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         let (store, server) = two_lists().await;
         let new = add(&store, &[Edit::Summary("Over there".into())]);
         let here = store.clone();
-        *server.during_next_create.lock().unwrap() = Some(Box::new(move |href| {
+        *server.during_next_write.lock().unwrap() = Some(Box::new(move |href| {
             here.lock().unwrap().move_to(href, "Work").unwrap();
         }));
         settle(&store, &server).await;
@@ -1091,6 +1097,29 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
             let next = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
             assert_eq!(task.due, Some(When::Date { date: next }));
         }
+    }
+
+    #[tokio::test]
+    async fn an_edit_on_its_way_when_the_task_is_moved_is_made_once() {
+        const A: &str = "/cal/inbox/A.ics";
+        let (store, server) = two_lists().await;
+        let daily = phone_task("A", "Daily").replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        server.put_external(A, &daily);
+        settle(&store, &server).await;
+        store.lock().unwrap().complete(A, Utc::now()).unwrap();
+        let here = store.clone();
+        *server.during_next_write.lock().unwrap() = Some(Box::new(move |href| {
+            here.lock().unwrap().move_to(href, "Work").unwrap();
+        }));
+        sync(&store, &server).await.unwrap();
+        // The phone has seen the completion, and puts the next day off.
+        let completed = server.data(A).unwrap();
+        server.put_external(A, &completed.replace("20260915", "20260920"));
+        settle(&store, &server).await;
+        let (href, task) = only_a(&store, &server);
+        assert!(href.starts_with(WORK));
+        let put_off = NaiveDate::from_ymd_opt(2026, 9, 20).unwrap();
+        assert_eq!(task.due, Some(When::Date { date: put_off }));
     }
 
     #[tokio::test]

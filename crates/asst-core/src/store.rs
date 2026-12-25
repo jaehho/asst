@@ -1046,7 +1046,8 @@ impl Store {
     }
 
     /// A create or update went through: `server` is now the base, and any
-    /// edits made while it was in flight stay queued on top of it.
+    /// edits made while it was in flight stay queued on top of it. That goes
+    /// for the row the task was moved to in that time as well.
     pub fn pushed(
         &mut self,
         p: &Pending,
@@ -1054,34 +1055,30 @@ impl Store {
         server: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let edits_json: Option<String> = self
-            .conn
-            .query_row("SELECT edits FROM tasks WHERE href = ?1", [&p.href], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let Some(edits_json) = edits_json else {
-            return Ok(());
-        };
-        let edits: Vec<Edit> =
-            serde_json::from_str(&edits_json).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        let remaining: Vec<Edit> = edits.into_iter().skip(p.sent_edits).collect();
-        let mut ical = Ical::parse(server);
-        task::apply(&mut ical, &remaining, now, self.zone)?;
-        let task = Task::from_ical(&ical)
-            .ok_or_else(|| StoreError::Corrupt(format!("{} is not a task", p.href)))?;
+        let sent = self.waiting("href = ?1", [&p.href])?;
+        let moved = self.moved_to(&p.href, &p.uid)?;
+        let mut rows = Vec::new();
+        for Waiting { href, edits, .. } in sent.into_iter().chain(moved) {
+            let remaining: Vec<Edit> = edits.into_iter().skip(p.sent_edits).collect();
+            let mut ical = Ical::parse(server);
+            task::apply(&mut ical, &remaining, now, self.zone)?;
+            let task = Task::from_ical(&ical)
+                .ok_or_else(|| StoreError::Corrupt(format!("{href} is not a task")))?;
+            let edits = serde_json::to_string(&remaining).expect("serialize");
+            rows.push((href, edits, ical.to_string(), task));
+        }
         let tx = self.conn.transaction()?;
+        for (href, edits, ics, task) in rows {
+            tx.execute(
+                "UPDATE tasks SET base = ?2, edits = ?3, ics = ?4 WHERE href = ?1",
+                params![href, server, edits, ics],
+            )?;
+            write_derived(&tx, &href, &task, self.zone)?;
+        }
         tx.execute(
-            "UPDATE tasks SET etag = ?2, base = ?3, edits = ?4, ics = ?5 WHERE href = ?1",
-            params![
-                p.href,
-                etag,
-                server,
-                serde_json::to_string(&remaining).expect("serialize"),
-                ical.to_string()
-            ],
+            "UPDATE tasks SET etag = ?2 WHERE href = ?1",
+            params![p.href, etag],
         )?;
-        write_derived(&tx, &p.href, &task, self.zone)?;
         tx.commit()?;
         Ok(())
     }
@@ -2665,6 +2662,36 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e2\"", &renamed, now())
             .unwrap();
         assert_eq!(s.get(&second.href).unwrap().unwrap().task, second.task);
+    }
+
+    #[test]
+    fn a_task_moved_during_an_upload_goes_on_from_what_was_stored() {
+        let mut s = store();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", SERVER, now())
+            .unwrap();
+        s.edit(
+            "/cal/inbox/a.ics",
+            &[Edit::Summary("Buy bread".into())],
+            now(),
+        )
+        .unwrap();
+        let sent = s.pending_at("/cal/inbox/a.ics").unwrap().unwrap();
+        let moved = s.move_to("/cal/inbox/a.ics", "Work").unwrap();
+        s.edit(&moved.href, &[Edit::Priority(1)], now()).unwrap();
+        // Without an ETag in the answer the file is read back, and by then
+        // the phone may have changed it.
+        let stored = SERVER
+            .replace("Buy milk", "Buy bread")
+            .replace("DUE;", "DESCRIPTION:Rye\r\nDUE;");
+        s.pushed(&sent, "\"e2\"", &stored, now()).unwrap();
+        let left = s.pending_at(&moved.href).unwrap().unwrap();
+        assert_eq!(left.sent_edits, 1, "the priority");
+        let task = Task::from_ical(&Ical::parse(&left.body)).unwrap();
+        assert_eq!(task, s.get(&moved.href).unwrap().unwrap().task);
+        assert_eq!(
+            (&*task.summary, task.description.as_deref(), task.priority),
+            ("Buy bread", Some("Rye"), 1)
+        );
     }
 
     #[test]
