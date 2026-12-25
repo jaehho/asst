@@ -1,7 +1,6 @@
 #!/bin/sh
 # asst, asst-gtk, asstd from the working checkout. Installed by `make install`
-# under those three names (see also steno's wrapper). ASST_SRC points at
-# another tree.
+# under those three names. ASST_SRC points at another tree.
 #
 # Rules this relies on:
 #   - with no binary yet, a failed build never runs (first install is exact)

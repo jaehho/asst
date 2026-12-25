@@ -1403,7 +1403,7 @@ mod tests {
     }
 
     /// Every call another program makes (`contract/consumers.json`) still
-    /// parses: a renamed command or flag fails here, not in steno.
+    /// parses: a renamed command or flag fails here, not in dash or lab.
     #[test]
     fn every_consumer_call_still_parses() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contract/consumers.json");
@@ -1424,6 +1424,6 @@ mod tests {
                 seen += 1;
             }
         }
-        assert!(seen >= 10, "the calls were found ({seen})");
+        assert!(seen > 0, "consumers.json holds a call");
     }
 }
