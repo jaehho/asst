@@ -983,7 +983,7 @@ impl Editor {
     }
 
     /// What is still waiting on a pause in typing, as edits to send.
-    fn pending_edits(&self) -> Vec<TypedEdit> {
+    pub fn pending_edits(&self) -> Vec<TypedEdit> {
         [&self.title, &self.notes]
             .into_iter()
             .filter_map(|field| self.edit(field))

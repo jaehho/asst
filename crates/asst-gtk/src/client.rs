@@ -3,7 +3,8 @@
 
 use asst_core::api::{
     self, AddSpec, Added, AsstProxy, BlockRange, BlockView, Change, EventView, LinkView,
-    ListChange, ListSpec, ListView, Settings, SettingsChange, StatusView, TaskView, TrackIngested,
+    ListChange, ListSpec, ListView, RestoredNotes, Settings, SettingsChange, StatusView, TaskView,
+    TrackIngested,
 };
 use asst_core::store::Query;
 
@@ -324,6 +325,17 @@ pub async fn sync() -> Result<()> {
 
 pub async fn get(id: &str) -> Result<TaskView> {
     json(proxy().await?.get(id).await)
+}
+
+/// The task with this UID, if asstd still has it.
+pub async fn known(uid: &str) -> Option<TaskView> {
+    let task: TaskView = look("Get", uid).await.ok()?;
+    (task.task.uid == uid).then_some(task)
+}
+
+/// Give a task back the title or notes that a row of asstd's log keeps.
+pub fn restore_notes(row: i64) -> impl Future<Output = Result<RestoredNotes>> + Send + use<> {
+    change("RestoreNotes", row)
 }
 
 pub fn duplicate(id: &str) -> impl Future<Output = Result<TaskView>> + Send + use<> {
