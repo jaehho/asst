@@ -328,21 +328,32 @@ pub fn signals_of(e: &AwEvent) -> Signals {
     }
 }
 
-/// Project name implied by a cwd, when the watcher did not stamp `project`.
+/// Folders under `~/projects` that hold repos and are none themselves.
+const REPO_GROUPS: [&str; 3] = ["forks", "upstream", "zotero"];
+
+/// Project name implied by a cwd, when the watcher did not stamp `project`:
+/// the repo's folder under `~/projects`, for any folder inside it and for
+/// its worktrees in `<repo>.wt/`, or `dotfiles`. The same rule as
+/// aw-watchers' `project_name`, so both name one project alike.
 pub fn project_from_cwd(cwd: &str) -> Option<String> {
-    let path = cwd.trim_end_matches('/');
-    if path.is_empty() || path.starts_with("/tmp/claude") {
+    if cwd.starts_with("/tmp/claude") {
         return None;
     }
-    if let Some((_, rest)) = path.rsplit_once("/projects/") {
-        let name = rest.split('/').next().filter(|s| !s.is_empty())?;
-        return Some(name.to_string());
-    }
-    let leaf = path.rsplit('/').next().filter(|s| !s.is_empty())?;
-    if leaf == "jaeho" || leaf == "home" {
-        return None;
-    }
-    Some(leaf.to_string())
+    let folders: Vec<&str> = cwd.split('/').filter(|part| !part.is_empty()).collect();
+    let root = folders
+        .iter()
+        .position(|folder| ["dotfiles", "projects"].contains(folder));
+    let repo = match root.map(|at| &folders[at..]) {
+        Some(["dotfiles", ..]) => Some("dotfiles"),
+        Some(["projects", group, repo, ..]) if REPO_GROUPS.contains(group) => Some(*repo),
+        Some(["projects", repo, ..]) => Some(*repo),
+        _ => None,
+    };
+    let name = match repo {
+        Some(repo) => repo.strip_suffix(".wt").unwrap_or(repo),
+        None => (folders.last().copied()).filter(|leaf| !["jaeho", "home"].contains(leaf))?,
+    };
+    Some(name.to_string())
 }
 
 /// Obsidian stamps `project = "Obsidian"` for every note; the vault folder
@@ -1673,6 +1684,28 @@ mod tests {
         assert_eq!(by_rule.project, "from-rule");
         let bare = resolve_tag(&cfg, &Signals::default());
         assert_eq!(bare.project, "untagged");
+    }
+
+    #[test]
+    fn a_folder_names_the_repo_it_is_in() {
+        for (cwd, project) in [
+            ("/home/jaeho/projects/lab/notebooks/", Some("lab")),
+            ("/home/jaeho/projects/lab.wt/fix-x", Some("lab")),
+            ("/home/jaeho/projects/upstream/meru/src", Some("meru")),
+            (
+                "/home/jaeho/projects/zotero/zotero-citegraph",
+                Some("zotero-citegraph"),
+            ),
+            (
+                "/home/jaeho/dotfiles/home/projects/projects/lab",
+                Some("dotfiles"),
+            ),
+            ("/home/jaeho/Documents", Some("Documents")),
+            ("/home/jaeho", None),
+            ("", None),
+        ] {
+            assert_eq!(project_from_cwd(cwd).as_deref(), project, "{cwd}");
+        }
     }
 
     #[test]
