@@ -1545,9 +1545,10 @@ impl Component for Window {
                 }
             }
             Msg::Reopen(href) => {
+                let reopened = client::reopen(&href);
                 sender.oneshot_command(async move {
                     Cmd::Toast(
-                        client::reopen(&href)
+                        reopened
                             .await
                             .map(|t| format!("Reopened {}", quoted(&t.task.summary))),
                     )
@@ -1574,9 +1575,10 @@ impl Component for Window {
                 self.send_typed(&sender, edit);
             }
             Msg::Edit(href, change) => {
-                sender.oneshot_command(async move {
-                    Cmd::Toast(client::edit(&href, &change).await.map(|_| String::new()))
-                });
+                let edited = client::edit(&href, &change);
+                sender.oneshot_command(
+                    async move { Cmd::Toast(edited.await.map(|_| String::new())) },
+                );
             }
             Msg::Reorder(orders) => {
                 // Move the rows now; the daemon's copy catches up.
@@ -1585,28 +1587,21 @@ impl Component for Window {
                         t.task.sort_order = Some(*n);
                     }
                 }
-                sender.oneshot_command(async move {
-                    for (href, n) in orders {
-                        let change = Change {
-                            sort_order: Some(Some(n)),
-                            ..Change::default()
-                        };
-                        if let Err(e) = client::edit(&href, &change).await {
-                            return Cmd::Toast(Err(e));
-                        }
-                    }
-                    Cmd::Toast(Ok(String::new()))
-                });
+                let place = |n| Change {
+                    sort_order: Some(Some(n)),
+                    ..Change::default()
+                };
+                let edits = orders.into_iter().map(|(href, n)| (href, place(n)));
+                let edited = client::edit_all(edits.collect());
+                sender.oneshot_command(
+                    async move { Cmd::Toast(edited.await.map(|()| String::new())) },
+                );
             }
             Msg::EditMany(edits) => {
                 let n = edits.len();
+                let edited = client::edit_all(edits);
                 sender.oneshot_command(async move {
-                    for (href, change) in edits {
-                        if let Err(e) = client::edit(&href, &change).await {
-                            return Cmd::Toast(Err(e));
-                        }
-                    }
-                    Cmd::Toast(Ok(match n {
+                    Cmd::Toast(edited.await.map(|()| match n {
                         1 => "Moved 1 task".to_string(),
                         n => format!("Moved {n} tasks"),
                     }))
@@ -1650,15 +1645,17 @@ impl Component for Window {
                         .chain(self.completed.iter().flatten())
                         .any(|t| t.href == href)
                 {
+                    let deleted = client::delete(&href);
                     sender.oneshot_command(async move {
-                        Cmd::Toast(client::delete(&href).await.map(|()| String::new()))
+                        Cmd::Toast(deleted.await.map(|()| String::new()))
                     });
                 }
             }
             Msg::Duplicate(href) => {
+                let copied = client::duplicate(&href);
                 sender.oneshot_command(async move {
                     Cmd::Toast(
-                        client::duplicate(&href)
+                        copied
                             .await
                             .map(|t| format!("Duplicated {}", quoted(&t.task.summary))),
                     )
@@ -1695,13 +1692,14 @@ impl Component for Window {
                     .map(|l| l.name.clone())
                     .unwrap_or_default();
                 let summary = t.task.summary.clone();
+                let change = Change {
+                    list: Some(list),
+                    ..Change::default()
+                };
+                let moved = client::edit(&href, &change);
                 sender.oneshot_command(async move {
-                    let change = Change {
-                        list: Some(list),
-                        ..Change::default()
-                    };
                     Cmd::Toast(
-                        client::edit(&href, &change)
+                        moved
                             .await
                             .map(|_| format!("Moved {} to {name}", quoted(&summary))),
                     )
@@ -1766,9 +1764,8 @@ impl Component for Window {
                     return;
                 }
                 let said = format!("Moved to {}", q.title());
-                sender.oneshot_command(async move {
-                    Cmd::Toast(client::edit(&href, &change).await.map(|_| said))
-                });
+                let edited = client::edit(&href, &change);
+                sender.oneshot_command(async move { Cmd::Toast(edited.await.map(|_| said)) });
             }
             Msg::PlanSet(href, start, duration) => {
                 let day = self.plan_day();
@@ -1899,8 +1896,8 @@ impl Component for Window {
                 }
             }
             Msg::Add(spec, implicit) => {
-                sender
-                    .oneshot_command(async move { Cmd::Added(implicit, client::add(&spec).await) });
+                let added = client::add(&spec);
+                sender.oneshot_command(async move { Cmd::Added(implicit, added.await) });
             }
             Msg::ShowAdd(target) => {
                 self.show_add(w, &sender, target);
@@ -1980,9 +1977,10 @@ impl Component for Window {
             }
             Msg::Unadd(href) => {
                 self.hidden.insert(href.clone());
-                sender.oneshot_command(async move {
-                    Cmd::Toast(client::delete(&href).await.map(|()| String::new()))
-                });
+                let deleted = client::delete(&href);
+                sender.oneshot_command(
+                    async move { Cmd::Toast(deleted.await.map(|()| String::new())) },
+                );
             }
             Msg::OpenUrl(url) => {
                 gtk::UriLauncher::new(&url).launch(
@@ -2119,10 +2117,9 @@ impl Component for Window {
                 if self.nav == Nav::List(href.clone()) {
                     self.nav = self.prefs.home();
                 }
+                let deleted = client::delete_list(&href);
                 sender.oneshot_command(async move {
-                    let said = client::delete_list(&href)
-                        .await
-                        .map(|()| format!("Deleted {}", quoted(&name)));
+                    let said = deleted.await.map(|()| format!("Deleted {}", quoted(&name)));
                     Cmd::ListDeleted(href, said)
                 });
             }
@@ -2150,16 +2147,13 @@ impl Component for Window {
                 }
             }
             Msg::DeleteCompleted(list) => {
+                let deleted = client::delete_completed(list.as_deref());
                 sender.oneshot_command(async move {
-                    Cmd::Toast(
-                        client::delete_completed(list.as_deref())
-                            .await
-                            .map(|n| match n {
-                                0 => String::new(),
-                                1 => "Deleted 1 completed task".into(),
-                                n => format!("Deleted {n} completed tasks"),
-                            }),
-                    )
+                    Cmd::Toast(deleted.await.map(|n| match n {
+                        0 => String::new(),
+                        1 => "Deleted 1 completed task".into(),
+                        n => format!("Deleted {n} completed tasks"),
+                    }))
                 });
             }
             Msg::ReorderLists(order) => {
@@ -2500,11 +2494,12 @@ impl Component for Window {
                 for href in checked {
                     self.send_complete(&sender, href);
                 }
-                let deletes: Vec<String> = self.hidden.iter().cloned().collect();
+                let deletes = join_all(self.hidden.iter().map(|href| client::delete(href)));
+                let settled = client::settled();
                 sender.oneshot_command(async move {
                     let answered = async {
-                        join_all(deletes.iter().map(|href| client::delete(href))).await;
-                        client::settled().await;
+                        deletes.await;
+                        settled.await;
                     };
                     let _ = tokio::time::timeout(QUIT_WAIT, answered).await;
                     Cmd::Closed
@@ -3452,8 +3447,9 @@ impl Window {
 
     fn send_typed(&mut self, sender: &ComponentSender<Self>, edit: Box<TypedEdit>) {
         self.apply_typed(&edit);
+        let edited = client::edit(&edit.uid, &edit.change);
         sender.oneshot_command(async move {
-            let r = client::edit(&edit.uid, &edit.change).await.map(|_| ());
+            let r = edited.await.map(|_| ());
             Cmd::Typed(edit, r)
         });
     }
@@ -3518,10 +3514,8 @@ impl Window {
 
     fn send_complete(&mut self, sender: &ComponentSender<Self>, href: String) {
         self.mark_sent(&href);
-        sender.oneshot_command(async move {
-            let r = client::complete(&href).await;
-            Cmd::Completed(href, r)
-        });
+        let completed = client::complete(&href);
+        sender.oneshot_command(async move { Cmd::Completed(href, completed.await) });
     }
 
     fn batch(&mut self, w: &Widgets, sender: &ComponentSender<Self>, b: Batch) {
@@ -3565,16 +3559,14 @@ impl Window {
                 add_toast(w, toast_widget);
             }
             Batch::Complete => {
+                let completed = client::complete_all(hrefs);
                 sender.oneshot_command(async move {
-                    for h in hrefs {
-                        if let Err(e) = client::complete(&h).await {
-                            return Cmd::Toast(Err(e));
+                    Cmd::Toast(completed.await.map(|()| {
+                        if n == 1 {
+                            "Completed 1 task".into()
+                        } else {
+                            format!("Completed {n} tasks")
                         }
-                    }
-                    Cmd::Toast(Ok(if n == 1 {
-                        "Completed 1 task".into()
-                    } else {
-                        format!("Completed {n} tasks")
                     }))
                 });
             }
@@ -3591,14 +3583,10 @@ impl Window {
                         )
                     })
                     .collect();
-                sender.oneshot_command(async move {
-                    for (h, c) in edits {
-                        if let Err(e) = client::edit(&h, &c).await {
-                            return Cmd::Toast(Err(e));
-                        }
-                    }
-                    Cmd::Toast(Ok(String::new()))
-                });
+                let edited = client::edit_all(edits);
+                sender.oneshot_command(
+                    async move { Cmd::Toast(edited.await.map(|()| String::new())) },
+                );
             }
             Batch::Date(date) => {
                 let zone = self.zone;
@@ -3617,20 +3605,19 @@ impl Window {
                 sender.input(Msg::EditMany(edits));
             }
             Batch::Move(list) => {
+                let change = Change {
+                    list: Some(list),
+                    ..Change::default()
+                };
+                let edits = hrefs.into_iter().map(|h| (h, change.clone()));
+                let edited = client::edit_all(edits.collect());
                 sender.oneshot_command(async move {
-                    for h in hrefs {
-                        let c = Change {
-                            list: Some(list.clone()),
-                            ..Change::default()
-                        };
-                        if let Err(e) = client::edit(&h, &c).await {
-                            return Cmd::Toast(Err(e));
+                    Cmd::Toast(edited.await.map(|()| {
+                        if n == 1 {
+                            "Moved 1 task".into()
+                        } else {
+                            format!("Moved {n} tasks")
                         }
-                    }
-                    Cmd::Toast(Ok(if n == 1 {
-                        "Moved 1 task".into()
-                    } else {
-                        format!("Moved {n} tasks")
                     }))
                 });
             }

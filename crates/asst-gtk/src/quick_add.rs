@@ -197,9 +197,8 @@ impl Component for QuickAdd {
                     return;
                 }
                 self.busy = true;
-                sender.oneshot_command(async move {
-                    Cmd::Added(client::add(&spec).await.map(Box::new))
-                });
+                let added = client::add(&spec);
+                sender.oneshot_command(async move { Cmd::Added(added.await.map(Box::new)) });
             }
             Msg::MakeList(name) => {
                 let color = crate::ui::unused_color(self.colors.iter().map(|c| Some(c.as_str())));

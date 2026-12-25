@@ -8,14 +8,17 @@ use asst_core::api::{
 use asst_core::store::Query;
 
 use crate::model::LinkEdit;
+use futures_util::FutureExt;
+use futures_util::future::maybe_done;
 use serde::de::DeserializeOwned;
+use std::sync::{Arc, LazyLock};
 use tokio::sync::{OnceCell, RwLock};
 
 /// asstd works on the calls it has side by side, so of two sent together
 /// either can land last. A change to a task waits here for the answers to
 /// those before it. Completes and deletes, each of its own task, wait for
 /// the others but not for one another.
-static TURN: RwLock<()> = RwLock::const_new(());
+static TURN: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Arc::default);
 
 static PROXY: OnceCell<AsstProxy<'static>> = OnceCell::const_new();
 
@@ -43,8 +46,58 @@ pub fn describe(e: &zbus::Error) -> String {
 }
 
 fn json<T: DeserializeOwned>(r: zbus::Result<String>) -> Result<T> {
-    let raw = r.map_err(|e| describe(&e))?;
-    serde_json::from_str(&raw).map_err(|e| format!("unexpected answer from asstd: {e}"))
+    read(&r.map_err(|e| describe(&e))?)
+}
+
+fn read<T: DeserializeOwned>(raw: &str) -> Result<T> {
+    serde_json::from_str(raw).map_err(|e| format!("unexpected answer from asstd: {e}"))
+}
+
+/// A place in the line for `turn`, taken when this is called and not when the
+/// future is first polled: relm4's runtime can start a command before one it
+/// was given earlier.
+fn in_line<G: Send + 'static>(
+    turn: impl Future<Output = G> + Send + 'static,
+) -> impl Future<Output = G> + Send {
+    let mut turn = Box::pin(maybe_done(turn));
+    let _ = turn.as_mut().now_or_never();
+    async move {
+        turn.as_mut().await;
+        turn.as_mut().take_output().expect("taken only here")
+    }
+}
+
+/// A turn with no other change under way.
+fn alone() -> impl Future<Output = impl Send> + Send {
+    in_line(TURN.clone().write_owned())
+}
+
+/// A turn next to the other completes and deletes.
+fn beside() -> impl Future<Output = impl Send> + Send {
+    in_line(TURN.clone().read_owned())
+}
+
+/// Send a change whose turn it is.
+async fn send<B, T>(method: &'static str, body: B) -> Result<T>
+where
+    B: serde::Serialize + zbus::DynamicType,
+    T: for<'d> zbus::wire::DynamicDeserialize<'d>,
+{
+    let answer = proxy().await?.inner().call(method, &body).await;
+    answer.map_err(|e| describe(&e))
+}
+
+/// Send a change with no other under way. Its answer, read as JSON.
+fn change<B, T>(method: &'static str, body: B) -> impl Future<Output = Result<T>> + Send
+where
+    B: serde::Serialize + zbus::DynamicType + Send + Sync + 'static,
+    T: DeserializeOwned + Send,
+{
+    let turn = alone();
+    async move {
+        let _turn = turn.await;
+        read(&send::<_, String>(method, body).await?)
+    }
 }
 
 pub async fn status() -> Result<StatusView> {
@@ -111,37 +164,53 @@ pub async fn track_ingest(date: &str) -> Result<TrackIngested> {
     json(proxy().await?.track_ingest(date).await)
 }
 
-pub async fn add(spec: &AddSpec) -> Result<Added> {
-    let _turn = TURN.write().await;
-    json(
-        proxy()
-            .await?
-            .add(&serde_json::to_string(spec).expect("spec serializes"))
-            .await,
-    )
+pub fn add(spec: &AddSpec) -> impl Future<Output = Result<Added>> + Send + use<> {
+    let raw = serde_json::to_string(spec).expect("spec serializes");
+    change("Add", raw)
 }
 
-pub async fn edit(id: &str, change: &Change) -> Result<TaskView> {
-    let _turn = TURN.write().await;
-    json(
-        proxy()
-            .await?
-            .edit(
-                id,
-                &serde_json::to_string(change).expect("change serializes"),
-            )
-            .await,
-    )
+fn raw(change: &Change) -> String {
+    serde_json::to_string(change).expect("change serializes")
 }
 
-pub async fn complete(id: &str) -> Result<TaskView> {
-    let _turn = TURN.read().await;
-    json(proxy().await?.complete(id).await)
+pub fn edit(id: &str, edit: &Change) -> impl Future<Output = Result<TaskView>> + Send + use<> {
+    change("Edit", (id.to_string(), raw(edit)))
 }
 
-pub async fn reopen(id: &str) -> Result<TaskView> {
-    let _turn = TURN.write().await;
-    json(proxy().await?.reopen(id).await)
+/// Several edits, up to the first that is refused.
+pub fn edit_all(edits: Vec<(String, Change)>) -> impl Future<Output = Result<()>> + Send {
+    let turn = alone();
+    async move {
+        let _turn = turn.await;
+        for (id, edit) in edits {
+            send::<_, String>("Edit", (id, raw(&edit))).await?;
+        }
+        Ok(())
+    }
+}
+
+pub fn complete(id: &str) -> impl Future<Output = Result<TaskView>> + Send + use<> {
+    let (turn, id) = (beside(), id.to_string());
+    async move {
+        let _turn = turn.await;
+        read(&send::<_, String>("Complete", id).await?)
+    }
+}
+
+/// Several completes, up to the first that is refused.
+pub fn complete_all(ids: Vec<String>) -> impl Future<Output = Result<()>> + Send {
+    let turn = beside();
+    async move {
+        let _turn = turn.await;
+        for id in ids {
+            send::<_, String>("Complete", id).await?;
+        }
+        Ok(())
+    }
+}
+
+pub fn reopen(id: &str) -> impl Future<Output = Result<TaskView>> + Send + use<> {
+    change("Reopen", id.to_string())
 }
 
 /// Ring the task's reminder again at `at`.
@@ -153,14 +222,20 @@ pub async fn snooze(id: &str, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
         .map_err(|e| describe(&e))
 }
 
-pub async fn delete(id: &str) -> Result<()> {
-    let _turn = TURN.read().await;
-    proxy().await?.delete(id).await.map_err(|e| describe(&e))
+pub fn delete(id: &str) -> impl Future<Output = Result<()>> + Send + use<> {
+    let (turn, id) = (beside(), id.to_string());
+    async move {
+        let _turn = turn.await;
+        send("Delete", id).await
+    }
 }
 
 /// The changes sent before this are all answered.
-pub async fn settled() {
-    let _turn = TURN.write().await;
+pub fn settled() -> impl Future<Output = ()> + Send {
+    let turn = alone();
+    async move {
+        turn.await;
+    }
 }
 
 pub async fn sync() -> Result<()> {
@@ -176,9 +251,8 @@ pub async fn get(id: &str) -> Result<TaskView> {
     json(proxy().await?.get(id).await)
 }
 
-pub async fn duplicate(id: &str) -> Result<TaskView> {
-    let _turn = TURN.write().await;
-    json(proxy().await?.duplicate(id).await)
+pub fn duplicate(id: &str) -> impl Future<Output = Result<TaskView>> + Send + use<> {
+    change("Duplicate", id.to_string())
 }
 
 pub async fn publish(id: &str) -> Result<TaskView> {
@@ -207,13 +281,12 @@ pub async fn update_list(href: &str, change: &ListChange) -> Result<ListView> {
 }
 
 /// A list's completed tasks, or every list's → how many went.
-pub async fn delete_completed(list: Option<&str>) -> Result<u32> {
-    let _turn = TURN.write().await;
-    proxy()
-        .await?
-        .delete_completed(list.unwrap_or(""))
-        .await
-        .map_err(|e| describe(&e))
+pub fn delete_completed(list: Option<&str>) -> impl Future<Output = Result<u32>> + Send + use<> {
+    let (turn, list) = (alone(), list.unwrap_or("").to_string());
+    async move {
+        let _turn = turn.await;
+        send("DeleteCompleted", list).await
+    }
 }
 
 /// A task's iCalendar object, as asst would send it.
@@ -221,15 +294,15 @@ pub async fn ics(id: &str) -> Result<String> {
     proxy().await?.ics(id).await.map_err(|e| describe(&e))
 }
 
-pub async fn delete_list(href: &str) -> Result<()> {
+pub fn delete_list(href: &str) -> impl Future<Output = Result<()>> + Send + use<> {
     // A task on its way out of the list is not to go with it. The delete
     // itself asks the server, which is too long to hold the others back.
-    settled().await;
-    proxy()
-        .await?
-        .delete_list(href)
-        .await
-        .map_err(|e| describe(&e))
+    let (settled, href) = (settled(), href.to_string());
+    async move {
+        settled.await;
+        let deleted = proxy().await?.delete_list(&href).await;
+        deleted.map_err(|e| describe(&e))
+    }
 }
 
 pub async fn settings() -> Result<Settings> {
@@ -265,4 +338,33 @@ pub fn call<T: Send + 'static>(
             done(v);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[test]
+    fn changes_take_their_turns_in_the_order_they_were_made() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let made: Vec<_> = (0..5000)
+            .map(|n| {
+                let (turn, order) = (alone(), order.clone());
+                relm4::spawn(async move {
+                    let _turn = turn.await;
+                    order.lock().unwrap().push(n);
+                })
+            })
+            .collect();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for change in made {
+                change.await.unwrap();
+            }
+        });
+        let order = order.lock().unwrap();
+        let late = order.windows(2).filter(|w| w[0] > w[1]).count();
+        assert_eq!(late, 0, "of {} changes", order.len());
+    }
 }
