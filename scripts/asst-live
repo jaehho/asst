@@ -76,7 +76,7 @@ if [ -x "$bin" ]; then
   # not last week's. Background rebuild alone meant Ctrl+Q + reopen always
   # ran the old window and only then compiled the new one.
   # Only the window: the daemon starts under systemd's start timeout, and a
-  # cold build would outlast it. `make install` rebuilds and restarts it.
+  # cold build would outlast it. Run `make build` before restarting asstd.
   stale=no
   if [ -z "${ASST_NO_REBUILD:-}" ] && [ "$name" != asstd ]; then
     if find "$ROOT/crates" "$ROOT/Cargo.toml" -newer "$bin" \
