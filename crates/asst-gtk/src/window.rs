@@ -92,9 +92,9 @@ pub fn run(start: Start) {
 /// command was given one, goes along so the window may take focus.
 pub fn show_add_card() -> Result<(), glib::Error> {
     let app_id = crate::devel::app_id();
-    let platform = glib::VariantDict::new(None);
+    let mut platform: HashMap<&str, glib::Variant> = HashMap::new();
     if let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN") {
-        platform.insert("activation-token", token);
+        platform.insert("activation-token", token.to_variant());
     }
     let no_parameter: Vec<glib::Variant> = Vec::new();
     gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)?.call_sync(
@@ -102,7 +102,7 @@ pub fn show_add_card() -> Result<(), glib::Error> {
         &format!("/{}", app_id.replace('.', "/")),
         "org.freedesktop.Application",
         "ActivateAction",
-        Some(&("add-task", no_parameter, platform.end()).to_variant()),
+        Some(&("add-task", no_parameter, platform).to_variant()),
         None,
         gio::DBusCallFlags::NONE,
         -1,
