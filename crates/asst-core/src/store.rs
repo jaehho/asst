@@ -1084,20 +1084,11 @@ impl Store {
             return Err(StoreError::ReadOnly(l.name));
         }
         let uid = uuid::Uuid::new_v4().to_string();
-        let href = format!("{}{}.ics", l.href, uid);
-        let base = task::new_ical(&uid, now);
-        let mut ical = base.clone();
+        let mut ical = task::new_ical(&uid, now);
         task::apply(&mut ical, edits, now, self.zone)?;
-        let task = Task::from_ical(&ical).expect("a new task parses");
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, '', '', 0, '{}')",
-            params![href, l.href, uid, base.to_string(), serde_json::to_string(edits).expect("serialize"), ical.to_string()],
-        )?;
-        write_derived(&tx, &href, &task, self.zone)?;
-        tx.commit()?;
-        self.get(&href)?.ok_or(StoreError::NotFound(href))
+        // Not kept as edits: a file of this UID on the server proves that
+        // they arrived, whatever it says by now.
+        self.insert_new(&l.href, &ical)
     }
 
     pub fn edit(&mut self, href: &str, edits: &[Edit], now: DateTime<Utc>) -> Result<Row> {

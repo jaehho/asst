@@ -1136,6 +1136,24 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
     }
 
     #[tokio::test]
+    async fn a_new_task_keeps_what_the_phone_changed_after_an_unanswered_upload() {
+        let (store, server) = two_lists().await;
+        let new = add(&store, &[Edit::Summary("As typed".into())]);
+        *server.lose_next_response.lock().unwrap() = true;
+        assert!(sync(&store, &server).await.is_err());
+        let data = server.data(&new.href).unwrap();
+        server.put_external(&new.href, &data.replace("As typed", "Renamed on the phone"));
+        {
+            let mut s = store.lock().unwrap();
+            s.edit(&new.href, &[Edit::Priority(1)], Utc::now()).unwrap();
+        }
+        settle(&store, &server).await;
+        let task = row(&store, &new.href).task;
+        assert_eq!(task.summary, "Renamed on the phone");
+        assert_eq!(task.priority, 1);
+    }
+
+    #[tokio::test]
     async fn a_move_is_taken_back_before_it_was_sent() {
         for on_the_server in [true, false] {
             let (store, server) = two_lists().await;
