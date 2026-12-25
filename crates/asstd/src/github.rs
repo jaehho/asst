@@ -3103,6 +3103,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_new_issue_that_was_closed_on_the_web_is_not_opened_again() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let issues = lose_first_issue(&rig, Lost::Answer);
+        // One he closed long ago, and one he closed just before
+        let old = opened(
+            issue(9, "One", None, &[]),
+            ME,
+            rig.now - chrono::Duration::days(9),
+        );
+        let uid = rig.typed("jaehho/demo", "One", &[]);
+        assert_eq!(rig.go().await, Round::Offline);
+        issues.lock().unwrap()[0]["state"] = "closed".into();
+        let mut old = old;
+        old["state"] = "closed".into();
+        issues.lock().unwrap().push(old.clone());
+        for _ in 0..3 {
+            rig.now += chrono::Duration::minutes(2);
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(rig.opened("jaehho/demo"), ["One"]);
+        assert!(!rig.daemon.get(&uid).unwrap().task.is_open());
+        assert_eq!(issues.lock().unwrap()[1], old);
+    }
+
+    #[tokio::test]
     async fn the_second_round_asks_by_id_with_the_etag_and_writes_nothing() {
         let mut rig = Rig::new(&["jaehho/a", "jaehho/b", "jaehho/c"]).await;
         for (i, repo) in ["jaehho/a", "jaehho/b", "jaehho/c"].iter().enumerate() {

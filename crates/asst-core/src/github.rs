@@ -180,13 +180,15 @@ pub fn settle(
                 if pairs.iter().any(|p| p.uid == t.id) {
                     continue;
                 }
-                let found = issues.iter().find(|i| {
+                let came_of_it = |i: &&Issue| {
                     let mut taken = pairs.iter().chain(&out.pairs);
-                    (i.open && i.title == t.title && i.body == t.body)
+                    (i.title == t.title && i.body == t.body)
                         && opened_by(i, s, me)
                         && !taken.any(|p| p.number == i.id)
-                });
-                match found {
+                };
+                // It can have been closed on GitHub since
+                let open = issues.iter().filter(|i| i.open).find(came_of_it);
+                match open.or_else(|| issues.iter().find(came_of_it)) {
                     Some(i) => out.pairs.push(opened(t, i)),
                     None if early => {
                         out.waiting.insert(t.id.clone());
@@ -1583,7 +1585,13 @@ mod tests {
             call(6, "Someone else", true),
             call(5, "Eve", true),
             // Closed long ago, or it would be his task that closes
-            call(4, "Dan", false),
+            Issue {
+                opened: Some(Opened {
+                    at: at - chrono::Duration::days(9),
+                    by: Some("me".into()),
+                }),
+                ..call(4, "Dan", false)
+            },
             call(3, "Ben", true),
             call(2, "Ben", true),
             call(1, "Ann", true),
