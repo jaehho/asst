@@ -1,29 +1,22 @@
 {
-  "steno": {
-    "code": "steno/src/steno/asstlink.py",
+  "dash": {
+    "code": "dash/bin/dash-data",
     "calls": [
-      ["--json", "add", "--literal", "--source", "steno:20261012-100000/send the usage figures to alice", "--list", "thesis", "--", "Send the usage figures to Alice"],
-      ["--json", "add", "--literal", "--source", "steno:20261012-100000/send the usage figures to alice", "--", "Send the usage figures to Alice"],
-      ["--json", "add", "--literal", "--source", "steno:20261012-100000/send the usage figures to alice", "--list", "thesis", "--due", "2026-10-16", "--note", "From Vendor call, October 12, 2026.", "--", "Send the usage figures to Alice"],
-      ["--json", "add", "--literal", "--source", "steno:20261012-100000/send the usage figures to alice", "--due", "2026-10-16", "--note", "From Vendor call, October 12, 2026.", "--", "Send the usage figures to Alice"],
-      ["--json", "add", "--literal", "--source", "steno:20261012-100000/send the usage figures to alice", "--list", "thesis", "--note", "From Vendor call, October 12, 2026.", "--", "Send the usage figures to Alice"],
-      ["--json", "add", "--literal", "--source", "steno:20261012-100000/send the usage figures to alice", "--note", "From Vendor call, October 12, 2026.", "--", "Send the usage figures to Alice"],
-      ["--json", "ls"],
-      ["--json", "completed", "-n", "9999"],
-      ["--json", "show", "5f3a"],
-      ["--json", "done", "5f3a"],
-      ["--json", "reopen", "5f3a"],
-      ["--json", "edit", "5f3a", "--list", "thesis"],
-      ["--json", "edit", "5f3a", "--title=Send the final figures to Alice"],
-      ["--json", "rm", "5f3a"],
-      ["--json", "lists"],
-      ["open", "5f3a"]
+      ["today", "--json"]
     ],
     "reads": {
-      "add.json": ["id"],
-      "show.json": ["status"],
-      "ls.json": ["id", "source", "status", "list_name", "summary"],
-      "completed.json": ["id", "source", "status", "completed", "list_name", "summary"],
+      "today.json": ["summary", "due"]
+    }
+  },
+  "lab": {
+    "code": "lab/tools/feed_digest.py",
+    "calls": [
+      ["--json", "lists"],
+      ["--json", "add", "--literal", "--source", "lab:feed-digest/2026-W46", "--list", "Reading", "--due", "2026-11-12 9am", "--note", "1 of 1,273 unread items in your Zotero feeds match the cell types and topics in lab/notes.", "--", "Reading: 1 paper in your field"],
+      ["--json", "add", "--literal", "--source", "lab:feed-digest/2026-W46", "--due", "2026-11-12 9am", "--note", "1 of 1,273 unread items in your Zotero feeds match the cell types and topics in lab/notes.", "--", "Reading: 1 paper in your field"]
+    ],
+    "reads": {
+      "add.json": ["id", "existed"],
       "lists.json": ["name"]
     }
   }

@@ -1,0 +1,83 @@
+[
+  {
+    "id": "a1d0",
+    "href": "/remote.php/dav/calendars/user/inbox-0082c9/a1d07e55-3b9f-4c2e-8d61-7f4a2c9e0b18.ics",
+    "list": "/remote.php/dav/calendars/user/inbox-0082c9/",
+    "list_name": "Inbox",
+    "pending": false,
+    "origin": "phone",
+    "uid": "a1d07e55-3b9f-4c2e-8d61-7f4a2c9e0b18",
+    "summary": "Pay the rent",
+    "status": "needs-action",
+    "priority": 1,
+    "due": {
+      "kind": "date",
+      "date": "2026-10-14"
+    },
+    "created": "2026-10-01T08:12:40Z",
+    "modified": "2026-10-01T08:12:40Z"
+  },
+  {
+    "id": "5f3a",
+    "href": "/remote.php/dav/calendars/user/thesis-ff3300/5f3a91c2-7d4e-4b8a-9c1d-2e6f0a8b3c47.ics",
+    "list": "/remote.php/dav/calendars/user/thesis-ff3300/",
+    "list_name": "thesis",
+    "pending": true,
+    "issue": {
+      "number": 12,
+      "url": "https://github.com/jaehho/thesis/issues/12"
+    },
+    "origin": "asst",
+    "uid": "5f3a91c2-7d4e-4b8a-9c1d-2e6f0a8b3c47",
+    "summary": "Send the usage figures to Alice",
+    "status": "needs-action",
+    "priority": 0,
+    "due": {
+      "kind": "zoned",
+      "at": "2026-10-16T09:00:00",
+      "tzid": "Europe/Lisbon"
+    },
+    "source": "asst:3c0f5a1e9b7d4f2c8a6e1d5b0c9f7a3e",
+    "sort_order": 814169979,
+    "created": "2026-10-12T15:42:10Z",
+    "modified": "2026-10-15T18:20:03Z"
+  },
+  {
+    "id": "c7e2",
+    "href": "/remote.php/dav/calendars/user/inbox-0082c9/c7e24b18-0a6d-4f53-b9e8-1d3c5f7a9b20.ics",
+    "list": "/remote.php/dav/calendars/user/inbox-0082c9/",
+    "list_name": "Inbox",
+    "pending": false,
+    "origin": "phone",
+    "uid": "c7e24b18-0a6d-4f53-b9e8-1d3c5f7a9b20",
+    "summary": "Review flashcards",
+    "status": "needs-action",
+    "priority": 9,
+    "due": {
+      "kind": "floating",
+      "at": "2026-10-16T12:30:00"
+    },
+    "rrule": "FREQ=DAILY",
+    "created": "2026-09-20T07:00:00Z",
+    "modified": "2026-10-15T12:31:44Z"
+  },
+  {
+    "id": "e94b",
+    "href": "/remote.php/dav/calendars/user/inbox-0082c9/e94b6d30-5c1f-4a87-8e2d-9f0b7c4a1356.ics",
+    "list": "/remote.php/dav/calendars/user/inbox-0082c9/",
+    "list_name": "Inbox",
+    "pending": false,
+    "origin": "phone",
+    "uid": "e94b6d30-5c1f-4a87-8e2d-9f0b7c4a1356",
+    "summary": "Book the room for the review",
+    "description": "Two hours, with a projector.",
+    "status": "needs-action",
+    "priority": 5,
+    "due": {
+      "kind": "utc",
+      "at": "2026-10-16T16:00:00Z"
+    },
+    "created": "2026-10-12T15:42:11Z",
+    "modified": "2026-10-12T15:42:11Z"
+  }
+]

@@ -576,9 +576,6 @@ impl Editor {
         if let Some(repo) = &t.kept_off {
             items.push(crate::row::publish_item(repo, &t.href, &tx));
         }
-        if let Some(session) = model::meeting_of(t, crate::steno::here()) {
-            items.push(crate::row::meeting_item(session, &tx));
-        }
         if !items.is_empty() {
             items.push(ui::separator());
         }
