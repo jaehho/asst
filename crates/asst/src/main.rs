@@ -547,8 +547,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if let Some(d) = &t.task.due {
                 row("due", fmt::due_label(d, now));
             }
-            if let Some(r) = &t.task.rrule {
-                row("repeats", r.clone());
+            if let Some(r) = out::repeats(&t.task, zone) {
+                row("repeats", r);
             }
             if t.task.priority > 0 {
                 row("priority", format!("p{}", priority_level(t.task.priority)));

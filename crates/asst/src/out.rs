@@ -6,7 +6,7 @@ use asst_core::api::{LinkView, TaskView};
 use asst_core::fmt;
 use asst_core::github::{FollowRename, short};
 use asst_core::store::LogRow;
-use asst_core::task::priority_level;
+use asst_core::task::{Task, priority_level};
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
 
@@ -73,6 +73,12 @@ impl Style {
     pub fn is_terminal(&self) -> bool {
         self.color
     }
+}
+
+/// How `asst show` says a task repeats.
+pub fn repeats(task: &Task, zone: Tz) -> Option<String> {
+    let rule = task.rrule.as_deref()?;
+    Some(fmt::repeat_label(rule, task.due.as_ref(), zone))
 }
 
 /// `a1b2  !! Call the bank  tomorrow 5pm ↻ ⏰  #Errands`
@@ -408,6 +414,25 @@ mod tests {
             note: state.map(|_| note.to_string()),
             ..LinkView::default()
         }
+    }
+
+    #[test]
+    fn a_repeat_reads_as_words_with_the_day_it_ends() {
+        let task = |due: &str, rule: &str| {
+            Task::from_ical(&asst_core::ical::Ical::parse(&format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:d\r\nSUMMARY:Water plants\r\n\
+{due}{rule}END:VTODO\r\nEND:VCALENDAR\r\n"
+            )))
+            .unwrap()
+        };
+        let due = "DUE;TZID=America/New_York:20260914T203000\r\n";
+        let rule = "RRULE:FREQ=DAILY;UNTIL=20260921T035959Z\r\n";
+        let lisbon: Tz = "Europe/Lisbon".parse().unwrap();
+        assert_eq!(
+            repeats(&task(due, rule), lisbon).as_deref(),
+            Some("daily until Sep 20 2026")
+        );
+        assert_eq!(repeats(&task(due, ""), lisbon), None);
     }
 
     #[test]
