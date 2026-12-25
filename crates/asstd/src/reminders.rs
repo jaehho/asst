@@ -164,7 +164,13 @@ pub async fn run(daemon: Arc<Daemon>, conn: zbus::Connection) {
         }
     };
     let shown: Shown = Arc::default();
-    tokio::spawn(buttons(daemon.clone(), proxy.clone(), shown.clone()));
+    tokio::join!(
+        buttons(daemon.clone(), proxy.clone(), shown.clone()),
+        ring_each_when_due(&daemon, &proxy, &shown),
+    );
+}
+
+async fn ring_each_when_due(daemon: &Daemon, proxy: &NotificationsProxy<'_>, shown: &Shown) {
     let _ = daemon
         .store()
         .prune_fired(Utc::now() - chrono::Duration::days(30));
@@ -172,12 +178,10 @@ pub async fn run(daemon: Arc<Daemon>, conn: zbus::Connection) {
     let mut outage = Outage::default();
     loop {
         let now = Utc::now();
-        let (due, next) = collect(&daemon, now);
-        let notify = |what: What, replaces| {
-            let (proxy, daemon) = (&proxy, &daemon);
-            async move { show(proxy, daemon, &what, replaces).await }
-        };
-        ring(&daemon, due, &shown, &mut outage, started, notify).await;
+        let (due, next) = collect(daemon, now);
+        let notify =
+            |what: What, replaces| async move { show(proxy, daemon, &what, replaces).await };
+        ring(daemon, due, shown, &mut outage, started, notify).await;
         let wait = next
             .and_then(|n| (n - Utc::now()).to_std().ok())
             .unwrap_or(Duration::from_secs(60))
