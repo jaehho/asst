@@ -512,6 +512,9 @@ enum Refocus {
     Row,
     /// The title of the task open in place.
     Editor,
+    /// The column and none of its rows: the open task's card went away without
+    /// him, and the letters he was typing are for no other task (#88).
+    Column,
 }
 
 /// The last build of the view, in the terms animations compare against.
@@ -565,6 +568,9 @@ pub struct Window {
     prefs: Prefs,
     zone: Tz,
     cursor: Option<String>,
+    /// With no cursor: how many rows stand before the place it had, where `j`
+    /// and `k` go on from.
+    gap: Option<usize>,
     /// The task open in place.
     editing: Option<String>,
     /// Grow the editor into its card once the next rebuild has placed it.
@@ -1276,6 +1282,7 @@ impl Component for Window {
             prefs,
             zone: pickers::zone(),
             cursor: None,
+            gap: None,
             editing: None,
             expand: false,
             folding: None,
@@ -1447,6 +1454,7 @@ impl Component for Window {
                         let _ = w.add_card.save_draft();
                     }
                     self.cursor = None;
+                    self.gap = None;
                     if self.select_mode {
                         self.select_mode = false;
                         self.selected.clear();
@@ -3818,8 +3826,14 @@ impl Window {
             }
         };
         match key {
-            Key::Down if count > 0 => move_to(index.map_or(0, |i| (i + 1).min(count - 1)), self),
-            Key::Up if count > 0 => move_to(index.map_or(0, |i| i.saturating_sub(1)), self),
+            Key::Down if count > 0 => {
+                let next = index.map_or(self.gap.unwrap_or(0), |i| i + 1);
+                move_to(next.min(count - 1), self);
+            }
+            Key::Up if count > 0 => {
+                let from = index.or(self.gap).unwrap_or(0).min(count);
+                move_to(from.saturating_sub(1), self);
+            }
             Key::First if count > 0 => move_to(0, self),
             Key::Last if count > 0 => move_to(count - 1, self),
             Key::Down | Key::Up | Key::First | Key::Last => {}
@@ -4113,7 +4127,13 @@ impl Window {
                 || day.blocks.iter().any(|b| b.task.href == href)
                 || day.tray.iter().chain(&day.no_date).any(|t| t.href == href);
             if !here && !typing {
+                let chosen = self.cursor.take().filter(|c| *c != href);
                 self.close_editor(w, sender);
+                if chosen.is_some() {
+                    self.cursor = chosen;
+                } else {
+                    self.refocus = Refocus::Column;
+                }
             }
         }
 
@@ -4339,8 +4359,10 @@ impl Window {
             let on_no_date = focus
                 .as_ref()
                 .is_some_and(|f| f.widget_name() == plan::NO_DATE_TOGGLE);
-            let kept =
-                focus.filter(|f| f.is_ancestor(&w.editor.root) || f.is_ancestor(&w.add_card.root));
+            let kept = focus.filter(|f| {
+                (f.is_ancestor(&w.editor.root) && self.refocus != Refocus::Column)
+                    || f.is_ancestor(&w.add_card.root)
+            });
 
             // What changed since this view was last built moves; another
             // view, or the first with data, just fades in.
@@ -4430,12 +4452,21 @@ impl Window {
             }
             // A row that leaves under the cursor (checked off, moved to
             // another day) hands it to the one after, so a run of `x` or
-            // `m` goes down the list instead of stopping for a `j`.
+            // `m` goes down the list instead of stopping for a `j`. After an
+            // open card that went away by itself, only `j` or `k` goes on.
             if let Some(c) = &self.cursor {
+                self.gap = None;
                 let old: Vec<&str> = w.rows.iter().map(|(h, _)| h.as_str()).collect();
                 let new: Vec<&str> = built.rows.iter().map(|(h, _)| h.as_str()).collect();
                 if !new.contains(&c.as_str()) {
-                    self.cursor = model::cursor_after_leaving(&old, c, &new).map(str::to_string);
+                    if self.refocus == Refocus::Column {
+                        self.gap = model::gap_after_leaving(&old, c, &new)
+                            .filter(|_| self.built.nav.as_ref() == Some(&view));
+                        self.cursor = None;
+                    } else {
+                        self.cursor =
+                            model::cursor_after_leaving(&old, c, &new).map(str::to_string);
+                    }
                 }
             }
             w.rows = built.rows;
@@ -4481,6 +4512,8 @@ impl Window {
                     }
                 }
                 ui::lead_focus_to(&f, w.clamp.upcast_ref());
+            } else if refocus == Refocus::Column && had_focus && self.cursor.is_none() {
+                w.scroller.grab_focus();
             }
         }
 
