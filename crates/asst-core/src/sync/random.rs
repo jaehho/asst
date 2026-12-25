@@ -47,6 +47,57 @@ impl Want {
     }
 }
 
+/// What happened to a task since both sides last had the same.
+#[derive(Default)]
+struct Since {
+    /// The titles that nobody replaced after seeing them, and whether the
+    /// phone wrote them. Any of them may be the one that stays.
+    titles: Vec<(bool, String)>,
+    /// The last title he gave it here.
+    his: Option<String>,
+    /// That title was sent and no answer came. When the phone then replaces
+    /// it, nothing here can tell that from a phone that never saw it.
+    unanswered: bool,
+    deleted: bool,
+    /// The phone moved it, or both sides did at once and left it in two lists.
+    /// A move on the phone ends an edit made here at the same time.
+    phone_moved: bool,
+}
+
+impl Since {
+    fn of(phone: bool, title: &str) -> Since {
+        Since {
+            titles: vec![(phone, title.into())],
+            ..Since::default()
+        }
+    }
+
+    /// He writes a title here while `shown` is the one he sees.
+    fn title_here(&mut self, shown: &str, title: &str) {
+        self.titles.retain(|(phone, t)| *phone && t != shown);
+        self.titles.push((false, title.into()));
+        self.his = Some(title.into());
+        self.unanswered = false;
+    }
+
+    fn title_on_the_phone(&mut self, shown: &str, title: &str) {
+        let unanswered = self.unanswered;
+        self.titles
+            .retain(|(phone, t)| !*phone && (t != shown || unanswered));
+        self.titles.push((true, title.into()));
+    }
+
+    /// A file with this title was sent, and no answer came.
+    fn no_answer(&mut self, title: &str) {
+        if self.his.as_deref() == Some(title) {
+            self.unanswered = true;
+            if self.titles.iter().all(|(phone, _)| *phone) {
+                self.titles.push((false, title.into()));
+            }
+        }
+    }
+}
+
 /// By list and UID: a task is in a list once.
 type Tasks = BTreeMap<(String, String), Want>;
 
@@ -60,6 +111,7 @@ struct World {
     made: Mutex<Vec<String>>,
     /// What every task should be, by UID.
     model: Mutex<BTreeMap<String, Want>>,
+    since: Mutex<BTreeMap<String, Since>>,
     /// While set, requests fail and things happen during them.
     chaos: AtomicBool,
     /// The phone also deletes tasks and moves them. That ends an edit made
@@ -86,6 +138,7 @@ impl World {
             count: Mutex::default(),
             made: Mutex::default(),
             model: Mutex::default(),
+            since: Mutex::default(),
             chaos: AtomicBool::new(false),
             phone_removes,
             log: Mutex::default(),
@@ -138,6 +191,17 @@ impl World {
             .lock()
             .unwrap()
             .insert(row.task.uid.clone(), want);
+        let since = Since::of(false, &row.task.summary);
+        self.since
+            .lock()
+            .unwrap()
+            .insert(row.task.uid.clone(), since);
+    }
+
+    fn note(&self, uid: &str, note: impl FnOnce(&mut Since)) {
+        if let Some(since) = self.since.lock().unwrap().get_mut(uid) {
+            note(since);
+        }
     }
 
     fn change(&self, uid: &str, change: impl FnOnce(&mut Want)) {
@@ -155,7 +219,7 @@ impl World {
             .flat_map(|(list, _)| s.list_tasks(list).unwrap())
             .collect();
         shown.sort_by_key(|r| (self.made(&r.task.uid), r.list.clone()));
-        let what = self.roll(10);
+        let what = self.roll(12);
         if what < 3 || shown.is_empty() {
             let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
             let mut edits = vec![
@@ -198,11 +262,18 @@ impl World {
             7 => {
                 s.delete(href).unwrap();
                 self.model.lock().unwrap().remove(uid);
+                self.note(uid, |since| since.deleted = true);
             }
             8 | 9 => {
                 let to = LISTS.iter().find(|(list, _)| *list != row.list).unwrap();
                 s.move_to(href, to.1).unwrap();
                 self.change(uid, |w| w.list = to.0.into());
+            }
+            10 | 11 => {
+                let title = format!("here {}", self.next());
+                self.say(format!("  title {title}"));
+                s.edit(href, &[Edit::Summary(title.clone())], now).unwrap();
+                self.note(uid, |since| since.title_here(&row.task.summary, &title));
             }
             _ => {}
         }
@@ -220,6 +291,7 @@ impl World {
             0 if self.phone_removes => {
                 self.say(format!("phone deletes {href}"));
                 self.server.remove_external(href);
+                self.note(&old.uid, |since| since.deleted = true);
             }
             1 | 2 if self.phone_removes => {
                 let (from, name) = href.rsplit_once('/').unwrap();
@@ -237,6 +309,7 @@ impl World {
                     self.say(format!("phone moves {href} to {to}"));
                     self.server.remove_external(href);
                     self.server.put_external(&to, data);
+                    self.note(&old.uid, |since| since.phone_moved = true);
                 }
             }
             3 => {
@@ -255,7 +328,9 @@ impl World {
                 let line = |title: &str| format!("SUMMARY:{title}\r\n");
                 let data = data.replace(&line(&old.summary), &line(&title));
                 self.server.put_external(href, &data);
-                self.change(&old.uid, |w| w.title = title);
+                self.note(&old.uid, |since| {
+                    since.title_on_the_phone(&old.summary, &title);
+                });
             }
         }
     }
@@ -317,10 +392,30 @@ impl World {
             let t = task(&data);
             there.insert((list.into(), t.uid.clone()), Want::of(list, &t));
         }
+        // What a task is called here, as long as that is one of the titles
+        // it may have.
+        let mut titles = BTreeMap::new();
+        for (uid, since) in self.since.lock().unwrap().iter() {
+            if since.deleted {
+                continue;
+            }
+            let Some((_, shown)) = here.iter().find(|((_, u), _)| u == uid) else {
+                return Err(format!("nobody deleted {uid}, and it is gone"));
+            };
+            let right = since.titles.iter().any(|(_, t)| *t == shown.title);
+            if !right && !since.phone_moved {
+                return Err(format!("{uid} {shown:?}, not one of {:?}", since.titles));
+            }
+            titles.insert(uid.clone(), shown.title.clone());
+        }
         let model = self.model.lock().unwrap();
         let right = model
             .iter()
-            .map(|(uid, w)| ((w.list.clone(), uid.clone()), w.clone()))
+            .map(|(uid, w)| {
+                let title = titles.get(uid).unwrap_or(&w.title).clone();
+                let want = Want { title, ..w.clone() };
+                ((w.list.clone(), uid.clone()), want)
+            })
             .collect();
         let differ = |name: &str, a: &Tasks, b: &Tasks| {
             let key = a.keys().chain(b.keys()).find(|k| a.get(k) != b.get(k));
@@ -333,6 +428,29 @@ impl World {
             true => Ok(()),
             false => differ("here and as it should be", &here, &right),
         }
+    }
+
+    /// Both sides have the same and have seen it.
+    fn settled(&self) {
+        let store = self.store.lock().unwrap();
+        let rows = LISTS.iter().flat_map(|(l, _)| store.list_tasks(l).unwrap());
+        let mut since = BTreeMap::new();
+        for row in rows {
+            let twice = since.contains_key(&row.task.uid);
+            let mut of = Since::of(true, &row.task.summary);
+            of.phone_moved = twice;
+            since.insert(row.task.uid, of);
+        }
+        *self.since.lock().unwrap() = since;
+    }
+
+    /// A file was sent; note it when nobody knows whether it arrived.
+    fn sent<T>(&self, ics: &str, answer: Result<T, RemoteError>) -> Result<T, RemoteError> {
+        if let Err(RemoteError::Network(_) | RemoteError::Status(502 | 503)) = answer {
+            let sent = task(ics);
+            self.note(&sent.uid, |since| since.no_answer(&sent.summary));
+        }
+        answer
     }
 }
 
@@ -360,8 +478,8 @@ impl Remote for World {
     }
     async fn create(&self, href: &str, ics: &str) -> Result<Option<String>, RemoteError> {
         let request = format!("PUT new {href}");
-        self.ask(request, async { self.server.create(href, ics).await })
-            .await
+        let answer = async { self.server.create(href, ics).await };
+        self.sent(ics, self.ask(request, answer).await)
     }
     async fn update(
         &self,
@@ -370,8 +488,8 @@ impl Remote for World {
         etag: &str,
     ) -> Result<Option<String>, RemoteError> {
         let request = format!("PUT {href}");
-        self.ask(request, async { self.server.update(href, ics, etag).await })
-            .await
+        let answer = async { self.server.update(href, ics, etag).await };
+        self.sent(ics, self.ask(request, answer).await)
     }
     async fn delete(&self, href: &str, etag: &str) -> Result<(), RemoteError> {
         let request = format!("DELETE {href}");
@@ -405,6 +523,7 @@ async fn run(w: &World) -> Result<(), String> {
             return Err(format!("never settles: {last:?}"));
         }
         w.check()?;
+        w.settled();
     }
     Ok(())
 }
