@@ -228,7 +228,14 @@ async fn push_one<R: Remote>(
                 }
                 // Deleted on the server while edited here: the delete wins.
                 Err(RemoteError::NotFound) if p.op == Op::Update => lock(store).forget(&p.href)?,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    // A list takes a UID once. When another client moved the
+                    // task here too, the pull finds that file or has already.
+                    let refused = p.op == Op::Create && matches!(e, RemoteError::Status(_));
+                    if !(refused && lock(store).join_twin(p, Utc::now())?) {
+                        return Err(e.into());
+                    }
+                }
             }
         }
     }
@@ -488,6 +495,11 @@ pub(crate) mod fake {
                 .objects
                 .get(href)
                 .map(|(_, d)| d.clone())
+        }
+
+        pub fn etag(&self, href: &str) -> String {
+            let lists = self.lists.lock().unwrap();
+            lists[&Server::list_of(href)].objects[href].0.clone()
         }
 
         /// Every file of every list: its href and what is in it.
@@ -1088,6 +1100,39 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         server.remove_external("/cal/inbox/A.ics");
         settle(&store, &server).await;
         assert!(only_a(&store, &server).0.starts_with(WORK));
+    }
+
+    #[tokio::test]
+    async fn a_task_both_sides_moved_to_one_list_is_there_once() {
+        // The phone keeps the file's name, or gives it one of its own.
+        for name in ["/cal/work/A.ics", "/cal/work/phone.ics"] {
+            for known in [false, true] {
+                let (store, server) = two_lists().await;
+                server.put_external(name, &phone_task("A", "Renamed on the phone"));
+                if known {
+                    // Its new place was read before its old one was gone.
+                    let data = server.data(name).unwrap();
+                    let etag = server.etag(name);
+                    let mut s = store.lock().unwrap();
+                    s.put_server(WORK, name, &etag, &data, Utc::now()).unwrap();
+                }
+                server.remove_external("/cal/inbox/A.ics");
+                {
+                    let mut s = store.lock().unwrap();
+                    let moved = s.move_to("/cal/inbox/A.ics", "Work").unwrap();
+                    s.edit(&moved.href, &[Edit::Priority(1)], Utc::now())
+                        .unwrap();
+                    s.snooze(&moved.href, Utc::now()).unwrap();
+                }
+                sync(&store, &server).await.unwrap();
+                settle(&store, &server).await;
+                let (href, task) = only_a(&store, &server);
+                assert_eq!(href, name);
+                assert_eq!(task.summary, "Renamed on the phone");
+                assert_eq!(task.priority, 1);
+                assert_eq!(store.lock().unwrap().snoozed().unwrap()[0].0, name);
+            }
+        }
     }
 
     #[tokio::test]

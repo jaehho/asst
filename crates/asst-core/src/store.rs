@@ -620,8 +620,9 @@ impl Store {
     /// response was lost). A row waiting to be deleted stays so, unless the
     /// resource is another task by now; when that delete is half of a move,
     /// the row it moved to takes this copy as well. A new task of ours that
-    /// wanted the same file name gets another. Returns false when it is not a
-    /// task.
+    /// wanted the same file name gets another, and an unsent row of this very
+    /// task in this list, which another client moved here too, becomes part of
+    /// this one. Returns false when it is not a task.
     pub fn put_server(
         &mut self,
         list: &str,
@@ -653,14 +654,24 @@ impl Store {
             "href = ?1 AND (uid = ?2 OR (deleted = 0 AND etag IS NOT NULL))",
             [href, &server_task.uid],
         )?;
-        let (edits, ics, task) = self.rebased(&ical, existing.as_ref(), now)?;
-        let moved_to = self.waiting(
-            "uid = ?2 AND deleted = 0 AND etag IS NULL
-             AND EXISTS (SELECT 1 FROM tasks WHERE href = ?1 AND uid = ?2 AND deleted = 1)",
-            [href, &server_task.uid],
+        // One row at most waits for this task's first upload elsewhere: the
+        // one it was moved to from here, or one moved to this list.
+        let deleted = "EXISTS (SELECT 1 FROM tasks WHERE href = ?1 AND uid = ?2 AND deleted = 1)";
+        let unsent = "uid = ?2 AND href != ?1 AND deleted = 0 AND etag IS NULL";
+        let moved_to =
+            self.waiting(&format!("{unsent} AND {deleted}"), [href, &server_task.uid])?;
+        let twin = self.waiting(
+            &format!("{unsent} AND list = ?3 AND NOT {deleted}"),
+            [href, &server_task.uid, list],
         )?;
+        let absorbed = twin.as_ref().map(|t| t.href.clone());
+        let here: Vec<Waiting> = existing.into_iter().chain(twin).collect();
+        let (edits, ics, task) = self.rebased(&ical, &here, now)?;
         let moved = moved_to
-            .map(|to| Ok::<_, StoreError>((self.rebased(&ical, Some(&to), now)?, to.href)))
+            .map(|to| {
+                let there = std::slice::from_ref(&to);
+                Ok::<_, StoreError>((self.rebased(&ical, there, now)?, to.href))
+            })
             .transpose()?;
         let tx = self.conn.transaction()?;
         if let Some(other) = new_name {
@@ -668,6 +679,15 @@ impl Store {
                 tx.execute(
                     &format!("UPDATE {table} SET href = ?2 WHERE href = ?1"),
                     [href, &other],
+                )?;
+            }
+        }
+        if let Some(twin) = absorbed {
+            tx.execute("DELETE FROM tasks WHERE href = ?1", [&twin])?;
+            for table in ["fired", "snoozed"] {
+                tx.execute(
+                    &format!("UPDATE OR REPLACE {table} SET href = ?2 WHERE href = ?1"),
+                    [&twin, href],
                 )?;
             }
         }
@@ -691,8 +711,26 @@ impl Store {
         Ok(true)
     }
 
+    /// Whether the server's copy of this unsent task is here already, in
+    /// another row of its list; if so, it takes the unsent one's edits.
+    pub fn join_twin(&mut self, p: &Pending, now: DateTime<Utc>) -> Result<bool> {
+        let twin: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT href, etag, base FROM tasks
+                 WHERE uid = ?1 AND list = ?2 AND deleted = 0 AND etag IS NOT NULL",
+                [&p.uid, &p.list],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match twin {
+            Some((href, etag, base)) => self.put_server(&p.list, &href, &etag, &base, now),
+            None => Ok(false),
+        }
+    }
+
     /// The edits waiting in the first row that fits.
-    fn waiting(&self, fits: &str, params: [&str; 2]) -> Result<Option<Waiting>> {
+    fn waiting(&self, fits: &str, params: impl rusqlite::Params) -> Result<Option<Waiting>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT href, base, edits FROM tasks WHERE {fits} ORDER BY rowid LIMIT 1"
         ))?;
@@ -712,7 +750,7 @@ impl Store {
     fn rebased(
         &self,
         ical: &Ical,
-        waiting: Option<&Waiting>,
+        waiting: &[Waiting],
         now: DateTime<Utc>,
     ) -> Result<(String, String, Task)> {
         let parsed = |ical: &Ical| {
@@ -720,7 +758,7 @@ impl Store {
         };
         let server = parsed(ical)?;
         let mut edits = Vec::new();
-        if let Some(w) = waiting {
+        for w in waiting {
             let shown = already_shown(&w.base, &w.edits, &server, now, self.zone);
             edits.extend_from_slice(&w.edits[shown..]);
         }
@@ -1159,7 +1197,7 @@ impl Store {
     fn unsent(&self, list: &str, ical: &Ical) -> Result<Unsent> {
         let task = Task::from_ical(ical).ok_or_else(|| StoreError::Corrupt("not a task".into()))?;
         Ok(Unsent {
-            href: free_name(list, &task.uid, |name| self.name_taken(name, &task.uid))?,
+            href: free_name(list, &task.uid, |name| self.has_row(name))?,
             list: list.to_string(),
             task,
             base: ical.to_string(),
@@ -1176,27 +1214,15 @@ impl Store {
         Ok(stmt.exists([list])?)
     }
 
+    /// Whether a file name is taken, by a deleted task too: its row keeps the
+    /// name until the server knows, and is not revived for a task that comes
+    /// back, since its delete may be on the way already and would take the
+    /// revived task along.
     fn has_row(&self, href: &str) -> Result<bool> {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT 1 FROM tasks WHERE href = ?1")?;
         Ok(stmt.exists([href])?)
-    }
-
-    /// Whether a new file for the task `uid` needs another name than `href`.
-    /// The row of a deleted task keeps its name until the server knows, and
-    /// is not revived for a task that comes back: its delete may be on the
-    /// way already, and would take the revived task along.
-    fn name_taken(&self, href: &str, uid: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT 1 FROM tasks WHERE href = ?1 AND (deleted = 1 OR uid != ?2)",
-                [href, uid],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
     }
 
     /// Mark a task as deleted; its row goes once the server knows. That
