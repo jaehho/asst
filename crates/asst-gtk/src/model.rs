@@ -1891,6 +1891,8 @@ pub struct Repeat {
     pub interval: u32,
     pub days: Vec<Weekday>,
     pub end: End,
+    /// The parts it has no place for but keeps, as the rule writes them.
+    pub rest: Vec<String>,
 }
 
 pub const REPEAT_PRESETS: [(&str, &str); 6] = [
@@ -1919,6 +1921,7 @@ impl Default for Repeat {
             interval: 1,
             days: Vec::new(),
             end: End::Never,
+            rest: Vec::new(),
         }
     }
 }
@@ -1952,7 +1955,7 @@ impl Repeat {
                 }
                 "COUNT" => r.end = End::Count(v.parse().ok()?),
                 "UNTIL" => r.end = End::Until(asst_core::recur::until_day(v, due, zone)?),
-                "WKST" => {}
+                "WKST" => r.rest.push(part.to_string()),
                 _ => return None,
             }
         }
@@ -1982,6 +1985,7 @@ impl Repeat {
             End::Count(n) => parts.push(format!("COUNT={n}")),
             End::Until(d) => parts.push(format!("UNTIL={}", d.format("%Y%m%d"))),
         }
+        parts.extend(self.rest.iter().cloned());
         parts.join(";")
     }
 }
@@ -2607,6 +2611,17 @@ mod tests {
         assert_eq!(written, "FREQ=DAILY;UNTIL=20270101T045959Z");
         assert_eq!(parse(&written), Some(until));
         assert!(parse("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=-1").is_none());
+
+        // The page has no place for the day a week starts on, which says
+        // which Sundays every second week means (#89).
+        let sundays = "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU;WKST=SU";
+        let mut r = parse(sundays).unwrap();
+        assert_eq!(r.to_rule(), sundays);
+        r.end = End::Count(4);
+        r.interval = 3;
+        let edited = "FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,SU;COUNT=4;WKST=SU";
+        assert_eq!(r.to_rule(), edited);
+        assert_eq!(parse(edited), Some(r));
     }
 
     #[test]

@@ -211,6 +211,9 @@ fn set_option(parts: &(gtk::Label, gtk::Image, gtk::Button), value: Option<Strin
 
 type Changed = Rc<dyn Fn(Schedule)>;
 type Redraw = Rc<dyn Fn()>;
+/// What the date picker read from its field: a date, and a repeat if the text
+/// has one.
+type Typed = (When, Option<String>);
 
 /// The date picker: suggestions, a typed date, three weeks to click,
 /// a full calendar, and rows for the time and the repeat.
@@ -334,7 +337,27 @@ pub fn date_popover(
     }
 
     // Suggestions, or what the typed text says.
-    let typed: Rc<RefCell<Option<Schedule>>> = Rc::default();
+    let typed: Rc<RefCell<Option<Typed>>> = Rc::default();
+    // Another step in the picker, such as a repeat, can come between typing
+    // a date and taking it, so the rest of the schedule is read only now.
+    let take_typed: Rc<dyn Fn()> = {
+        let typed = typed.clone();
+        let state = state.clone();
+        let on_change = on_change.clone();
+        let popover = popover.clone();
+        Rc::new(move || {
+            let Some((due, rrule)) = typed.borrow().clone() else {
+                return;
+            };
+            let mut s = state.borrow().with_due(Some(due), zone);
+            if rrule.is_some() {
+                s.rrule = rrule;
+            }
+            *state.borrow_mut() = s.clone();
+            on_change(s);
+            popover.popdown();
+        })
+    };
     let fill_defaults: Rc<dyn Fn()> = {
         let chips = chips.clone();
         let pick_day = pick_day.clone();
@@ -374,9 +397,7 @@ pub fn date_popover(
         let chips = chips.clone();
         let typed = typed.clone();
         let fill_defaults = fill_defaults.clone();
-        let state = state.clone();
-        let on_change = on_change.clone();
-        let popover = popover.clone();
+        let take_typed = take_typed.clone();
         move |e: &gtk::SearchEntry| {
             let text = e.text().trim().to_string();
             if text.is_empty() {
@@ -391,10 +412,6 @@ pub fn date_popover(
                 chips.append(&ui::label("Not a date I know", &["dim-label", "caption"]));
                 return;
             };
-            let mut s = state.borrow().with_due(Some(due.clone()), zone);
-            if p.rrule.is_some() {
-                s.rrule = p.rrule.clone();
-            }
             let mut text = capitalize(&fmt::due_label(&due, now));
             if let Some(r) = &p.rrule {
                 text = format!(
@@ -402,35 +419,18 @@ pub fn date_popover(
                     glib::markup_escape_text(&fmt::repeat_label(r, Some(&due), zone))
                 );
             }
-            *typed.borrow_mut() = Some(s.clone());
-            let (state, on_change, popover) = (state.clone(), on_change.clone(), popover.clone());
-            chips.append(&suggestion(
-                day_icon(due.local_date(zone), today),
-                &text,
-                move || {
-                    *state.borrow_mut() = s.clone();
-                    on_change(s.clone());
-                    popover.popdown();
-                },
-            ));
+            let icon = day_icon(due.local_date(zone), today);
+            *typed.borrow_mut() = Some((due, p.rrule));
+            let take_typed = take_typed.clone();
+            chips.append(&suggestion(icon, &text, move || take_typed()));
         }
     };
     search.connect_search_changed(read.clone());
-    {
-        let typed = typed.clone();
-        let state = state.clone();
-        let on_change = on_change.clone();
-        let popover = popover.clone();
-        // As in the list picker, Enter can come before `search-changed`.
-        search.connect_activate(move |e| {
-            read(e);
-            if let Some(s) = typed.borrow().clone() {
-                *state.borrow_mut() = s.clone();
-                on_change(s);
-                popover.popdown();
-            }
-        });
-    }
+    // As in the list picker, Enter can come before `search-changed`.
+    search.connect_activate(move |e| {
+        read(e);
+        take_typed();
+    });
     close_on_stop_search(&search, &popover);
 
     stack.add_named(&main, Some("main"));
