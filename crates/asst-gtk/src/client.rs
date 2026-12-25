@@ -2,8 +2,8 @@
 //! the GTK thread as command outputs.
 
 use asst_core::api::{
-    AddSpec, Added, AsstProxy, BlockRange, BlockView, Change, EventView, LinkView, ListChange,
-    ListSpec, ListView, Settings, SettingsChange, StatusView, TaskView, TrackIngested,
+    self, AddSpec, Added, AsstProxy, BlockRange, BlockView, Change, EventView, LinkView,
+    ListChange, ListSpec, ListView, Settings, SettingsChange, StatusView, TaskView, TrackIngested,
 };
 use asst_core::store::Query;
 
@@ -11,20 +11,32 @@ use crate::model::LinkEdit;
 use futures_util::FutureExt;
 use futures_util::future::maybe_done;
 use serde::de::DeserializeOwned;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{OnceCell, RwLock, SetOnce};
 
-/// asstd works on the calls it has side by side, so of two sent together
-/// either can land last. A change to a task waits here for the answers to
-/// those before it. Completes and deletes, each of its own task, wait for
-/// the others but not for one another.
+/// asstd takes the changes sent to it in order (#90), but one made here can be
+/// several calls, the next depending on the last one's answer. A change to a
+/// task waits here for the answers to those before it. Completes and deletes,
+/// each of its own task, wait for the others but not for one another.
 static TURN: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Arc::default);
+
+/// Lists being made for a task, each held until the task is in it. Beside the
+/// line, since asstd asks the server for the list, which can take half a
+/// minute.
+static MAKING: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Arc::default);
 
 /// Set once quitting has waited long enough. A change whose turn comes after
 /// that is sent and not waited for.
 static LEAVING: SetOnce<()> = SetOnce::const_new();
 
+/// Whether a read may start asstd. The window's first does, and Try Again's;
+/// after that the window follows asstd, and systemd starts it.
+static READS_START: AtomicBool = AtomicBool::new(true);
+
 static PROXY: OnceCell<AsstProxy<'static>> = OnceCell::const_new();
+
+pub use asst_core::api::describe;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -39,18 +51,22 @@ pub async fn proxy() -> Result<AsstProxy<'static>> {
         .map_err(|e| describe(&e))
 }
 
-/// A D-Bus error as a sentence: the daemon's own message when it sent one.
-pub fn describe(e: &zbus::Error) -> String {
-    match e {
-        zbus::Error::FDO(fdo) if matches!(**fdo, zbus::fdo::Error::ServiceUnknown(_)) => {
-            "asstd is not running (systemctl --user start asstd)".into()
-        }
-        other => asst_core::api::reply_text(other).unwrap_or_else(|| other.to_string()),
-    }
-}
-
 fn json<T: DeserializeOwned>(r: zbus::Result<String>) -> Result<T> {
     read(&r.map_err(|e| describe(&e))?)
+}
+
+pub fn reads_start(start: bool) {
+    READS_START.store(start, Ordering::Relaxed);
+}
+
+/// Read something the window shows.
+async fn look<B, T>(method: &'static str, body: B) -> Result<T>
+where
+    B: serde::Serialize + zbus::DynamicType,
+    T: DeserializeOwned,
+{
+    let start = READS_START.load(Ordering::Relaxed);
+    json(api::ask(&proxy().await?, method, &body, start).await)
 }
 
 fn read<T: DeserializeOwned>(raw: &str) -> Result<T> {
@@ -124,15 +140,15 @@ pub fn leave() {
 }
 
 pub async fn status() -> Result<StatusView> {
-    json(proxy().await?.status().await)
+    look("Status", ()).await
 }
 
 pub async fn lists() -> Result<Vec<ListView>> {
-    json(proxy().await?.lists().await)
+    look("Lists", ()).await
 }
 
 pub async fn links() -> Result<Vec<LinkView>> {
-    json(proxy().await?.links().await)
+    look("Links", ()).await
 }
 
 /// Do what a list dialog's repo field asked of the list's tie: a sentence
@@ -162,29 +178,20 @@ pub async fn link_edit(list: &str, edit: &LinkEdit) -> Result<String> {
 }
 
 pub async fn tasks(q: &Query) -> Result<Vec<TaskView>> {
-    json(
-        proxy()
-            .await?
-            .tasks(&serde_json::to_string(q).expect("query serializes"))
-            .await,
-    )
+    look("Tasks", serde_json::to_string(q).expect("query serializes")).await
 }
 
 pub async fn blocks(range: BlockRange) -> Result<Vec<BlockView>> {
-    json(
-        proxy()
-            .await?
-            .blocks(&serde_json::to_string(&range).expect("range serializes"))
-            .await,
-    )
+    let range = serde_json::to_string(&range).expect("range serializes");
+    look("Blocks", range).await
 }
 
 pub async fn events(day: chrono::NaiveDate) -> Result<Vec<EventView>> {
-    json(proxy().await?.events(&day.to_string()).await)
+    look("Events", day.to_string()).await
 }
 
 pub async fn track_ingest(date: &str) -> Result<TrackIngested> {
-    json(proxy().await?.track_ingest(date).await)
+    look("TrackIngest", date).await
 }
 
 pub fn add(spec: &AddSpec) -> impl Future<Output = Result<Added>> + Send + use<> {
@@ -215,15 +222,22 @@ pub fn edit_moved(
             Ok(answer) => return read(&answer),
             Err(e) => e,
         };
-        let still_there = tokio::select! {
-            task = get(&href) => task.is_ok(),
-            _ = LEAVING.wait() => true,
+        let moved = tokio::select! {
+            moved = is_gone(&href) => moved?,
+            _ = LEAVING.wait() => false,
         };
-        if still_there {
+        if !moved {
             return Err(refused);
         }
         read(&send::<_, String>("Edit", (uid, raw)).await?)
     }
+}
+
+/// Whether asstd says it has no task at `href`. An asstd that ended over the
+/// edit says nothing, and is not started to be asked.
+async fn is_gone(href: &str) -> Result<bool> {
+    let task = api::ask(&proxy().await?, "Get", &href, false).await;
+    Ok(matches!(task, Err(zbus::Error::FDO(e)) if matches!(*e, zbus::fdo::Error::Failed(_))))
 }
 
 /// Several edits, up to the first that is refused.
@@ -288,11 +302,14 @@ pub fn delete(id: &str) -> impl Future<Output = Result<()>> + Send + use<> {
     }
 }
 
-/// The changes sent before this are all answered.
+/// The changes sent before this are all answered, and the tasks that lists were
+/// being made for are in them.
 pub fn settled() -> impl Future<Output = ()> + Send {
-    let turn = alone();
+    let (turn, made) = (alone(), in_line(MAKING.clone().write_owned()));
     async move {
-        turn.await;
+        // Given up at once: the moves into those lists need turns too.
+        drop(turn.await);
+        made.await;
     }
 }
 
@@ -324,6 +341,28 @@ pub async fn create_list(spec: &ListSpec) -> Result<ListView> {
             .create_list(&serde_json::to_string(spec).expect("spec serializes"))
             .await,
     )
+}
+
+/// Make a list and move the task at `href` into it. Only the move takes a turn;
+/// `settled` waits for both. The list, and how the move went.
+pub fn create_list_for(
+    spec: &ListSpec,
+    href: &str,
+) -> impl Future<Output = Result<(ListView, Result<TaskView>)>> + Send + use<> {
+    let making = in_line(MAKING.clone().read_owned());
+    let spec = serde_json::to_string(spec).expect("spec serializes");
+    let href = href.to_string();
+    async move {
+        let _making = making.await;
+        let list: ListView = read(&send::<_, String>("CreateList", spec).await?)?;
+        let into = raw(&Change {
+            list: Some(list.href.clone()),
+            ..Change::default()
+        });
+        let _turn = alone().await;
+        let moved = send::<_, String>("Edit", (href, into)).await;
+        Ok((list, moved.and_then(|t| read(&t))))
+    }
 }
 
 pub async fn update_list(href: &str, change: &ListChange) -> Result<ListView> {
@@ -364,7 +403,7 @@ pub fn delete_list(href: &str) -> impl Future<Output = Result<()>> + Send + use<
 }
 
 pub async fn settings() -> Result<Settings> {
-    json(proxy().await?.settings().await)
+    look("Settings", ()).await
 }
 
 pub async fn set_settings(change: &SettingsChange) -> Result<Settings> {

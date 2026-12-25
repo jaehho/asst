@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use asst_core::api::{
-    AddSpec, Added, Change, LinkState, LinkView, ListChange, ListSpec, ListView, PendingRename,
-    RestoredNotes, Settings, SettingsChange, StatusView, SyncState, TaskView, copy_source,
-    short_ids,
+    AddSpec, Added, Change, Fault, LinkState, LinkView, ListChange, ListSpec, ListView,
+    PendingRename, RestoredNotes, Settings, SettingsChange, StatusView, SyncState, TaskView,
+    copy_source, short_ids,
 };
 use asst_core::caldav::{self, Account, CalDav, RemoteError, RemoteList};
 use asst_core::config::{self, AccountConfig, Config};
@@ -219,6 +219,7 @@ impl Daemon {
             pending: store.pending().map(|p| p.len()).unwrap_or(0),
             zone: zone.name().to_string(),
             location: None,
+            fault: None,
         };
         let daemon = Daemon {
             store: Mutex::new(store),
@@ -367,6 +368,12 @@ impl Daemon {
             s.location = problem;
             self.emit(Event::Status(s.clone()));
         }
+    }
+
+    /// How the last run ended, when that was by a fault.
+    pub fn set_last_fault(&self, fault: Option<Fault>) {
+        let mut s = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        s.fault = fault;
     }
 
     pub fn status(&self) -> StatusView {

@@ -1127,8 +1127,9 @@ impl Editor {
         }
         // A task done elsewhere: GTK takes the keyboard from a button that
         // goes insensitive, and the next key would act on a task in the list.
+        // The menu's button stays on, and letters typed on it go nowhere.
         if in_card && focus().is_none() {
-            self.focus();
+            self.menu.grab_focus();
         }
     }
 

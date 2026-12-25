@@ -189,6 +189,31 @@ pub fn outside_popovers(focus: gtk::Widget) -> gtk::Widget {
     focus
 }
 
+/// Leave the cursor and the selection of `field` where they are when it gets
+/// the keyboard back. GTK selects all of a field that is given the focus, as
+/// one is when a dialog closes or a page returns, and the next letter would
+/// replace what was typed.
+pub fn keep_selection(field: &gtk::Entry) {
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_enter(|focus| {
+        let Some(field) = focus.widget().and_downcast::<gtk::Entry>() else {
+            return;
+        };
+        let (cursor, was) = (field.position(), field.selection_bounds());
+        // GTK selects after this handler, and a key waits longer than an idle
+        // of high priority.
+        glib::idle_add_local_full(glib::Priority::HIGH, move || {
+            let all = Some((0, i32::from(field.text_length())));
+            if was != all && field.selection_bounds() == all {
+                let other = was.map_or(cursor, |(a, b)| if a == cursor { b } else { a });
+                field.select_region(other, cursor);
+            }
+            glib::ControlFlow::Break
+        });
+    });
+    field.add_controller(focus);
+}
+
 /// Let Tab go on from `focus`, which has the keyboard and was moved into
 /// other parents under `top`. A parent remembers which child the focus is in,
 /// but GTK tells it so only when the focus changes, and a widget that is moved
