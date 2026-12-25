@@ -1065,17 +1065,21 @@ impl Daemon {
             .collect())
     }
 
-    /// A GitHub pass over `repo` ended: it worked, or this is why not.
+    /// A GitHub pass over `repo` ended: it worked, or this is why not. The
+    /// window is told when that changes, since it marks the list.
     pub fn gh_pass_done(&self, repo: &str, outcome: std::result::Result<(), String>) {
-        let mut state = self.gh_state.lock().expect("not poisoned");
-        let entry = state.entry(repo.to_string()).or_default();
-        match outcome {
-            Ok(()) => {
+        let error = outcome.err();
+        let was = {
+            let mut state = self.gh_state.lock().expect("not poisoned");
+            let entry = state.entry(repo.to_string()).or_default();
+            if error.is_none() {
                 entry.synced = Some(Utc::now());
-                entry.error = None;
                 entry.hold = None;
             }
-            Err(e) => entry.error = Some(e),
+            std::mem::replace(&mut entry.error, error.clone())
+        };
+        if was != error {
+            self.emit(Event::Changed);
         }
     }
 

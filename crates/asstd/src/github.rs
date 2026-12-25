@@ -2172,6 +2172,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_window_hears_of_a_refusal_and_of_its_end_once() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.pair_up("jaehho/demo", 7, "One");
+        rig.serve_issues("jaehho/demo", &[issue(7, "One", None, &[])]);
+        let one = Rig::all_but(&rig.daemon, "jaehho/demo", "").remove(0);
+        assert_eq!(rig.go().await, Round::Done);
+        rig.daemon.complete(&one).unwrap();
+        rig.fake
+            .reply("PATCH", "/repos/jaehho/demo/issues/7", Reply::status(403));
+        let heard = |rig: &mut Rig| {
+            let events = std::iter::from_fn(|| rig.events.try_recv().ok());
+            events.filter(|e| matches!(e, Event::Changed)).count()
+        };
+        heard(&mut rig);
+
+        assert_eq!(rig.go().await, Round::Done);
+        assert!(rig.link("jaehho/demo").error.is_some());
+        assert_eq!(heard(&mut rig), 1);
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(heard(&mut rig), 0, "the same refusal is no news");
+
+        rig.serve_issues("jaehho/demo", &[issue(7, "One", None, &[])]);
+        assert_eq!(rig.go().await, Round::Done);
+        assert!(rig.link("jaehho/demo").error.is_none());
+        assert_eq!(heard(&mut rig), 1);
+    }
+
+    #[tokio::test]
     async fn the_second_round_asks_by_id_with_the_etag_and_writes_nothing() {
         let mut rig = Rig::new(&["jaehho/a", "jaehho/b", "jaehho/c"]).await;
         for (i, repo) in ["jaehho/a", "jaehho/b", "jaehho/c"].iter().enumerate() {
