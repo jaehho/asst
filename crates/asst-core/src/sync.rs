@@ -991,6 +991,18 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
     }
 
     #[tokio::test]
+    async fn a_new_task_whose_file_name_is_taken_is_sent_under_another() {
+        let (store, server) = two_lists().await;
+        let new = add(&store, &[Edit::Summary("Mine".into())]);
+        server.put_external(&new.href, &phone_task("OTHER", "Not mine"));
+        settle(&store, &server).await;
+        assert_eq!(row(&store, &new.href).task.uid, "OTHER");
+        assert!(server.data(&new.href).unwrap().contains("Not mine"));
+        let mine = store.lock().unwrap().find(&new.task.uid).unwrap();
+        assert!(server.data(&mine.href).unwrap().contains("Mine"));
+    }
+
+    #[tokio::test]
     async fn a_move_is_taken_back_before_it_was_sent() {
         for on_the_server in [true, false] {
             let (store, server) = two_lists().await;

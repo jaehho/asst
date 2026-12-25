@@ -618,7 +618,8 @@ impl Store {
     /// Store the server's copy of a resource. Unsent edits are re-applied on
     /// top of it, but for those the server copy already shows (a write whose
     /// response was lost). A row waiting to be deleted stays so, unless the
-    /// resource is another task by now. Returns false when it is not a task.
+    /// resource is another task by now. A new task of ours that wanted the
+    /// same file name gets another. Returns false when it is not a task.
     pub fn put_server(
         &mut self,
         list: &str,
@@ -632,11 +633,25 @@ impl Store {
             self.forget(href)?;
             return Ok(false);
         };
-        // The edits of a deleted task are not for the one that took its place.
+        let unsent: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT uid FROM tasks
+                 WHERE href = ?1 AND uid != ?2 AND deleted = 0 AND etag IS NULL",
+                [href, &server_task.uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let new_name = unsent
+            .map(|uid| free_name(list, &uid, |name| self.has_row(name)))
+            .transpose()?;
+        // The edits of a deleted or unsent task are not for the one that has
+        // its file name.
         let existing: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT base, edits FROM tasks WHERE href = ?1 AND (deleted = 0 OR uid = ?2)",
+                "SELECT base, edits FROM tasks
+                 WHERE href = ?1 AND (uid = ?2 OR (deleted = 0 AND etag IS NOT NULL))",
                 [href, &server_task.uid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -661,6 +676,14 @@ impl Store {
         };
         let edits_json = serde_json::to_string(&edits).expect("edits serialize");
         let tx = self.conn.transaction()?;
+        if let Some(other) = new_name {
+            for table in ["tasks", "fired", "snoozed"] {
+                tx.execute(
+                    &format!("UPDATE {table} SET href = ?2 WHERE href = ?1"),
+                    [href, &other],
+                )?;
+            }
+        }
         tx.execute(
             "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', 0, '{}')
@@ -1094,6 +1117,13 @@ impl Store {
             task,
             ics: ical.to_string(),
         })
+    }
+
+    fn has_row(&self, href: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM tasks WHERE href = ?1")?;
+        Ok(stmt.exists([href])?)
     }
 
     /// Whether a new file for the task `uid` needs another name than `href`.
@@ -2514,6 +2544,37 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         let row = s.complete("/cal/inbox/a.ics", now()).unwrap();
         assert_eq!(due_day(&row), 15);
         assert_eq!(s.list_tasks("/cal/inbox/").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_new_task_new_name_another_one_under_its_file_name() {
+        let mut s = store();
+        let title = Edit::Summary("Mine".into());
+        let new = s.create("Inbox", &[title], now()).unwrap();
+        s.snooze(&new.href, now()).unwrap();
+        s.mark_fired(&new.href, now()).unwrap();
+        // The next name is another task's too.
+        let second = new.href.replace(".ics", "-2.ics");
+        for (href, uid) in [(&second, "OTHER-2"), (&new.href, "OTHER-1")] {
+            let other = SERVER.replace("ABC-123", uid);
+            s.put_server("/cal/inbox/", href, "\"e1\"", &other, now())
+                .unwrap();
+            let row = s.get(href).unwrap().unwrap();
+            assert_eq!((row.task.uid.as_str(), row.pending), (uid, false));
+        }
+        let mine = s.find(&new.task.uid).unwrap();
+        assert_eq!(mine.href, new.href.replace(".ics", "-3.ics"));
+        assert_eq!(mine.task, new.task);
+        let pending = s.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            (&pending[0].href, &pending[0].op),
+            (&mine.href, &Op::Create)
+        );
+        // Its reminder's state goes with it.
+        assert_eq!(s.snoozed().unwrap(), [(mine.href.clone(), now())]);
+        assert!(s.fired(&mine.href, now()).unwrap());
+        assert!(!s.fired(&new.href, now()).unwrap());
     }
 
     #[test]
