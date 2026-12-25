@@ -350,6 +350,8 @@ pub enum Edit {
     /// Complete it; a recurring task moves to its next occurrence instead.
     Complete(DateTime<Utc>),
     Reopen,
+    /// The repeat rule. A bare date as its end is written in the form the
+    /// due date needs (`recur::fit_until`).
     Rrule(Option<String>),
     /// Exactly these alarms: matching VALARMs are kept as they are.
     Alarms(Vec<Trigger>),
@@ -473,7 +475,12 @@ fn apply_one(ical: &mut Ical, edit: &Edit, local: Tz) -> Result<(), EditError> {
         Edit::Rrule(rule) => match rule {
             Some(r) => {
                 recur::validate(r).map_err(EditError::BadRrule)?;
-                todo.set(Property::new("RRULE", r.trim()));
+                let due = todo.property("DUE").and_then(When::from_property);
+                let rule = match &due {
+                    Some(due) => recur::fit_until(r, due, local),
+                    None => r.trim().to_string(),
+                };
+                todo.set(Property::new("RRULE", rule));
             }
             None => {
                 todo.remove("RRULE");
@@ -964,6 +971,71 @@ DUE;VALUE=DATE:20260910\r\nRRULE:FREQ=DAILY;INTERVAL=2\r\nEND:VTODO\r\nEND:VCALE
             )],
         );
         assert_eq!(t.status, Status::Completed);
+    }
+
+    #[test]
+    fn a_repeat_with_an_end_date_completes_up_to_its_last_day() {
+        let all_day = |day: u32, until: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:d\r\nSUMMARY:Water plants\r\n\
+DUE;VALUE=DATE:202609{day}\r\nRRULE:FREQ=DAILY;UNTIL={until}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let evening = |day: u32| {
+            IOS.replace("20260915T090000", &format!("202609{day}T203000"))
+                .replace(
+                    "SEQUENCE:0\r\n",
+                    "SEQUENCE:0\r\nRRULE:FREQ=DAILY;UNTIL=20260921T035959Z\r\n",
+                )
+        };
+        let day = |t: &Task| {
+            t.due
+                .as_ref()
+                .unwrap()
+                .local_date(ny())
+                .format("%d")
+                .to_string()
+        };
+        for (src, next, rule) in [
+            (all_day(14, "20260920"), "15", "UNTIL=20260920\r\n"),
+            (
+                all_day(14, "20260920T035959Z"),
+                "15",
+                "UNTIL=20260920T035959Z\r\n",
+            ),
+            (evening(19), "20", "UNTIL=20260921T035959Z\r\n"),
+        ] {
+            let (ical, t) = edited(&src, &[Edit::Complete(now())]);
+            assert_eq!((t.status, day(&t).as_str()), (Status::NeedsAction, next));
+            assert!(ical.to_string().contains(rule), "the rule stays as it was");
+        }
+        // The last one, and one moved past the end.
+        for src in [
+            all_day(20, "20260920"),
+            all_day(22, "20260920"),
+            evening(20),
+            evening(22),
+        ] {
+            let (_, t) = edited(&src, &[Edit::Complete(now())]);
+            assert_eq!(t.status, Status::Completed, "{src}");
+        }
+    }
+
+    #[test]
+    fn an_end_date_set_here_reaches_the_server_as_that_evening() {
+        let rule = Edit::Rrule(Some("FREQ=DAILY;UNTIL=20260920".into()));
+        let (ical, _) = edited(IOS, std::slice::from_ref(&rule));
+        let out = ical.to_string();
+        assert!(
+            out.contains("RRULE:FREQ=DAILY;UNTIL=20260921T035959Z\r\n"),
+            "{out}"
+        );
+        let all_day = Edit::Due(Some(When::Date {
+            date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
+        }));
+        let (ical, _) = edited(IOS, &[all_day, rule]);
+        let out = ical.to_string();
+        assert!(out.contains("RRULE:FREQ=DAILY;UNTIL=20260920\r\n"), "{out}");
     }
 
     #[test]
