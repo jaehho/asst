@@ -321,11 +321,13 @@ pub fn local_source() -> String {
     format!("asst:{}", uuid::Uuid::new_v4().simple())
 }
 
-/// Stamp for a copy of a task another app filed: a kind of its own, so that
-/// the copy is kept off a public repo as the original is
-/// (`github::publishable`), and `by_source` still finds the original.
-pub fn copy_source() -> String {
-    format!("copy:{}", uuid::Uuid::new_v4().simple())
+/// The stamp for a copy of a task, which has the original's notes. A copy of
+/// a task that is kept off a public repo (`github::publishable`) gets a stamp
+/// of a kind of its own, so that it is kept off too and `by_source` still
+/// finds the original. Any other copy has none.
+pub fn copy_source(original: Option<&str>) -> Option<String> {
+    (!crate::github::publishable(false, original))
+        .then(|| format!("copy:{}", uuid::Uuid::new_v4().simple()))
 }
 
 /// A new task. With `parse`, `text` is quick-add syntax; fields given
@@ -740,7 +742,10 @@ mod tests {
     fn local_sources_are_unique_stamps() {
         assert_ne!(local_source(), local_source());
         assert!(local_source().starts_with("asst:"));
-        assert_ne!(copy_source(), copy_source());
-        assert_eq!(origin_of(Some(&copy_source()), false), "other");
+        let copy = copy_source(Some("mail:1")).unwrap();
+        assert_ne!(copy_source(Some("mail:1")).unwrap(), copy);
+        assert!(copy_source(Some(&copy)).is_some(), "a copy of the copy");
+        assert_eq!(copy_source(Some("asst:abc123")), None);
+        assert_eq!(copy_source(None), None);
     }
 }

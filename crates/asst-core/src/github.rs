@@ -15,6 +15,7 @@ use http::{Method, Request, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::caldav::{self, RemoteError};
+use crate::task::{priority_from_level, priority_level};
 
 /// An issue or a task as the sync sees it: `id` is the issue's number or the
 /// task's uid. A task's `body` is its description and its `labels` are empty;
@@ -32,12 +33,12 @@ pub struct Item<Id> {
 pub type Issue = Item<u32>;
 pub type Ref = Item<String>;
 
-/// The issue label of a raw priority; "none" has none.
+/// The issue label of a raw priority, as the window shows it; "none" has none.
 fn label_of(priority: u8) -> Option<&'static str> {
-    match priority {
+    match priority_level(priority) {
         1 => Some("P1"),
-        5 => Some("P2"),
-        9 => Some("P3"),
+        2 => Some("P2"),
+        3 => Some("P3"),
         _ => None,
     }
 }
@@ -237,7 +238,7 @@ pub fn plan_holding(
                         sent == Some(b)
                     }),
                     priority: match sent {
-                        Some(s) if s.priority == i.priority => i.priority,
+                        Some(s) if label_of(s.priority) == label_of(i.priority) => i.priority,
                         _ => 0,
                     },
                 };
@@ -261,7 +262,9 @@ pub fn plan_holding(
 }
 
 /// A pair's three-way merge, field by field: a side that moved from the
-/// base wins, the issue when both did.
+/// base wins, the issue when both did. Priorities are compared by their
+/// label: Nextcloud's own app sets numbers that share one, and a task keeps
+/// its number while the label is the same.
 fn merge(p: &Pair, i: &Issue, t: &Ref) -> Merge {
     fn pick<T: Clone + PartialEq>(base: &T, issue: &T, task: &T) -> T {
         if issue != base { issue } else { task }.clone()
@@ -271,17 +274,22 @@ fn merge(p: &Pair, i: &Issue, t: &Ref) -> Merge {
             title: (now.title != to.title).then(|| to.title.clone()),
             open: (now.open != to.open).then_some(to.open),
             body: (now.body != to.body).then(|| to.body.clone()),
-            priority: (now.priority != to.priority).then_some(to.priority),
+            priority: (label_of(now.priority) != label_of(to.priority)).then_some(to.priority),
             labels: None,
         }
     }
+    let level = priority_level;
     let agreed = Pair {
         number: p.number,
         uid: p.uid.clone(),
         title: pick(&p.title, &i.title, &t.title),
         open: pick(&p.open, &i.open, &t.open),
         body: pick(&p.body, &i.body, &t.body),
-        priority: pick(&p.priority, &i.priority, &t.priority),
+        priority: priority_from_level(pick(
+            &level(p.priority),
+            &level(i.priority),
+            &level(t.priority),
+        )),
     };
     let task = side(t, &agreed);
     let mut issue = side(i, &agreed);

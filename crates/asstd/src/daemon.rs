@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use asst_core::api::{
     AddSpec, Added, Change, LinkState, LinkView, ListChange, ListSpec, ListView, PendingRename,
-    Settings, SettingsChange, StatusView, SyncState, TaskView, short_ids,
+    Settings, SettingsChange, StatusView, SyncState, TaskView, copy_source, short_ids,
 };
 use asst_core::caldav::{self, Account, CalDav, RemoteError, RemoteList};
 use asst_core::config::{self, AccountConfig, Config};
@@ -973,11 +973,8 @@ impl Daemon {
         let mut store = self.store();
         let original = store.find(id)?;
         let mut copy = store.duplicate(&original.href, now)?;
-        // The copy has the original's notes. Without a stamp it would count
-        // as typed on the phone, and a pass would publish them.
-        if !github::publishable(false, original.task.source.as_deref()) {
-            let stamp = Edit::Source(Some(asst_core::api::copy_source()));
-            copy = store.edit(&copy.href, &[stamp], now)?;
+        if let Some(stamp) = copy_source(original.task.source.as_deref()) {
+            copy = store.edit(&copy.href, &[Edit::Source(Some(stamp))], now)?;
         }
         let view = self.view(&store, copy)?;
         drop(store);
@@ -1209,6 +1206,11 @@ impl Daemon {
             )));
         }
         store.gh_link(repo, &l.href)?;
+        // What is remembered of a repo, such as a request to publish a task,
+        // was about the link it had, which may have ended with its list.
+        if !links.iter().any(|(r, _)| r == repo) {
+            self.gh_state.lock().expect("not poisoned").remove(repo);
+        }
         drop(store);
         self.wake_github.notify_one();
         Ok(LinkView {

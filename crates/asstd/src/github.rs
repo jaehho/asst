@@ -1323,12 +1323,15 @@ mod tests {
                     if all.is_empty() {
                         first(sent["title"].as_str().unwrap());
                     }
+                    let labels: Vec<_> = (sent["labels"].as_array().into_iter().flatten())
+                        .map(|l| serde_json::json!({ "name": l }))
+                        .collect();
                     let issue = serde_json::json!({
                         "number": all.len() + 1,
                         "title": sent["title"],
                         "state": "open",
                         "body": sent.get("body"),
-                        "labels": [],
+                        "labels": labels,
                     });
                     all.push(issue.to_string());
                     Reply::json(201, &issue.to_string())
@@ -2251,6 +2254,76 @@ mod tests {
         assert_eq!(task.description.as_deref(), Some("Twice."));
         assert_eq!(count(&rig), 2);
         assert_eq!(rig.link("jaehho/demo").error, None);
+    }
+
+    #[tokio::test]
+    async fn a_done_occurrence_of_a_held_task_is_held_when_reopened() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.take_new_issues("jaehho/demo");
+        rig.file("jaehho/demo", "Send the draft", Some(MEETING));
+        let held = rig.daemon.store().by_source(MEETING).unwrap().unwrap();
+        rig.daemon.edit(&held.task.uid, &weekly()).unwrap();
+        rig.daemon.complete(&held.task.uid).unwrap();
+        let rows = rig.daemon.store().list_tasks(&held.list).unwrap();
+        let copy = rows.iter().find(|r| r.href != held.href).unwrap();
+        rig.daemon.reopen(&copy.task.uid).unwrap();
+
+        assert_eq!(rig.go().await, Round::Done);
+        assert!(rig.opened("jaehho/demo").is_empty());
+        let found = rig.daemon.store().by_source(MEETING).unwrap().unwrap();
+        assert_eq!(found.href, held.href, "its stamp finds the original only");
+    }
+
+    #[tokio::test]
+    async fn a_request_to_publish_ends_with_the_link() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.take_new_issues("jaehho/demo");
+        rig.file("jaehho/demo", "Send the draft", Some(MEETING));
+        let uid = rig.daemon.store().by_source(MEETING).unwrap();
+        rig.daemon.publish(&uid.unwrap().task.uid).unwrap();
+        rig.daemon.unlink("jaehho/demo").unwrap();
+        rig.daemon.link("demo", "jaehho/demo").unwrap();
+        assert_eq!(rig.go().await, Round::Done);
+        assert!(rig.opened("jaehho/demo").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_priority_with_no_label_of_its_own_is_left_as_it_is() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.take_new_issues("jaehho/demo");
+        // As the window shows them: 1 to 4 high, 5 medium, 6 to 9 low
+        let uids: Vec<String> = (0..=9)
+            .map(|p| rig.typed("jaehho/demo", &format!("T{p}"), &[Edit::Priority(p)]))
+            .collect();
+        for _ in 0..3 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        let label = |title: &str| {
+            let seen = rig.fake.seen().into_iter();
+            let mut sent = seen
+                .filter(|r| r.method == "POST")
+                .map(|r| serde_json::from_str::<serde_json::Value>(&r.body).unwrap());
+            let sent = sent.find(|s| s["title"] == title).unwrap();
+            sent["labels"][0].as_str().map(str::to_string)
+        };
+        for (p, uid) in uids.iter().enumerate() {
+            assert_eq!(
+                usize::from(rig.daemon.get(uid).unwrap().task.priority),
+                p,
+                "the task's own number"
+            );
+            let shown = match p {
+                0 => None,
+                1..=4 => Some("P1"),
+                5 => Some("P2"),
+                _ => Some("P3"),
+            };
+            assert_eq!(label(&format!("T{p}")).as_deref(), shown, "{p}");
+        }
+        assert!(rig.fake.seen().iter().all(|r| r.method != "PATCH"));
     }
 
     #[tokio::test]
