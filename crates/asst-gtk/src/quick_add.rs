@@ -55,7 +55,7 @@ pub enum Cmd {
     Lists(client::Result<Vec<ListView>>),
     Settings(client::Result<Settings>),
     ListMade(client::Result<ListView>),
-    Added(client::Result<Box<Added>>),
+    Added(Box<AddSpec>, client::Result<Box<Added>>),
 }
 
 impl Component for QuickAdd {
@@ -200,7 +200,8 @@ impl Component for QuickAdd {
                 }
                 self.busy = true;
                 sender.oneshot_command(async move {
-                    Cmd::Added(client::add(&spec).await.map(Box::new))
+                    let result = client::add(&spec).await.map(Box::new);
+                    Cmd::Added(spec, result)
                 });
             }
             Msg::MakeList(name) => {
@@ -265,7 +266,7 @@ impl Component for QuickAdd {
                     widgets.card.set_default_reminder(s.default_reminder());
                 }
             }
-            Cmd::Added(result) => {
+            Cmd::Added(spec, result) => {
                 self.busy = false;
                 if let Ok(added) = &result
                     && Prefs::load().remember_list
@@ -289,7 +290,10 @@ impl Component for QuickAdd {
                         ),
                         false,
                     ),
-                    Err(e) => say(&e, true),
+                    Err(e) => {
+                        widgets.card.put_back(&spec);
+                        say(&e, true);
+                    }
                 }
                 self.keep_open.set(false);
             }

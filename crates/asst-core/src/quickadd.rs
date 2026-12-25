@@ -854,7 +854,10 @@ fn repeat_at(toks: &[Tok], i: usize, now: DateTime<Tz>) -> Option<(usize, Hit)> 
                             "years" | "year" => "YEARLY",
                             _ => return None,
                         };
-                        (3, (format!("FREQ={freq};INTERVAL={k}"), today))
+                        let rule = format!("FREQ={freq};INTERVAL={k}");
+                        // One asstd would refuse stays in the title.
+                        crate::recur::validate(&rule).ok()?;
+                        (3, (rule, today))
                     } else if let Some(d) =
                         day_number(other).filter(|_| other.ends_with(['t', 'd', 'h']))
                     {
@@ -1283,9 +1286,19 @@ mod tests {
             "far off, but a date"
         );
         assert_eq!(p("x 1/2/1 !9999d").alarm, None, "before the year 1");
-        let r = p("x every 4000000000 days at 9am");
-        assert_eq!(r.due, Some(at(9, 15, 9, 0)));
         assert!(p("x every 60000 years at 9am").due.is_some());
+    }
+
+    #[test]
+    fn a_repeat_too_long_for_a_rule_stays_in_the_title() {
+        let r = p("Vaccine every 70000 days");
+        assert_eq!(r.summary, "Vaccine every 70000 days");
+        assert_eq!((r.rrule, r.due), (None, None));
+        let r = p("x every 4000000000 days at 9am");
+        assert_eq!(r.summary, "x every 4000000000 days");
+        assert_eq!((r.rrule, r.due), (None, Some(at(9, 15, 9, 0))));
+        let longest = p("Vaccine every 65535 days");
+        assert_eq!(longest.rrule.as_deref(), Some("FREQ=DAILY;INTERVAL=65535"));
     }
 
     #[test]

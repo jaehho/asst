@@ -470,7 +470,7 @@ pub enum Cmd {
     ListDeleted(String, client::Result<String>),
     Completed(String, client::Result<TaskView>),
     /// Whether it was added by leaving the add card, which says so.
-    Added(bool, client::Result<Added>),
+    Added(bool, Box<AddSpec>, client::Result<Added>),
     Opened(client::Result<TaskView>),
     /// The icon a list just made is to have, and the list.
     /// A task the snooze chooser is for, as the daemon has it, and the
@@ -1845,8 +1845,10 @@ impl Component for Window {
                 }
             }
             Msg::Add(spec, implicit) => {
-                sender
-                    .oneshot_command(async move { Cmd::Added(implicit, client::add(&spec).await) });
+                sender.oneshot_command(async move {
+                    let result = client::add(&spec).await;
+                    Cmd::Added(implicit, spec, result)
+                });
             }
             Msg::ShowAdd(target) => {
                 self.show_add(w, &sender, target);
@@ -2711,7 +2713,7 @@ impl Component for Window {
                     toast(w, &e);
                 }
             },
-            Cmd::Added(implicit, result) => match result {
+            Cmd::Added(implicit, spec, result) => match result {
                 Ok(a) if a.existed => toast(
                     w,
                     &format!("Already there: {}", quoted(&a.task.task.summary)),
@@ -2759,6 +2761,12 @@ impl Component for Window {
                         };
                         toast(w, &format!("Added to {where_}"));
                     }
+                }
+                Err(e) if !w.add_card.put_back(&spec) => {
+                    toast(w, &format!("{} was not added: {e}", quoted(&spec.text)));
+                }
+                Err(e) if self.adding.is_none() => {
+                    toast(w, &format!("Not added, but kept in the add card: {e}"));
                 }
                 Err(e) => toast(w, &e),
             },
@@ -3216,7 +3224,11 @@ impl Window {
         self.follow_today(w, sender);
         let target = target.unwrap_or_else(|| self.default_target());
         if self.adding.as_ref() != Some(&target) {
-            let _ = w.add_card.save_draft();
+            // A closed card holds only what asstd did not add, to be shown
+            // again before it is sent again.
+            if self.adding.is_some() {
+                let _ = w.add_card.save_draft();
+            }
             w.add_card.open(target.clone());
         }
         self.adding = Some(target);

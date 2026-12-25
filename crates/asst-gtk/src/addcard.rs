@@ -82,6 +82,8 @@ pub struct AddCard {
     making: RefCell<Option<String>>,
     add_when_made: Cell<bool>,
     chosen: RefCell<Chosen>,
+    /// `chosen` is all from a task `put_back` brought, and goes with it.
+    returned: Cell<bool>,
     target: RefCell<Target>,
     lists: RefCell<Vec<ListView>>,
     /// Hrefs of the archived lists: known by name, but not offered.
@@ -257,6 +259,7 @@ impl AddCard {
             making: RefCell::default(),
             add_when_made: Cell::new(false),
             chosen: RefCell::default(),
+            returned: Cell::default(),
             target: RefCell::new(Target::Anywhere),
             lists: RefCell::default(),
             archived: RefCell::default(),
@@ -513,6 +516,33 @@ impl AddCard {
         self.notes.buffer().set_text(rest.trim());
     }
 
+    /// Put back a task that asstd did not add, with all it was sent with, and
+    /// so with the date and list it had, wherever the card adds to now.
+    /// `false` when something new is typed, which stays instead.
+    pub fn put_back(&self, spec: &AddSpec) -> bool {
+        if self.holds_draft() {
+            return false;
+        }
+        self.notes
+            .buffer()
+            .set_text(spec.description.as_deref().unwrap_or_default());
+        self.set_text(&spec.text);
+        let schedule = Schedule {
+            due: spec.due.clone(),
+            rrule: spec.rrule.clone(),
+        };
+        let dated_by_its_text = schedule == Schedule::default() && self.parsed().due.is_some();
+        *self.chosen.borrow_mut() = Chosen {
+            schedule: (!dated_by_its_text).then_some(schedule),
+            priority: spec.priority,
+            list: spec.list.clone(),
+            alarms: spec.alarms.clone(),
+        };
+        self.returned.set(true);
+        self.refresh();
+        true
+    }
+
     /// `archived` lists stay known, so a `#name` typed out in full still
     /// finds one, but are not suggested or offered in the picker, nor found
     /// by the start of their name (`parsed`).
@@ -561,6 +591,7 @@ impl AddCard {
     /// Throw away what is typed and chosen.
     fn discard(&self) {
         *self.chosen.borrow_mut() = Chosen::default();
+        self.returned.set(false);
         self.entry.set_text("");
         self.notes.buffer().set_text("");
     }
@@ -1066,6 +1097,9 @@ impl AddCard {
             let mut chosen = self.chosen.borrow_mut();
             chosen.schedule = None;
             chosen.alarms = None;
+            if self.returned.take() {
+                *chosen = Chosen::default();
+            }
         }
         self.refresh();
         self.entry.grab_focus();
