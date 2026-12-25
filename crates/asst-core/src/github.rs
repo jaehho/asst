@@ -107,8 +107,9 @@ pub struct Sent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Asked {
-    /// Open an issue for this task, as it was then.
-    Open(Ref),
+    /// Open an issue for this task, as it was then. GitHub numbers issues
+    /// upwards, so no issue up to `after`, the highest known then, is it.
+    Open { task: Ref, after: u32 },
     /// Change a pair's issue: the pair as it was, and as it is when GitHub
     /// has done it.
     Change { from: Pair, to: Pair },
@@ -118,7 +119,7 @@ impl Sent {
     /// The task it was about.
     pub fn uid(&self) -> &str {
         match &self.asked {
-            Asked::Open(task) => &task.id,
+            Asked::Open { task, .. } => &task.id,
             Asked::Change { from, .. } => &from.uid,
         }
     }
@@ -159,8 +160,9 @@ pub struct Settled {
 /// A field is agreed on only where the issue says exactly what it was sent,
 /// so an issue changed by someone since still counts as moved. A new issue
 /// is known by the title and the notes it was sent with, both, by its author
-/// (`me`, whose token it is) and by the time: any other issue can be someone
-/// else's, and is paired by `plan` or not at all. The
+/// (`me`, whose token it is), by the time and by a number that was not in use
+/// yet: any other issue can be someone else's, or one that was closed with an
+/// earlier task of that title, and is paired by `plan` or not at all. The
 /// task may have been renamed, completed or deleted by then, which is what
 /// the merge with the pair made here is for. A pair that
 /// is not the one the request was made from has been through a merge since,
@@ -176,13 +178,13 @@ pub fn settle(
     for s in sent {
         let early = (now - s.at).abs() < SETTLES_WITHIN;
         match &s.asked {
-            Asked::Open(t) => {
+            Asked::Open { task: t, after } => {
                 if pairs.iter().any(|p| p.uid == t.id) {
                     continue;
                 }
                 let came_of_it = |i: &&Issue| {
                     let mut taken = pairs.iter().chain(&out.pairs);
-                    (i.title == t.title && i.body == t.body)
+                    (i.id > *after && i.title == t.title && i.body == t.body)
                         && opened_by(i, s, me)
                         && !taken.any(|p| p.number == i.id)
                 };
@@ -1580,22 +1582,30 @@ mod tests {
             }),
             ..issue(n, "Call", open)
         };
-        let sent = |uid: &str, body: &str| Sent {
+        let sent = |uid: &str, body: &str, after: u32| Sent {
             at,
-            asked: Asked::Open(Ref {
-                body: Some(body.into()),
-                ..task(uid, "Call", true)
-            }),
+            asked: Asked::Open {
+                task: Ref {
+                    body: Some(body.into()),
+                    ..task(uid, "Call", true)
+                },
+                after,
+            },
         };
         let sent = [
-            sent("a", "Ann"),
-            sent("b", "Ben"),
-            sent("c", "Ben"),
-            sent("d", "Dan"),
-            sent("e", "Eve"),
-            sent("f", "Fay"),
+            sent("a", "Ann", 0),
+            sent("b", "Ben", 0),
+            sent("c", "Ben", 0),
+            sent("d", "Dan", 0),
+            sent("e", "Eve", 0),
+            sent("f", "Fay", 0),
+            // 9 was there before
+            sent("g", "Gil", 9),
+            sent("h", "Hal", 9),
         ];
         let issues = [
+            call(10, "Hal", false),
+            call(9, "Gil", false),
             call(7, "Fay", true),
             call(6, "Someone else", true),
             call(5, "Eve", true),
@@ -1621,10 +1631,15 @@ mod tests {
             waiting.sort();
             (pairs, waiting)
         };
-        let known = vec![(1, "a".into()), (3, "b".into()), (2, "c".into())];
+        let known = vec![
+            (1, "a".into()),
+            (3, "b".into()),
+            (2, "c".into()),
+            (10, "h".into()),
+        ];
         assert_eq!(
             found(at + chrono::Duration::seconds(59)),
-            (known.clone(), vec!["d".into(), "f".into()])
+            (known.clone(), vec!["d".into(), "f".into(), "g".into()])
         );
         assert_eq!(
             found(at + chrono::Duration::seconds(60)),

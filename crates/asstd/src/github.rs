@@ -679,7 +679,8 @@ async fn pass(
 ) -> Result<bool> {
     let (repo, list) = (row.repo.as_str(), row.list.as_str());
     let unanswered = daemon.store().gh_sent(repo)?;
-    let me = match unanswered.iter().any(|s| matches!(s.asked, Asked::Open(_))) {
+    let opening = |s: &Sent| matches!(s.asked, Asked::Open { .. });
+    let me = match unanswered.iter().any(opening) {
         true => gh.login().await?,
         false => None,
     };
@@ -720,7 +721,7 @@ async fn pass(
             }
         },
     };
-    let (ops, tasks, all_told) = {
+    let (ops, planned_on, all_told) = {
         let Some(store) = if_linked(daemon, repo, list)? else {
             return Ok(false);
         };
@@ -757,7 +758,9 @@ async fn pass(
                  tasks and open no issue (`asst publish ID` opens one)"
             );
         }
-        (ops, tasks, settled.waiting.is_empty())
+        let newest = issues.iter().map(|i| i.id).max().unwrap_or(0);
+        let planned_on = PlannedOn { tasks, newest };
+        (ops, planned_on, settled.waiting.is_empty())
     };
     if ops.is_empty() {
         return Ok(all_told);
@@ -768,7 +771,7 @@ async fn pass(
     let mut out = Ok(all_told);
     let mut failed = 0;
     for op in ops {
-        match apply(daemon, gh, row, &tasks, op, clock.now(), &mut changed).await {
+        match apply(daemon, gh, row, &planned_on, op, clock.now(), &mut changed).await {
             Ok(true) => {}
             Ok(false) => {
                 log::info!("{repo} is no longer linked to {list}; its pass stops");
@@ -850,6 +853,13 @@ pub fn keep_notes(
     Ok(id)
 }
 
+/// What a pass has read, and planned its ops on.
+struct PlannedOn {
+    tasks: Vec<Ref>,
+    /// The highest number of an issue in the listing, 0 without any.
+    newest: u32,
+}
+
 /// How far an op got on this side.
 enum Here {
     /// The repo is not linked to the list any more, and nothing was done.
@@ -861,13 +871,13 @@ enum Here {
 }
 
 /// The part of an op that is on this side, under one lock of the store.
-/// `tasks` is what the op was planned on: when its task has changed since,
+/// When the task has changed since the op was planned,
 /// nothing is done, and the next pass plans it again. What GitHub is to be
 /// sent is written down first, `at` this time.
 fn apply_here(
     daemon: &Daemon,
     row: &GhLinkRow,
-    tasks: &[Ref],
+    planned_on: &PlannedOn,
     op: &Op,
     at: DateTime<Utc>,
     changed: &mut bool,
@@ -881,7 +891,7 @@ fn apply_here(
     if let Some(uid) = op.task() {
         let rows = store.list_tasks(list)?;
         let now = rows.into_iter().find(|r| r.task.uid == uid);
-        planned = tasks.iter().find(|t| t.id == uid);
+        planned = planned_on.tasks.iter().find(|t| t.id == uid);
         if now.as_ref().map(|r| item(&r.task)).as_ref() != planned {
             return Ok(Here::Done);
         }
@@ -918,7 +928,13 @@ fn apply_here(
         }
         Op::NewIssue { .. } => {
             if let Some(task) = planned {
-                let asked = Asked::Open(task.clone());
+                // An issue this pass has opened is not in its listing
+                let pairs = store.gh_pairs(repo)?;
+                let paired = pairs.iter().map(|p| p.number).max();
+                let asked = Asked::Open {
+                    task: task.clone(),
+                    after: planned_on.newest.max(paired.unwrap_or(0)),
+                };
                 store.gh_send(repo, &Sent { at, asked })?;
             }
             return Ok(Here::Send);
@@ -981,7 +997,7 @@ async fn apply(
     daemon: &Daemon,
     gh: &GitHub,
     row: &GhLinkRow,
-    tasks: &[Ref],
+    planned_on: &PlannedOn,
     op: Op,
     at: DateTime<Utc>,
     changed: &mut bool,
@@ -994,7 +1010,7 @@ async fn apply(
     {
         return Ok(true);
     }
-    match apply_here(daemon, row, tasks, &op, at, changed)? {
+    match apply_here(daemon, row, planned_on, &op, at, changed)? {
         Here::Unlinked => return Ok(false),
         Here::Done => return Ok(true),
         Here::Send => {}
@@ -2874,15 +2890,21 @@ mod tests {
     /// GitHub without issues, whose first request to open one goes as `lost`
     /// says and which takes those after it. What it holds.
     fn lose_first_issue(rig: &Rig, lost: Lost) -> Arc<Mutex<Vec<serde_json::Value>>> {
+        lose_issue_after(rig, 0, lost)
+    }
+
+    /// The same, but it takes the first `taken` of them.
+    fn lose_issue_after(rig: &Rig, taken: usize, lost: Lost) -> Arc<Mutex<Vec<serde_json::Value>>> {
         let there = [1, 2, 3].map(|n| issue(n, "", None, &[]));
         let issues = rig.serve_issues("jaehho/demo", &there);
         issues.lock().unwrap().clear();
         let all = issues.clone();
-        let first = Mutex::new(true);
+        let asked = Mutex::new(0);
         let now = rig.now;
         let post = "/repos/jaehho/demo/issues";
         rig.fake.on("POST", post, move |req| {
-            let lose = std::mem::take(&mut *first.lock().unwrap());
+            let lose = *asked.lock().unwrap() == taken;
+            *asked.lock().unwrap() += 1;
             if lose && lost == Lost::Request {
                 return Reply::cut();
             }
@@ -3603,6 +3625,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn states(issues: &Mutex<Vec<serde_json::Value>>) -> Vec<serde_json::Value> {
+        let issues = issues.lock().unwrap();
+        issues.iter().map(|i| i["state"].clone()).collect()
+    }
+
+    /// He deletes a task, or moves it away, and soon types it again, or moves
+    /// it back: the issue that was closed for the first is not the second's.
+    #[tokio::test]
+    async fn an_issue_asst_closed_is_not_taken_for_a_lost_one() {
+        let to = |list: &str| asst_core::api::Change {
+            list: Some(list.into()),
+            ..Default::default()
+        };
+        for lost in [Lost::Request, Lost::Answer] {
+            for moved in [false, true] {
+                let case = format!("{lost:?}, moved {moved}");
+                let mut rig = Rig::new(&["jaehho/demo"]).await;
+                rig.publish(9, "jaehho/demo", false);
+                let issues = lose_issue_after(&rig, 1, lost);
+                let mut uid = rig.typed("jaehho/demo", "Call Ann", &[]);
+                assert_eq!(rig.go().await, Round::Done, "{case}");
+                match moved {
+                    true => {
+                        rig.daemon.edit(&uid, &to(INBOX)).unwrap();
+                    }
+                    false => rig.daemon.delete(&uid).unwrap(),
+                }
+                rig.now += chrono::Duration::seconds(20);
+                assert_eq!(rig.go().await, Round::Done, "{case}");
+                assert_eq!(states(&issues), ["closed"], "{case}");
+
+                match moved {
+                    true => {
+                        rig.daemon.edit(&uid, &to("/cal/demo/")).unwrap();
+                    }
+                    false => uid = rig.typed("jaehho/demo", "Call Ann", &[]),
+                }
+                rig.now += chrono::Duration::seconds(20);
+                assert_eq!(rig.go().await, Round::Offline, "{case}");
+                // The next listing is from before the issue that was opened
+                let late = (lost == Lost::Answer).then(|| issues.lock().unwrap().pop().unwrap());
+                rig.now += chrono::Duration::seconds(5);
+                assert_eq!(rig.go().await, Round::Done, "{case}");
+                issues.lock().unwrap().extend(late);
+                for _ in 0..2 {
+                    rig.now += chrono::Duration::minutes(2);
+                    assert_eq!(rig.go().await, Round::Done, "{case}");
+                }
+                assert!(rig.daemon.get(&uid).unwrap().task.is_open(), "{case}");
+                assert_eq!(states(&issues), ["closed", "open"], "{case}");
+            }
+        }
+    }
+
+    /// Two tasks say the same, and the pass that opens an issue for the first
+    /// loses the request for the second: its listing had neither.
+    #[tokio::test]
+    async fn an_issue_opened_in_the_same_pass_is_not_taken_for_a_lost_one() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let issues = lose_issue_after(&rig, 1, Lost::Request);
+        let two = [(); 2].map(|()| rig.typed("jaehho/demo", "Call Ann", &[]));
+        assert_eq!(rig.go().await, Round::Offline);
+        let first = rig.daemon.store().gh_pairs("jaehho/demo").unwrap()[0]
+            .uid
+            .clone();
+        let second = two.iter().find(|uid| **uid != first).unwrap();
+
+        rig.daemon.delete(&first).unwrap();
+        for _ in 0..2 {
+            rig.now += chrono::Duration::seconds(10);
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(states(&issues), ["closed"]);
+        for _ in 0..2 {
+            rig.now += chrono::Duration::minutes(2);
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert!(rig.daemon.get(second).unwrap().task.is_open());
+        assert_eq!(states(&issues), ["closed", "open"]);
     }
 
     #[tokio::test]
