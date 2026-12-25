@@ -6,9 +6,12 @@ mod fault;
 mod follow;
 mod github;
 mod location;
+mod order;
 mod reminders;
 mod service;
 mod system;
+
+use std::sync::Arc;
 
 use anyhow::Context;
 use asst_core::api::{BUS_NAME, OBJECT_PATH};
@@ -36,14 +39,12 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::open(&dir.join("asst.db"), zone).context("opening the task cache")?;
     let (daemon, events) = daemon::Daemon::new(config, store, zone);
 
+    let service = service::Service {
+        daemon: daemon.clone(),
+    };
     let conn = zbus::connection::Builder::session()
         .name(BUS_NAME)
-        .serve_at(
-            OBJECT_PATH,
-            service::Service {
-                daemon: daemon.clone(),
-            },
-        )
+        .serve_at(OBJECT_PATH, order::InOrder(Arc::new(service)))
         .build()
         .await
         .with_context(|| {

@@ -15,10 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{OnceCell, RwLock, SetOnce};
 
-/// asstd works on the calls it has side by side, so of two sent together
-/// either can land last. A change to a task waits here for the answers to
-/// those before it. Completes and deletes, each of its own task, wait for
-/// the others but not for one another.
+/// asstd takes the changes sent to it in order (#90), but one made here can be
+/// several calls, the next depending on the last one's answer. A change to a
+/// task waits here for the answers to those before it. Completes and deletes,
+/// each of its own task, wait for the others but not for one another.
 static TURN: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Arc::default);
 
 /// Set once quitting has waited long enough. A change whose turn comes after
