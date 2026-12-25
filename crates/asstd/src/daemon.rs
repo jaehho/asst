@@ -17,7 +17,7 @@ use asst_core::github::{self, ReplacedNotes};
 use asst_core::quickadd::{self, Kind, Reminder};
 use asst_core::store::{GH_LOG_KEEP, GhLinkRow, LogRow, Query, Row, Store, StoreError};
 use asst_core::sync::{self, Report, SyncError};
-use asst_core::task::{Edit, priority_from_level, trigger_instant};
+use asst_core::task::{Edit, priority_from_level};
 use asst_core::time::{Trigger, When};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -787,6 +787,9 @@ impl Daemon {
         if !alarms.is_empty() {
             edits.push(Edit::Alarms(alarms));
         }
+        if matches!(reminder, Some(Reminder::FromNext(_))) {
+            edits.push(Edit::AcknowledgePast(now));
+        }
         edits.push(Edit::Source(Some(source.clone())));
         let mut store = self.store();
         let list = match spec
@@ -800,13 +803,6 @@ impl Daemon {
                 .ok_or_else(|| Error::Invalid("there are no lists yet; sync first".into()))?,
         };
         let row = store.create(&list, &edits, now)?;
-        // Under the same lock as the task, so no pass finds it due first.
-        if let Some(Reminder::FromNext(t)) = &reminder
-            && let Some(at) = trigger_instant(t, due.as_ref(), self.zone())
-            && let Err(e) = store.mark_fired(&row.href, at)
-        {
-            log::warn!("a reminder gone by will ring once: {e}");
-        }
         let view = self.view(&store, row)?;
         drop(store);
         self.changed_locally();
@@ -2393,23 +2389,19 @@ mod tests {
             ),
         ] {
             let task = daemon.add(&spec).unwrap().task;
-            assert_eq!(
-                task.task.unacknowledged_alarms(zone),
-                [on(0, h, m)],
-                "{from}"
-            );
-            assert!(
-                daemon.store().fired(&task.href, on(0, h, m)).unwrap(),
-                "{from}: not now"
-            );
+            assert_eq!(task.task.alarm_instants(zone), [on(0, h, m)], "{from}");
+            let copy = daemon.duplicate(&task.href).unwrap();
+            for task in [&task, &copy] {
+                let rings = task.task.unacknowledged_alarms(zone);
+                assert!(
+                    rings.is_empty(),
+                    "{from}: silent here, copied, on the phone"
+                );
+            }
             let task = daemon.complete(&task.href).unwrap();
             assert_eq!(
                 task.task.unacknowledged_alarms(zone),
                 [on(1, h, m)],
-                "{from}"
-            );
-            assert!(
-                !daemon.store().fired(&task.href, on(1, h, m)).unwrap(),
                 "{from}"
             );
         }

@@ -1919,7 +1919,7 @@ fn already_shown(base: &str, edits: &[Edit], server: &Task, now: DateTime<Utc>, 
             break;
         }
         let run = &edits[..=i];
-        if Task::from_ical(&expected).is_some_and(|exp| already_applied(&exp, server, run)) {
+        if Task::from_ical(&expected).is_some_and(|exp| already_applied(&exp, server, run, zone)) {
             shown = run.len();
         }
     }
@@ -1927,7 +1927,7 @@ fn already_shown(base: &str, edits: &[Edit], server: &Task, now: DateTime<Utc>, 
 }
 
 /// Does the server copy already show what these edits would do?
-fn already_applied(expected: &Task, server: &Task, edits: &[Edit]) -> bool {
+fn already_applied(expected: &Task, server: &Task, edits: &[Edit], local: Tz) -> bool {
     edits.iter().all(|e| match e {
         Edit::Summary(_) => expected.summary == server.summary,
         Edit::Description(_) => expected.description == server.description,
@@ -1947,6 +1947,9 @@ fn already_applied(expected: &Task, server: &Task, edits: &[Edit]) -> bool {
                     .collect::<Vec<_>>()
             };
             triggers(expected) == triggers(server)
+        }
+        Edit::AcknowledgePast(at) => {
+            (server.unacknowledged_alarms(local).iter()).all(|rings| rings > at)
         }
         Edit::LocationAlarms(_) => expected.location_alarms == server.location_alarms,
         Edit::Parent(_) => expected.parent == server.parent,

@@ -364,6 +364,9 @@ pub enum Edit {
     Rrule(Option<String>),
     /// Exactly these alarms: matching VALARMs are kept as they are.
     Alarms(Vec<Trigger>),
+    /// The alarms gone by at this moment have nothing left to remind of, on
+    /// any device.
+    AcknowledgePast(DateTime<Utc>),
     /// Exactly these location alarms, in this order.
     LocationAlarms(Vec<LocationAlarm>),
     Parent(Option<String>),
@@ -499,6 +502,17 @@ fn apply_one(ical: &mut Ical, edit: &Edit, now: DateTime<Utc>, local: Tz) -> Res
             }
         },
         Edit::Alarms(triggers) => set_alarms(todo, triggers),
+        Edit::AcknowledgePast(at) => {
+            let due = todo.property("DUE").and_then(When::from_property);
+            for alarm in todo.components_mut().filter(|c| c.is("VALARM")) {
+                let rings = timed_trigger(alarm)
+                    .and_then(|t| trigger_instant(&t, due.as_ref(), local))
+                    .filter(|rings| rings <= at);
+                if rings.is_some() {
+                    ring_unless_past(alarm, rings, *at);
+                }
+            }
+        }
         Edit::LocationAlarms(alarms) => {
             let now: Vec<LocationAlarm> = todo
                 .components()
