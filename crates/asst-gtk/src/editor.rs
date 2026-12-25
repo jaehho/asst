@@ -239,6 +239,10 @@ impl Field {
         // Else later text is still on its way.
         if self.sent.borrow().as_ref() == Some(&words) {
             *self.sent.borrow_mut() = None;
+            // Text refused just before may have marked it.
+            if taken && self.saved() == words {
+                self.typed.set(false);
+            }
         }
         if taken {
             // The words of "Use the Other" are not in the field while an
