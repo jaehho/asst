@@ -743,8 +743,8 @@ mod tests {
 
     use super::fake::Server;
     use super::*;
-    use crate::task::Edit;
-    use crate::time::When;
+    use crate::task::{Edit, Status};
+    use crate::time::{Trigger, When};
 
     const LIST: &str = "/cal/inbox/";
 
@@ -1187,6 +1187,98 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         let next = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
         let due = only_a(&store, &server).1.due;
         assert_eq!(due, Some(When::Date { date: next }));
+    }
+
+    /// "No date" clears the rule with the date, so one part of an edit can
+    /// match a server copy that never got the edit.
+    #[tokio::test]
+    async fn a_schedule_that_never_arrived_is_sent_whatever_else_the_phone_changed() {
+        const A: &str = "/cal/inbox/A.ics";
+        let day = |d| When::Date {
+            date: NaiveDate::from_ymd_opt(2026, 9, d).unwrap(),
+        };
+        let daily = "FREQ=DAILY";
+        for (rule, edits, due, status) in [
+            (
+                None,
+                vec![Edit::Due(None), Edit::Rrule(None)],
+                None,
+                Status::NeedsAction,
+            ),
+            (
+                Some(daily),
+                vec![Edit::Due(Some(day(20))), Edit::Rrule(Some(daily.into()))],
+                Some(day(20)),
+                Status::NeedsAction,
+            ),
+            (
+                None,
+                vec![Edit::Complete(Utc::now()), Edit::Due(Some(day(14)))],
+                Some(day(14)),
+                Status::Completed,
+            ),
+        ] {
+            let on_phone = |summary| match rule {
+                Some(r) => phone_task("A", summary)
+                    .replace("END:VTODO", &format!("RRULE:{r}\r\nEND:VTODO")),
+                None => phone_task("A", summary),
+            };
+            let (store, server) = two_lists().await;
+            server.put_external(A, &on_phone("Phone"));
+            settle(&store, &server).await;
+            store.lock().unwrap().edit(A, &edits, Utc::now()).unwrap();
+            server.put_external(A, &on_phone("Renamed on the phone"));
+            settle(&store, &server).await;
+            let sent = Task::from_ical(&Ical::parse(&server.data(A).unwrap())).unwrap();
+            assert_eq!(sent.summary, "Renamed on the phone");
+            assert_eq!((sent.due, sent.status), (due, status), "{edits:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reminder_that_arrived_unanswered_is_not_set_back() {
+        const A: &str = "/cal/inbox/A.ics";
+        let at = |h| When::Floating {
+            at: NaiveDate::from_ymd_opt(2030, 9, 14)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap(),
+        };
+        for completed in [false, true] {
+            let (store, server) = two_lists().await;
+            let daily =
+                phone_task("A", "Daily").replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+            server.put_external(A, &daily);
+            settle(&store, &server).await;
+            let left = {
+                let mut s = store.lock().unwrap();
+                let nine = Trigger::Absolute {
+                    at: at(9).instant(s.zone()),
+                };
+                let set = [Edit::Due(Some(at(9))), Edit::Alarms(vec![nine])];
+                s.edit(A, &set, Utc::now()).unwrap();
+                if completed {
+                    s.complete(A, Utc::now()).unwrap();
+                } else {
+                    s.edit(A, &[Edit::Due(Some(at(10)))], Utc::now()).unwrap();
+                }
+                s.get(A).unwrap().unwrap().task
+            };
+            *server.lose_next_response.lock().unwrap() = true;
+            assert!(sync(&store, &server).await.is_err());
+            settle(&store, &server).await;
+            let sent = Task::from_ical(&Ical::parse(&server.data(A).unwrap())).unwrap();
+            let rings = |t: &Task| {
+                t.alarms
+                    .iter()
+                    .map(|a| a.trigger.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                (sent.due.clone(), rings(&sent)),
+                (left.due.clone(), rings(&left))
+            );
+        }
     }
 
     #[tokio::test]

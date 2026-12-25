@@ -2018,38 +2018,34 @@ fn not_shown(base: &str, edits: &[Edit], server: &Task, now: DateTime<Utc>, zone
             break;
         }
         left.push(edit.clone());
-        if Task::from_ical(&expected).is_some_and(|exp| already_applied(&exp, server, edit)) {
-            left.retain(|e| !same_field(e, edit));
-        }
+        let Some(expected) = Task::from_ical(&expected) else {
+            continue;
+        };
+        // Every field is asked again, since a new date or a completion moves
+        // the reminders too; so reminders set after one that stays, stay.
+        let mut moves_reminders = false;
+        left.retain(|e| {
+            let stays = !already_applied(&expected, server, e)
+                || (moves_reminders && matches!(e, Edit::Alarms(_)));
+            moves_reminders |= stays && matches!(e, Edit::Due(_) | Edit::Complete(_));
+            stays
+        });
     }
     left
 }
 
-/// Whether two edits write the same thing. A completion moves the due date of
-/// a repeating task and can end its rule, so those go together.
-fn same_field(a: &Edit, b: &Edit) -> bool {
-    let schedule = |e: &Edit| {
-        matches!(
-            e,
-            Edit::Due(_) | Edit::Rrule(_) | Edit::Complete(_) | Edit::Reopen
-        )
-    };
-    std::mem::discriminant(a) == std::mem::discriminant(b) || (schedule(a) && schedule(b))
-}
-
-/// Does the server copy already show what this edit would do?
+/// Does the server copy already show what this edit would do? The date, the
+/// rule and the status go together, since a completion changes all three.
 fn already_applied(expected: &Task, server: &Task, edit: &Edit) -> bool {
     match edit {
         Edit::Summary(_) => expected.summary == server.summary,
         Edit::Description(_) => expected.description == server.description,
-        Edit::Due(_) => expected.due == server.due,
         Edit::Priority(_) => expected.priority == server.priority,
-        Edit::Complete(_) | Edit::Reopen => {
+        Edit::Due(_) | Edit::Rrule(_) | Edit::Complete(_) | Edit::Reopen => {
             expected.status == server.status
                 && expected.due == server.due
                 && expected.rrule == server.rrule
         }
-        Edit::Rrule(_) => expected.rrule == server.rrule,
         Edit::Alarms(_) => {
             let triggers = |t: &Task| {
                 t.alarms
