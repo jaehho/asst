@@ -289,8 +289,12 @@ pub struct LabelTotal {
     pub seconds: i64,
 }
 
-/// The decision log keeps this many rows, the newest.
+/// The decision log keeps this many rows of the repos, and as many of what
+/// syncs with the server replaced, the newest of each: linking a big list
+/// must not push out a text that nothing else has.
 pub const GH_LOG_KEEP: i64 = 500;
+/// More rows than the log can have.
+pub const GH_LOG_ALL: u32 = 2 * GH_LOG_KEEP as u32;
 
 /// The key in `meta` for the seconds in which the server has answered syncs.
 pub(crate) const SERVER_TIME: &str = "server-time";
@@ -2069,7 +2073,7 @@ impl Store {
 
     // -- the decision log: no foreign key, so it outlives an unlink --------
 
-    /// Write a row; the log keeps its newest 500. Its id.
+    /// Write a row, which may push out an old one (`GH_LOG_KEEP`). Its id.
     pub fn gh_log_add(&self, row: &NewLog) -> Result<i64> {
         let tx = self.conn.unchecked_transaction()?;
         let id = insert_log(&tx, row)?;
@@ -2125,8 +2129,7 @@ impl Store {
         if self.log_end()? <= end {
             return Ok(Vec::new());
         }
-        let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
-        let mut rows = self.gh_log_recent(Some(""), kept)?;
+        let mut rows = self.gh_log_recent(Some(""), GH_LOG_ALL)?;
         rows.retain(|r| r.id > end && r.by == "auto");
         rows.reverse();
         let texts = rows.iter().filter_map(|r| Some((r.id, Replaced::of(r)?)));
@@ -2660,7 +2663,7 @@ fn file_safe(uid: &str) -> String {
         .collect()
 }
 
-/// Insert a log row and trim the log to its newest `GH_LOG_KEEP`.
+/// Insert a log row and trim its kind to the newest `GH_LOG_KEEP`.
 fn insert_log(conn: &Connection, row: &NewLog) -> Result<i64> {
     conn.execute(
         "INSERT INTO gh_log(at, repo, list, kind, text, data, by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -2676,8 +2679,9 @@ fn insert_log(conn: &Connection, row: &NewLog) -> Result<i64> {
     )?;
     let id = conn.last_insert_rowid();
     conn.execute(
-        "DELETE FROM gh_log WHERE id NOT IN (SELECT id FROM gh_log ORDER BY id DESC LIMIT ?1)",
-        [GH_LOG_KEEP],
+        "DELETE FROM gh_log WHERE (repo = '') = (?1 = '') AND id NOT IN
+         (SELECT id FROM gh_log WHERE (repo = '') = (?1 = '') ORDER BY id DESC LIMIT ?2)",
+        params![row.repo, GH_LOG_KEEP],
     )?;
     Ok(id)
 }
@@ -4274,6 +4278,34 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         assert_eq!(kept.len(), 500);
         assert_eq!(kept[0].text, "row 509");
         assert_eq!(kept[499].text, "row 10");
+    }
+
+    #[test]
+    fn a_text_from_the_phone_and_the_rows_of_the_repos_do_not_push_each_other_out() {
+        let s = store();
+        let old = Replaced {
+            field: TextField::Notes,
+            uid: "A".into(),
+            text: "Needed".into(),
+        };
+        let row = s.log_replaced("/cal/work/", &old, "x", "auto").unwrap();
+        let first = s.gh_log_add(&new_log("jaehho/a", "repo-archived", "first"));
+        let first = first.unwrap();
+        for _ in 1..500 {
+            s.gh_log_add(&new_log("jaehho/a", "repo-archived", "more"))
+                .unwrap();
+            s.log_replaced("/cal/work/", &old, "x", "auto").unwrap();
+        }
+        let ids = |s: &Store| -> Vec<i64> {
+            let rows = s.gh_log_recent(None, 2000).unwrap();
+            rows.iter().map(|r| r.id).collect()
+        };
+        assert_eq!(ids(&s).len(), 1000);
+        assert!(ids(&s).contains(&row) && ids(&s).contains(&first));
+        s.gh_log_add(&new_log("jaehho/b", "repo-archived", "one more"))
+            .unwrap();
+        assert!(ids(&s).contains(&row) && !ids(&s).contains(&first));
+        assert_eq!(s.replaced_since(0).unwrap().len(), 500);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use asst_core::github::{
     self, Asked, Change, GitHub, Issue, Observed, Op, Pair, Ref, ReplacedNotes, RepoInfo, Sent,
     Target, Verdict, limits,
 };
-use asst_core::store::{GH_LOG_KEEP, GhLinkRow, NewLog, Store};
+use asst_core::store::{GH_LOG_ALL, GhLinkRow, NewLog, Store};
 use asst_core::task::{Edit, Task};
 use chrono::{DateTime, Utc};
 
@@ -848,12 +848,14 @@ pub fn keep_notes(
     text: &str,
     by: &str,
 ) -> Result<i64> {
-    let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
-    let newest = store.gh_log_recent(None, kept)?.into_iter().find_map(|r| {
-        ReplacedNotes::of(&r)
-            .filter(|n| n.uid == lost.uid)
-            .map(|n| (r.id, n))
-    });
+    let newest = store
+        .gh_log_recent(None, GH_LOG_ALL)?
+        .into_iter()
+        .find_map(|r| {
+            ReplacedNotes::of(&r)
+                .filter(|n| n.uid == lost.uid)
+                .map(|n| (r.id, n))
+        });
     if let Some((id, notes)) = newest
         && notes == *lost
     {

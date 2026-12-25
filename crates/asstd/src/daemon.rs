@@ -16,7 +16,7 @@ use asst_core::config::{self, AccountConfig, Config};
 use asst_core::github::{self, ReplacedNotes};
 use asst_core::quickadd::{self, Kind, Reminder};
 use asst_core::store::{
-    GH_LOG_KEEP, GhLinkRow, LogRow, Query, Replaced, Row, Store, StoreError, TextField,
+    GH_LOG_ALL, GhLinkRow, LogRow, Query, Replaced, Row, Store, StoreError, TextField,
 };
 use asst_core::sync::{self, Report, SyncError};
 use asst_core::task::{Edit, priority_from_level};
@@ -1032,11 +1032,10 @@ impl Daemon {
 
     /// What asstd changed or decided about its links by itself, newest
     /// first: one repo's rows (named in any case) or, with `""`, every
-    /// repo's. The log keeps 500 rows, so no call gets more than that.
+    /// repo's and what syncs with the server replaced.
     pub fn link_log(&self, repo: &str, limit: u32) -> Result<Vec<LogRow>> {
         let repo = repo.trim();
-        let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
-        let rows = self.store().gh_log_recent(None, kept)?;
+        let rows = self.store().gh_log_recent(None, GH_LOG_ALL)?;
         Ok(rows
             .into_iter()
             .filter(|r| repo.is_empty() || r.repo.eq_ignore_ascii_case(repo))
@@ -1049,8 +1048,7 @@ impl Daemon {
     /// the same way; the next pass gives an issue what the task then says.
     pub fn restore_notes(&self, id: i64) -> Result<RestoredNotes> {
         let mut store = self.store();
-        let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
-        let rows = store.gh_log_recent(None, kept)?;
+        let rows = store.gh_log_recent(None, GH_LOG_ALL)?;
         let found = rows
             .iter()
             .find(|r| r.id == id)

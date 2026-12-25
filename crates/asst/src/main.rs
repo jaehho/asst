@@ -29,7 +29,7 @@ use asst_core::api::{
 };
 use asst_core::fmt;
 use asst_core::github::FollowRename;
-use asst_core::store::{GH_LOG_KEEP, LogRow, Query, Replaced, Store, View};
+use asst_core::store::{GH_LOG_ALL, LogRow, Query, Replaced, Store, View};
 use asst_core::sync::Report;
 use asst_core::task::priority_level;
 use asst_core::track;
@@ -254,8 +254,8 @@ enum OnOff {
 
 #[derive(clap::Args)]
 struct LogArgs {
-    /// How many rows (the log keeps 500)
-    #[arg(short = 'n', long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
+    /// How many rows (the log keeps 1000 at the most)
+    #[arg(short = 'n', long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1000))]
     limit: u32,
     /// Only this repo's rows
     #[arg(long, value_name = "OWNER/REPO")]
@@ -780,7 +780,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         } => {
             // A row that is asked for by its number can be any the log keeps
             let limit = match text {
-                Some(_) => u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX),
+                Some(_) => GH_LOG_ALL,
                 None => limit,
             };
             let raw = match proxy

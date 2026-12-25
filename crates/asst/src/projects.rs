@@ -16,7 +16,7 @@
 use asst_core::api::{AsstProxy, LinkView, ListView, Settings};
 use asst_core::config;
 use asst_core::github::{FollowRename, follow_list_name, limits, short};
-use asst_core::store::{GH_LOG_KEEP, LabelTotal, LogRow, Store};
+use asst_core::store::{GH_LOG_ALL, GH_LOG_KEEP, LabelTotal, LogRow, Store};
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
@@ -159,8 +159,7 @@ pub async fn gather(proxy: &AsstProxy<'_>) -> anyhow::Result<Facts> {
     let settings: Settings = serde_json::from_str(&proxy.settings().await?)?;
     let mut warnings = Vec::new();
 
-    let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
-    let log = match proxy.link_log("", kept).await {
+    let log = match proxy.link_log("", GH_LOG_ALL).await {
         Ok(raw) => serde_json::from_str(&raw)?,
         Err(e) => {
             let why = if is_unknown_method(&e) {
