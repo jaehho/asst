@@ -487,6 +487,8 @@ pub enum Cmd {
     ReplacedIn(ReplacedText, client::Result<Option<Box<TaskView>>>),
     /// asstd's answer to `Msg::Restore`, with what `times_sent` was then.
     Restored(ReplacedText, u32, client::Result<Box<RestoredNotes>>),
+    /// asstd's answer to a task's delete, with its href.
+    Deleted(String, client::Result<()>),
     /// A list was deleted on the server: its href, and what to say.
     ListDeleted(String, client::Result<String>),
     Completed(String, client::Result<TaskView>),
@@ -1771,14 +1773,7 @@ impl Component for Window {
                 self.hidden.insert(href, Some(toast.clone()));
                 add_toast(w, toast);
             }
-            Msg::Undelete(href) => {
-                self.hidden.remove(&href);
-                // asstd is asked again about each, so one whose task was
-                // deleted meanwhile is dropped then.
-                for old in self.under_delete.drain(..) {
-                    sender.command_sender().emit(Cmd::Replaced(old));
-                }
-            }
+            Msg::Undelete(href) => self.unhide(&sender, &href),
             Msg::DeleteNow(href) => {
                 if self.hidden.contains_key(&href)
                     && self
@@ -1788,9 +1783,7 @@ impl Component for Window {
                         .any(|t| t.href == href)
                 {
                     let deleted = client::delete(&href);
-                    sender.oneshot_command(async move {
-                        Cmd::Toast(deleted.await.map(|()| String::new()))
-                    });
+                    sender.oneshot_command(async move { Cmd::Deleted(href, deleted.await) });
                 }
             }
             Msg::Duplicate(href) => {
@@ -2118,9 +2111,7 @@ impl Component for Window {
             Msg::Unadd(href) => {
                 self.hidden.insert(href.clone(), None);
                 let deleted = client::delete(&href);
-                sender.oneshot_command(
-                    async move { Cmd::Toast(deleted.await.map(|()| String::new())) },
-                );
+                sender.oneshot_command(async move { Cmd::Deleted(href, deleted.await) });
             }
             Msg::OpenUrl(url) => {
                 gtk::UriLauncher::new(&url).launch(
@@ -2864,6 +2855,13 @@ impl Component for Window {
                     self.reload(&sender);
                 }
             },
+            Cmd::Deleted(href, result) => {
+                if let Err(e) = result {
+                    toast(w, &e);
+                    self.unhide(&sender, &href);
+                    self.reload(&sender);
+                }
+            }
             Cmd::Typed(edit, result) => {
                 let here = w.editor.answered(&edit, result.is_ok());
                 match result {
@@ -3185,6 +3183,16 @@ impl Component for Window {
 }
 
 impl Window {
+    /// Show a task whose delete was undone or failed.
+    fn unhide(&mut self, sender: &ComponentSender<Self>, href: &str) {
+        self.hidden.remove(href);
+        // asstd is asked again about each, so one whose task was deleted
+        // meanwhile is dropped then.
+        for old in self.under_delete.drain(..) {
+            sender.command_sender().emit(Cmd::Replaced(old));
+        }
+    }
+
     /// Whether a delete waits for its toast to end.
     fn delete_held(&self) -> bool {
         self.hidden.values().any(Option::is_some)
