@@ -2469,7 +2469,10 @@ impl Component for Window {
                     && self.page() == "loading"
                     && !matches!(key, Key::Close | Key::Quit) => {}
             Msg::Key(key) => self.key(w, key, &sender),
-            Msg::Drive(command) => self.drive(w, &sender, &command),
+            Msg::Drive(command) => {
+                self.drive(w, &sender, &command);
+                eprintln!("drove: {command}");
+            }
             Msg::Dump(path) => self.dump(w, &path),
             Msg::CloseWindow => {
                 if self.prefs.background && w.tray.as_ref().is_some_and(|t| t.online()) {
@@ -4494,11 +4497,14 @@ impl Window {
         }
     }
 
+    /// A line starting `drive: ` says what it could not do; `scripts/dev drive`
+    /// then sends the command again, since the tasks may not be read yet.
+    ///
     /// Development builds: `nav today`, `key j`, `open <words>`, `reveal <words>`, `close`,
     /// `menu <words>`, `popup date|list|link|priority|reminders|menu|view|more`,
     /// `popdown`, `search <text>` and `searchfocus` (the open popover's search field),
     /// `title <text>`, `notes <text>`, `add`, `type <text>`,
-    /// `submit`, `select <words>`, `prefs`, `hide <view>`, `show <view>`,
+    /// `submit`, `select <words>`, `complete-selected`, `prefs`, `hide <view>`, `show <view>`,
     /// `tile-menu <view>`, `lists-menu` (the sidebar's `...`), `sort-lists`,
     /// `hidden-lists` (the Hidden lists row),
     /// `undo` (the toast's button), `find [text]`,
@@ -4516,19 +4522,25 @@ impl Window {
     /// No date section, open or shut).
     fn drive(&mut self, w: &mut Widgets, sender: &ComponentSender<Self>, command: &str) {
         let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
+        // The one with this title before one that only has the words in it.
         let task = |text: &str| {
             let text = text.to_lowercase();
-            self.open
-                .iter()
-                .chain(self.completed.iter().flatten())
-                .find(|t| t.task.summary.to_lowercase().contains(&text))
-                .map(|t| t.href.clone())
+            let tasks = || self.open.iter().chain(self.completed.iter().flatten());
+            let title = |t: &TaskView| t.task.summary.to_lowercase();
+            let found = tasks()
+                .find(|t| title(t) == text)
+                .or_else(|| tasks().find(|t| title(t).contains(&text)));
+            if found.is_none() {
+                eprintln!("drive: no task says {text:?}");
+            }
+            found.map(|t| t.href.clone())
         };
         let list = |name: &str| {
-            self.lists
-                .iter()
-                .find(|l| l.name.eq_ignore_ascii_case(name.trim()))
-                .map(|l| l.href.clone())
+            let found = (self.lists.iter()).find(|l| l.name.eq_ignore_ascii_case(name.trim()));
+            if found.is_none() {
+                eprintln!("drive: no list {name:?}");
+            }
+            found.map(|l| l.href.clone())
         };
         match verb {
             "clear" | "clear!" => {
@@ -4550,10 +4562,11 @@ impl Window {
                 }
             }
             // A list row's menu, as its right-click opens it.
-            "list-menu" => match list(arg) {
-                Some(h) => w.sidebar.open_list_menu(&h),
-                None => eprintln!("drive: no list {arg:?}"),
-            },
+            "list-menu" => {
+                if let Some(h) = list(arg) {
+                    w.sidebar.open_list_menu(&h);
+                }
+            }
             "delete-list" | "delete-list!" => {
                 if let Some(h) = list(arg) {
                     if verb == "delete-list" {
@@ -4781,6 +4794,8 @@ impl Window {
                     sender.input(Msg::SelectToggle(h));
                 }
             }
+            // The selection bar's Complete button.
+            "complete-selected" => sender.input(Msg::Batch(Batch::Complete)),
             "menu" => {
                 let Some(h) = task(arg) else { return };
                 let Some((_, row)) = w.rows.iter().find(|(x, _)| *x == h) else {
@@ -4797,6 +4812,7 @@ impl Window {
             "popup" => match arg {
                 "view" => w.view_button.popup(),
                 "more" => w.more_button.popup(),
+                _ if self.editing.is_none() => eprintln!("drive: no task is open"),
                 button => {
                     if !w.editor.popup(button) {
                         eprintln!("drive: no {button:?} button in the editor");
