@@ -1575,7 +1575,22 @@ impl Component for Window {
             }
             Msg::Typed(edit) => self.send_typed(&sender, edit),
             Msg::TakeBack(edit) => {
-                w.editor.take(&edit);
+                let task = self.find(&edit.href).or_else(|| self.find_uid(&edit.uid));
+                if let Some(back) = w.editor.take(&edit, task) {
+                    let said = match &edit.change.summary {
+                        Some(title) => format!("Title changed to {}", quoted(title)),
+                        None => "Notes changed".into(),
+                    };
+                    let toast = adw::Toast::builder()
+                        .title(glib::markup_escape_text(&said))
+                        .button_label("Undo")
+                        .timeout(4)
+                        .build();
+                    toast.connect_button_clicked(move |_| {
+                        tx.emit(Msg::TakeBack(Box::new(back.clone())));
+                    });
+                    add_toast(w, toast);
+                }
                 self.send_typed(&sender, edit);
             }
             Msg::Edit(href, change) => {
