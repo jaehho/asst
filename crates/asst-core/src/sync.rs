@@ -128,15 +128,45 @@ pub async fn push<R: Remote>(
     remote: &R,
     report: &mut Report,
 ) -> Result<(), SyncError> {
-    let pending = lock(store).pending()?;
-    for p in pending {
+    let queue = lock(store).pending()?;
+    let mut held = HashSet::new();
+    for Pending { href, .. } in queue {
+        // Read again: he may have edited it since, and sending another row
+        // may have changed this one.
+        let Some(p) = lock(store).pending_at(&href)? else {
+            continue;
+        };
+        if p.op == Op::Create && held.contains(&p.uid) {
+            continue;
+        }
         match push_one(store, remote, &p, true).await {
             Ok(()) => report.pushed += 1,
             Err(SyncError::Remote(e)) if e.is_fatal() => return Err(e.into()),
-            Err(e) => report.problems.push(format!("sending {}: {e}", p.href)),
+            Err(e) => {
+                report.problems.push(format!("sending {}: {e}", p.href));
+                // A moved task waits until its old file is gone, since what
+                // the phone changes there can only be taken along until it is
+                // sent. When the delete will never pass, it would wait for
+                // ever.
+                if p.op == Op::Delete && !refused_for_good(&e) {
+                    held.insert(p.uid);
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Whether the server would answer the same request the same way again, as it
+/// does when a list takes no deletes. Of the client errors, a timeout, a lock,
+/// "too early" and "too many requests" pass.
+fn refused_for_good(e: &SyncError) -> bool {
+    match e {
+        SyncError::Remote(RemoteError::Status(status)) => {
+            (400..500).contains(status) && !matches!(status, 408 | 423 | 425 | 429)
+        }
+        _ => false,
+    }
 }
 
 async fn fetch_one<R: Remote>(remote: &R, p: &Pending) -> Result<Option<Fetched>, RemoteError> {
@@ -169,12 +199,14 @@ async fn push_one<R: Remote>(
             if matches!(sent, Err(RemoteError::Conflict)) {
                 sent = match fetch_one(remote, p).await {
                     Ok(None) => Ok(()),
-                    Ok(Some(f)) if !is_task(&f, &p.uid) => {
+                    Ok(Some(f)) => {
                         lock(store).put_server(&p.list, &f.href, &f.etag, &f.data, Utc::now())?;
-                        return Ok(());
+                        if !is_task(&f, &p.uid) {
+                            return Ok(());
+                        }
+                        // Changed elsewhere since it was read; the delete still stands.
+                        remote.delete(&p.href, &f.etag).await
                     }
-                    // Changed elsewhere since it was read; the delete still stands.
-                    Ok(Some(f)) => remote.delete(&p.href, &f.etag).await,
                     Err(e) => Err(e),
                 };
             }
@@ -201,17 +233,21 @@ async fn push_one<R: Remote>(
                         return Err(RemoteError::NotFound.into());
                     };
                     lock(store).put_server(&p.list, &f.href, &f.etag, &f.data, Utc::now())?;
-                    let again = lock(store)
-                        .pending()?
-                        .into_iter()
-                        .find(|q| q.href == p.href);
+                    let again = lock(store).pending_at(&p.href)?;
                     if let (true, Some(q)) = (retry, again) {
                         return Box::pin(push_one(store, remote, &q, false)).await;
                     }
                 }
                 // Deleted on the server while edited here: the delete wins.
                 Err(RemoteError::NotFound) if p.op == Op::Update => lock(store).forget(&p.href)?,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    // A list takes a UID once. When another client moved the
+                    // task here too, the pull finds that file or has already.
+                    let refused = p.op == Op::Create && matches!(e, RemoteError::Status(_));
+                    if !(refused && lock(store).join_twin(p, Utc::now())?) {
+                        return Err(e.into());
+                    }
+                }
             }
         }
     }
@@ -406,9 +442,11 @@ pub(crate) mod fake {
         etag_counter: Mutex<u64>,
         /// Apply the next write but report a network failure.
         pub lose_next_response: Mutex<bool>,
-        /// What happens on this side once the next new file is stored and
-        /// before its answer arrives. It is given the file's href.
-        pub during_next_create: Mutex<Option<During>>,
+        /// What happens on this side once the next file is stored and before
+        /// the answer arrives. It is given the file's href.
+        pub during_next_write: Mutex<Option<During>>,
+        /// The status that answers a delete, in place of doing it.
+        pub refuse_deletes: Mutex<Option<u16>>,
         pub requests: Mutex<Vec<String>>,
     }
 
@@ -473,6 +511,18 @@ pub(crate) mod fake {
                 .map(|(_, d)| d.clone())
         }
 
+        pub fn etag(&self, href: &str) -> String {
+            let lists = self.lists.lock().unwrap();
+            lists[&Server::list_of(href)].objects[href].0.clone()
+        }
+
+        /// Every file of every list: its href and what is in it.
+        pub fn files(&self) -> Vec<(String, String)> {
+            let lists = self.lists.lock().unwrap();
+            let objects = lists.values().flat_map(|c| &c.objects);
+            objects.map(|(h, (_, d))| (h.clone(), d.clone())).collect()
+        }
+
         /// Whether the list has a task of the same UID under another name.
         fn holds_uid_of(&self, href: &str, ics: &str) -> bool {
             let uid = |data: &str| Task::from_ical(&Ical::parse(data)).map(|t| t.uid);
@@ -491,6 +541,13 @@ pub(crate) mod fake {
 
         fn log(&self, what: String) {
             self.requests.lock().unwrap().push(what);
+        }
+
+        fn happens(&self, href: &str) {
+            let during = self.during_next_write.lock().unwrap().take();
+            if let Some(during) = during {
+                during(href);
+            }
         }
 
         fn lose(&self) -> bool {
@@ -608,9 +665,7 @@ pub(crate) mod fake {
                 let etag = self.lists.lock().unwrap()[&Server::list_of(href)].objects[href]
                     .0
                     .clone();
-                if let Some(happens) = self.during_next_create.lock().unwrap().take() {
-                    happens(href);
-                }
+                self.happens(href);
                 if self.lose() {
                     Err(RemoteError::Network("connection reset".into()))
                 } else {
@@ -639,6 +694,7 @@ pub(crate) mod fake {
                     let etag = self.lists.lock().unwrap()[&Server::list_of(href)].objects[href]
                         .0
                         .clone();
+                    self.happens(href);
                     if self.lose() {
                         Err(RemoteError::Network("connection reset".into()))
                     } else {
@@ -662,15 +718,21 @@ pub(crate) mod fake {
             let result = match current {
                 None => Err(RemoteError::NotFound),
                 Some(e) if e != etag => Err(RemoteError::Conflict),
-                Some(_) => {
-                    self.remove_external(href);
-                    Ok(())
-                }
+                Some(_) => match *self.refuse_deletes.lock().unwrap() {
+                    Some(status) => Err(RemoteError::Status(status)),
+                    None => {
+                        self.remove_external(href);
+                        Ok(())
+                    }
+                },
             };
             async move { result }
         }
     }
 }
+
+#[cfg(test)]
+mod random;
 
 #[cfg(test)]
 mod tests {
@@ -681,8 +743,8 @@ mod tests {
 
     use super::fake::Server;
     use super::*;
-    use crate::task::Edit;
-    use crate::time::When;
+    use crate::task::{Edit, Status};
+    use crate::time::{Trigger, When};
 
     const LIST: &str = "/cal/inbox/";
 
@@ -947,7 +1009,7 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
             let (store, server) = two_lists().await;
             let new = add(&store, &edits);
             let here = store.clone();
-            *server.during_next_create.lock().unwrap() = Some(Box::new(move |href| {
+            *server.during_next_write.lock().unwrap() = Some(Box::new(move |href| {
                 deletes(&mut here.lock().unwrap(), href)
             }));
             settle(&store, &server).await;
@@ -961,7 +1023,7 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         let (store, server) = two_lists().await;
         let new = add(&store, &[Edit::Summary("Over there".into())]);
         let here = store.clone();
-        *server.during_next_create.lock().unwrap() = Some(Box::new(move |href| {
+        *server.during_next_write.lock().unwrap() = Some(Box::new(move |href| {
             here.lock().unwrap().move_to(href, "Work").unwrap();
         }));
         settle(&store, &server).await;
@@ -1028,6 +1090,286 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         assert!(server.data(&new.href).unwrap().contains("Not mine"));
         let mine = store.lock().unwrap().find(&new.task.uid).unwrap();
         assert!(server.data(&mine.href).unwrap().contains("Mine"));
+    }
+
+    /// The one file the server has of task A, and the one row here.
+    fn only_a(store: &Mutex<Store>, server: &Server) -> (String, Task) {
+        let of_a = |data: &str| {
+            let task = Task::from_ical(&Ical::parse(data)).unwrap();
+            (task.uid == "A").then_some(task)
+        };
+        let mut there = server
+            .files()
+            .into_iter()
+            .filter_map(|(href, data)| Some((href, of_a(&data)?)));
+        let (href, task) = there.next().unwrap();
+        assert_eq!(there.next(), None, "twice on the server");
+        let s = store.lock().unwrap();
+        let mut here = s.list_tasks(LIST).unwrap();
+        here.extend(s.list_tasks(WORK).unwrap());
+        here.retain(|r| r.task.uid == "A");
+        assert_eq!(here.len(), 1, "once here");
+        assert_eq!((&here[0].href, &here[0].task), (&href, &task));
+        (href, task)
+    }
+
+    #[tokio::test]
+    async fn a_move_takes_along_what_the_phone_changed() {
+        const A: &str = "/cal/inbox/A.ics";
+        let daily = |summary| {
+            phone_task("A", summary).replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO")
+        };
+        for route in [vec!["Work"], vec!["Work", "Inbox"]] {
+            let (store, server) = two_lists().await;
+            server.put_external(A, &daily("From the phone"));
+            settle(&store, &server).await;
+            {
+                let mut s = store.lock().unwrap();
+                s.complete(A, Utc::now()).unwrap();
+                let mut at = A.to_string();
+                for list in &route {
+                    at = s.move_to(&at, list).unwrap().href;
+                }
+                s.edit(&at, &[Edit::Priority(1)], Utc::now()).unwrap();
+            }
+            server.put_external(A, &daily("Renamed on the phone"));
+            settle(&store, &server).await;
+            let (href, task) = only_a(&store, &server);
+            assert_eq!(href.starts_with(WORK), route.len() == 1);
+            assert_eq!(task.summary, "Renamed on the phone");
+            // What was done here stays too, and is done once.
+            assert_eq!(task.priority, 1);
+            let next = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
+            assert_eq!(task.due, Some(When::Date { date: next }));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_on_its_way_when_the_task_is_moved_is_made_once() {
+        const A: &str = "/cal/inbox/A.ics";
+        let (store, server) = two_lists().await;
+        let daily = phone_task("A", "Daily").replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        server.put_external(A, &daily);
+        settle(&store, &server).await;
+        store.lock().unwrap().complete(A, Utc::now()).unwrap();
+        let here = store.clone();
+        *server.during_next_write.lock().unwrap() = Some(Box::new(move |href| {
+            here.lock().unwrap().move_to(href, "Work").unwrap();
+        }));
+        sync(&store, &server).await.unwrap();
+        // The phone has seen the completion, and puts the next day off.
+        let completed = server.data(A).unwrap();
+        server.put_external(A, &completed.replace("20260915", "20260920"));
+        settle(&store, &server).await;
+        let (href, task) = only_a(&store, &server);
+        assert!(href.starts_with(WORK));
+        let put_off = NaiveDate::from_ymd_opt(2026, 9, 20).unwrap();
+        assert_eq!(task.due, Some(When::Date { date: put_off }));
+    }
+
+    #[tokio::test]
+    async fn a_moved_task_waits_only_for_a_delete_that_may_still_pass() {
+        let answers = [
+            (403, false),
+            (405, false),
+            (408, true),
+            (423, true),
+            (425, true),
+            (429, true),
+            (503, true),
+        ];
+        for (status, waits) in answers {
+            let (store, server) = two_lists().await;
+            *server.refuse_deletes.lock().unwrap() = Some(status);
+            let moved = {
+                let mut s = store.lock().unwrap();
+                s.move_to("/cal/inbox/A.ics", "Work").unwrap().href
+            };
+            let r = sync(&store, &server).await.unwrap();
+            assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+            assert_eq!(server.data(&moved).is_none(), waits, "{status}");
+            *server.refuse_deletes.lock().unwrap() = None;
+            settle(&store, &server).await;
+            assert_eq!(only_a(&store, &server).0, moved);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completion_that_arrived_unanswered_is_not_done_again() {
+        const A: &str = "/cal/inbox/A.ics";
+        let (store, server) = two_lists().await;
+        let daily = phone_task("A", "Daily").replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        server.put_external(A, &daily);
+        settle(&store, &server).await;
+        {
+            let mut s = store.lock().unwrap();
+            s.edit(A, &[Edit::Summary("Titled here".into())], Utc::now())
+                .unwrap();
+            s.complete(A, Utc::now()).unwrap();
+        }
+        *server.lose_next_response.lock().unwrap() = true;
+        assert!(sync(&store, &server).await.is_err());
+        let arrived = server.data(A).unwrap();
+        server.put_external(A, &arrived.replace("Titled here", "Titled on the phone"));
+        settle(&store, &server).await;
+        let next = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
+        let due = only_a(&store, &server).1.due;
+        assert_eq!(due, Some(When::Date { date: next }));
+    }
+
+    /// "No date" clears the rule with the date, so one part of an edit can
+    /// match a server copy that never got the edit.
+    #[tokio::test]
+    async fn a_schedule_that_never_arrived_is_sent_whatever_else_the_phone_changed() {
+        const A: &str = "/cal/inbox/A.ics";
+        let day = |d| When::Date {
+            date: NaiveDate::from_ymd_opt(2026, 9, d).unwrap(),
+        };
+        let daily = "FREQ=DAILY";
+        for (rule, edits, due, status) in [
+            (
+                None,
+                vec![Edit::Due(None), Edit::Rrule(None)],
+                None,
+                Status::NeedsAction,
+            ),
+            (
+                Some(daily),
+                vec![Edit::Due(Some(day(20))), Edit::Rrule(Some(daily.into()))],
+                Some(day(20)),
+                Status::NeedsAction,
+            ),
+            (
+                None,
+                vec![Edit::Complete(Utc::now()), Edit::Due(Some(day(14)))],
+                Some(day(14)),
+                Status::Completed,
+            ),
+        ] {
+            let on_phone = |summary| match rule {
+                Some(r) => phone_task("A", summary)
+                    .replace("END:VTODO", &format!("RRULE:{r}\r\nEND:VTODO")),
+                None => phone_task("A", summary),
+            };
+            let (store, server) = two_lists().await;
+            server.put_external(A, &on_phone("Phone"));
+            settle(&store, &server).await;
+            store.lock().unwrap().edit(A, &edits, Utc::now()).unwrap();
+            server.put_external(A, &on_phone("Renamed on the phone"));
+            settle(&store, &server).await;
+            let sent = Task::from_ical(&Ical::parse(&server.data(A).unwrap())).unwrap();
+            assert_eq!(sent.summary, "Renamed on the phone");
+            assert_eq!((sent.due, sent.status), (due, status), "{edits:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reminder_that_arrived_unanswered_is_not_set_back() {
+        const A: &str = "/cal/inbox/A.ics";
+        let at = |h| When::Floating {
+            at: NaiveDate::from_ymd_opt(2030, 9, 14)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap(),
+        };
+        for completed in [false, true] {
+            let (store, server) = two_lists().await;
+            let daily =
+                phone_task("A", "Daily").replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+            server.put_external(A, &daily);
+            settle(&store, &server).await;
+            let left = {
+                let mut s = store.lock().unwrap();
+                let nine = Trigger::Absolute {
+                    at: at(9).instant(s.zone()),
+                };
+                let set = [Edit::Due(Some(at(9))), Edit::Alarms(vec![nine])];
+                s.edit(A, &set, Utc::now()).unwrap();
+                if completed {
+                    s.complete(A, Utc::now()).unwrap();
+                } else {
+                    s.edit(A, &[Edit::Due(Some(at(10)))], Utc::now()).unwrap();
+                }
+                s.get(A).unwrap().unwrap().task
+            };
+            *server.lose_next_response.lock().unwrap() = true;
+            assert!(sync(&store, &server).await.is_err());
+            settle(&store, &server).await;
+            let sent = Task::from_ical(&Ical::parse(&server.data(A).unwrap())).unwrap();
+            let rings = |t: &Task| {
+                t.alarms
+                    .iter()
+                    .map(|a| a.trigger.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                (sent.due.clone(), rings(&sent)),
+                (left.due.clone(), rings(&left))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_wins_over_a_delete_on_the_phone() {
+        let (store, server) = two_lists().await;
+        {
+            let mut s = store.lock().unwrap();
+            s.move_to("/cal/inbox/A.ics", "Work").unwrap();
+        }
+        server.remove_external("/cal/inbox/A.ics");
+        settle(&store, &server).await;
+        assert!(only_a(&store, &server).0.starts_with(WORK));
+    }
+
+    #[tokio::test]
+    async fn a_task_both_sides_moved_to_one_list_is_there_once() {
+        // The phone keeps the file's name, or gives it one of its own.
+        for name in ["/cal/work/A.ics", "/cal/work/phone.ics"] {
+            for known in [false, true] {
+                let (store, server) = two_lists().await;
+                server.put_external(name, &phone_task("A", "Renamed on the phone"));
+                if known {
+                    // Its new place was read before its old one was gone.
+                    let data = server.data(name).unwrap();
+                    let etag = server.etag(name);
+                    let mut s = store.lock().unwrap();
+                    s.put_server(WORK, name, &etag, &data, Utc::now()).unwrap();
+                }
+                server.remove_external("/cal/inbox/A.ics");
+                {
+                    let mut s = store.lock().unwrap();
+                    let moved = s.move_to("/cal/inbox/A.ics", "Work").unwrap();
+                    s.edit(&moved.href, &[Edit::Priority(1)], Utc::now())
+                        .unwrap();
+                    s.snooze(&moved.href, Utc::now()).unwrap();
+                }
+                sync(&store, &server).await.unwrap();
+                settle(&store, &server).await;
+                let (href, task) = only_a(&store, &server);
+                assert_eq!(href, name);
+                assert_eq!(task.summary, "Renamed on the phone");
+                assert_eq!(task.priority, 1);
+                assert_eq!(store.lock().unwrap().snoozed().unwrap()[0].0, name);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_task_keeps_what_the_phone_changed_after_an_unanswered_upload() {
+        let (store, server) = two_lists().await;
+        let new = add(&store, &[Edit::Summary("As typed".into())]);
+        *server.lose_next_response.lock().unwrap() = true;
+        assert!(sync(&store, &server).await.is_err());
+        let data = server.data(&new.href).unwrap();
+        server.put_external(&new.href, &data.replace("As typed", "Renamed on the phone"));
+        {
+            let mut s = store.lock().unwrap();
+            s.edit(&new.href, &[Edit::Priority(1)], Utc::now()).unwrap();
+        }
+        settle(&store, &server).await;
+        let task = row(&store, &new.href).task;
+        assert_eq!(task.summary, "Renamed on the phone");
+        assert_eq!(task.priority, 1);
     }
 
     #[tokio::test]
