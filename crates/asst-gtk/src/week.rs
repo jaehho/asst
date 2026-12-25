@@ -63,7 +63,6 @@ pub fn build_column(
             date: &range,
             note: &model::week_note(planned, n_events),
             day: o.plan.day,
-            today,
             step: DayStep::Week,
             actions: vec![daygrid::span_switch(true, tx).upcast()],
         },

@@ -21,5 +21,8 @@ gtk4-layer-shell = "0.8"
 # The tray icon: StatusNotifierItem and its menu over zbus, on relm4's runtime.
 ksni = "0.3"
 
+[dev-dependencies]
+asst-core = { workspace = true, features = ["testing"] }
+
 [build-dependencies]
 glib-build-tools = "0.22"

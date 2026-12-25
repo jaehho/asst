@@ -11,6 +11,10 @@ ExecStart=/usr/bin/asstd
 StateDirectory=asst
 Restart=on-failure
 RestartSec=5
+# A fault that comes back at every start is tried less and less often, down to
+# once a minute: each start still rings what is due before it fails.
+RestartSteps=4
+RestartMaxDelaySec=60
 NoNewPrivileges=true
 
 [Install]

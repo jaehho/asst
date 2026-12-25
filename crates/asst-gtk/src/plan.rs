@@ -457,6 +457,11 @@ pub fn ghost_at(href: &str, start: u32, duration: u32) {
     });
 }
 
+/// Whether a drag over the grid is showing where it would land.
+pub fn ghost_on_view() -> bool {
+    GHOST.with(|s| s.borrow().as_ref().is_some_and(|g| g.wrap.is_mapped()))
+}
+
 /// Hide the drop preview (the drive verbs, and a rebuild of the column).
 pub fn ghost_off() {
     GHOST.with(|s| {

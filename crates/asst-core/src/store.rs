@@ -2066,8 +2066,9 @@ fn not_shown(base: &str, edits: &[Edit], server: &Task, now: DateTime<Utc>, zone
         // the reminders too; so reminders set after one that stays, stay.
         let mut moves_reminders = false;
         left.retain(|e| {
-            let stays = !already_applied(&expected, server, e)
-                || (moves_reminders && matches!(e, Edit::Alarms(_)));
+            let sets_reminders = matches!(e, Edit::Alarms(_) | Edit::AcknowledgePast(_));
+            let stays =
+                !already_applied(&expected, server, e) || (moves_reminders && sets_reminders);
             moves_reminders |= stays && matches!(e, Edit::Due(_) | Edit::Complete(_));
             stays
         });
@@ -2096,6 +2097,7 @@ fn already_applied(expected: &Task, server: &Task, edit: &Edit) -> bool {
             };
             triggers(expected) == triggers(server)
         }
+        Edit::AcknowledgePast(_) => expected.alarms == server.alarms,
         Edit::LocationAlarms(_) => expected.location_alarms == server.location_alarms,
         Edit::Parent(_) => expected.parent == server.parent,
         Edit::Source(_) => expected.source == server.source,
@@ -2109,7 +2111,7 @@ mod tests {
 
     use super::*;
     use crate::github::Asked;
-    use crate::time::When;
+    use crate::time::{Trigger, When};
 
     fn ny() -> Tz {
         "America/New_York".parse().unwrap()
@@ -2301,6 +2303,50 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
         assert_eq!(due_day(&row), 16);
         assert!(row.pending);
+    }
+
+    /// The answer was lost, and by the next pull the phone has acknowledged
+    /// the reminder, or the new date itself did.
+    #[test]
+    fn an_acknowledged_reminder_shows_that_the_edit_arrived() {
+        const HREF: &str = "/cal/inbox/a.ics";
+        let on = |day| When::Date {
+            date: NaiveDate::from_ymd_opt(2026, 9, day).unwrap(),
+        };
+        let nine = |day| Utc.with_ymd_and_hms(2026, 9, day, 13, 0, 0).unwrap();
+        let daily = SERVER.replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        // It is noon on the 14th, so nine o'clock that day has gone by.
+        for (day, set) in [
+            (
+                15,
+                vec![Edit::Alarms(vec![Trigger::Absolute { at: nine(15) }])],
+            ),
+            (
+                14,
+                vec![
+                    Edit::Due(Some(on(12))),
+                    Edit::Alarms(vec![Trigger::Absolute { at: nine(12) }]),
+                    Edit::Due(Some(on(14))),
+                ],
+            ),
+        ] {
+            let mut s = store();
+            s.put_server("/cal/inbox/", HREF, "\"e1\"", &daily, now())
+                .unwrap();
+            s.edit(HREF, &set, now()).unwrap();
+            let sent = s.pending().unwrap()[0].body.clone();
+            let shown = if sent.contains("ACKNOWLEDGED:") {
+                sent
+            } else {
+                sent.replace("END:VALARM", "ACKNOWLEDGED:20260915T130100Z\r\nEND:VALARM")
+            };
+            s.put_server("/cal/inbox/", HREF, "\"e2\"", &shown, now())
+                .unwrap();
+            let task = s.get(HREF).unwrap().unwrap().task;
+            assert!(s.pending().unwrap().is_empty(), "nothing is sent again");
+            assert_eq!(task.alarm_instants(ny()), [nine(day)]);
+            assert!(task.unacknowledged_alarms(ny()).is_empty());
+        }
     }
 
     #[test]

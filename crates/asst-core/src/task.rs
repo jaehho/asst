@@ -8,9 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::ical::{Component, Ical, Property};
 use crate::recur;
-use crate::time::{Trigger, When, format_utc, parse_datetime, resolve_tzid, vtimezone};
+use crate::time::{Trigger, When, format_utc, parse_datetime, resolve, resolve_tzid, vtimezone};
 
 pub const PRODID: &str = "-//jaehho//asst//EN";
+
+/// An alarm missed by more than this (laptop off) is not worth a notification.
+pub const GRACE: Duration = Duration::hours(12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -259,6 +262,11 @@ fn location_alarm(alarm: &Component) -> Option<LocationAlarm> {
             .unwrap_or(100);
         (lat.trim().parse().ok()?, lon.trim().parse().ok()?, radius)
     };
+    // `nan` and `inf` parse too, but JSON, which the store keeps tasks in,
+    // has neither: one such place made every task unreadable.
+    if ![lat, lon].iter().all(|at: &f64| at.is_finite()) {
+        return None;
+    }
     Some(LocationAlarm {
         uid: alarm
             .property("UID")
@@ -318,11 +326,12 @@ fn location_valarm(a: &LocationAlarm) -> Component {
     alarm
 }
 
-/// When a trigger goes off, given the date a relative one hangs on.
-fn trigger_instant(trigger: &Trigger, due: Option<&When>, local: Tz) -> Option<DateTime<Utc>> {
+/// When a trigger goes off, given the date a relative one hangs on. None
+/// without that date, or for a time further off than dates go.
+pub fn trigger_instant(trigger: &Trigger, due: Option<&When>, local: Tz) -> Option<DateTime<Utc>> {
     match trigger {
         Trigger::Absolute { at } => Some(*at),
-        Trigger::Relative { offset, .. } => due.map(|w| alarm_base(w, local) + *offset),
+        Trigger::Relative { offset, .. } => alarm_base(due?, local).checked_add_signed(*offset),
     }
 }
 
@@ -330,7 +339,7 @@ fn trigger_instant(trigger: &Trigger, due: Option<&When>, local: Tz) -> Option<D
 /// uses for all-day reminders.
 fn alarm_base(w: &When, local: Tz) -> DateTime<Utc> {
     match w {
-        When::Date { date } => crate::time::resolve(
+        When::Date { date } => resolve(
             local,
             date.and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap()),
         ),
@@ -355,6 +364,9 @@ pub enum Edit {
     Rrule(Option<String>),
     /// Exactly these alarms: matching VALARMs are kept as they are.
     Alarms(Vec<Trigger>),
+    /// The alarms gone by at this moment have nothing left to remind of, on
+    /// any device.
+    AcknowledgePast(DateTime<Utc>),
     /// Exactly these location alarms, in this order.
     LocationAlarms(Vec<LocationAlarm>),
     Parent(Option<String>),
@@ -445,7 +457,7 @@ pub fn apply(
     local: Tz,
 ) -> Result<(), EditError> {
     for edit in edits {
-        apply_one(ical, edit, local)?;
+        apply_one(ical, edit, now, local)?;
     }
     if !edits.is_empty() {
         let todo = ical.todo_mut().ok_or(EditError::NoTodo)?;
@@ -455,7 +467,7 @@ pub fn apply(
     Ok(())
 }
 
-fn apply_one(ical: &mut Ical, edit: &Edit, local: Tz) -> Result<(), EditError> {
+fn apply_one(ical: &mut Ical, edit: &Edit, now: DateTime<Utc>, local: Tz) -> Result<(), EditError> {
     if let Edit::Due(Some(w)) = edit {
         ensure_vtimezone(ical, w);
     }
@@ -463,7 +475,7 @@ fn apply_one(ical: &mut Ical, edit: &Edit, local: Tz) -> Result<(), EditError> {
     match edit {
         Edit::Summary(s) => todo.set(Property::text("SUMMARY", s)),
         Edit::Description(d) => set_text(todo, "DESCRIPTION", d.as_deref()),
-        Edit::Due(due) => set_due(todo, due.as_ref(), local),
+        Edit::Due(due) => set_due(todo, due.as_ref(), now, local),
         // iOS writes 1/5/9 and leaves the property out for "none".
         Edit::Priority(0) => {
             todo.remove("PRIORITY");
@@ -490,6 +502,17 @@ fn apply_one(ical: &mut Ical, edit: &Edit, local: Tz) -> Result<(), EditError> {
             }
         },
         Edit::Alarms(triggers) => set_alarms(todo, triggers),
+        Edit::AcknowledgePast(at) => {
+            let due = todo.property("DUE").and_then(When::from_property);
+            for alarm in todo.components_mut().filter(|c| c.is("VALARM")) {
+                let rings = timed_trigger(alarm)
+                    .and_then(|t| trigger_instant(&t, due.as_ref(), local))
+                    .filter(|rings| rings <= at);
+                if rings.is_some() {
+                    ring_unless_past(alarm, rings, *at);
+                }
+            }
+        }
         Edit::LocationAlarms(alarms) => {
             let now: Vec<LocationAlarm> = todo
                 .components()
@@ -574,12 +597,17 @@ fn ensure_vtimezone(ical: &mut Ical, w: &When) {
 
 /// DUE. DTSTART is other clients' business: iOS keeps it equal to DUE and
 /// ignores it otherwise, so asst never reads or writes it and it rides along.
-fn set_due(todo: &mut Component, due: Option<&When>, local: Tz) {
+fn set_due(todo: &mut Component, due: Option<&When>, now: DateTime<Utc>, local: Tz) {
     let old_due = todo.property("DUE").and_then(When::from_property);
     let at_old_due = |t: &Option<Trigger>, old: &Option<When>| match (t, old) {
         (Some(Trigger::Absolute { at }), Some(old)) => *at == old.instant(local),
         _ => false,
     };
+    // The form of the rule's end depends on the due date beside it.
+    let rule = todo.property("RRULE").map(|p| p.value().to_string());
+    if let Some(rule) = rule.and_then(|r| recur::refit_until(&r, old_due.as_ref(), due, local)) {
+        todo.set(Property::new("RRULE", rule));
+    }
     match due {
         None => {
             todo.remove("DUE");
@@ -587,34 +615,65 @@ fn set_due(todo: &mut Component, due: Option<&When>, local: Tz) {
         }
         Some(new) => {
             todo.set(new.to_property("DUE"));
-            // The form of the rule's end depends on the due date beside it.
-            let rule = todo.property("RRULE").map(|p| p.value().to_string());
-            if let Some(rule) =
-                rule.and_then(|r| recur::refit_until(&r, old_due.as_ref(), new, local))
-            {
-                todo.set(Property::new("RRULE", rule));
-            }
             if !new.has_time() {
                 // "Remind me when it's due" has no time to go off at any more.
                 retain_alarms(todo, |t| !at_old_due(&t, &old_due));
             }
-            // An alarm at the old due time was "remind me when it's due".
             if let Some(old) = &old_due {
-                let (from, to) = (old.instant(local), new.instant(local));
-                if new.has_time() && from != to {
-                    for alarm in todo.components_mut().filter(|c| c.is("VALARM")) {
-                        let at_due = alarm
-                            .property("TRIGGER")
-                            .and_then(Trigger::from_property)
-                            .is_some_and(|t| matches!(t, Trigger::Absolute { at } if at == from));
-                        if at_due {
-                            alarm.set(Trigger::Absolute { at: to }.to_property());
-                            alarm.remove("ACKNOWLEDGED");
-                        }
-                    }
-                }
+                move_alarms_with_due(todo, old, new, now, local);
             }
         }
+    }
+}
+
+/// Take the absolute alarms along to a new due date. One at the old due time
+/// was "remind me when it's due" and goes to the new one. A repeating task's
+/// others belong to its day, as in `shift`, and go by whole days, to the same
+/// time on the clock. Two of them do not belong to it and stay: one set for
+/// after the old due day, and one set for before it that is still ahead and
+/// would never ring.
+fn move_alarms_with_due(
+    todo: &mut Component,
+    old: &When,
+    new: &When,
+    now: DateTime<Utc>,
+    local: Tz,
+) {
+    let (old_due, new_due) = (old.instant(local), new.instant(local));
+    let old_day = old.local_date(local);
+    let days = new.local_date(local) - old_day;
+    let repeats = todo.property("RRULE").is_some();
+    for alarm in todo.components_mut().filter(|c| c.is("VALARM")) {
+        let Some(Trigger::Absolute { at }) = timed_trigger(alarm) else {
+            continue;
+        };
+        if at == old_due {
+            if new_due != old_due {
+                alarm.set(Trigger::Absolute { at: new_due }.to_property());
+                alarm.remove("ACKNOWLEDGED");
+            }
+            continue;
+        }
+        let clock = at.with_timezone(&local).naive_local();
+        if !repeats || days.is_zero() || clock.date() > old_day {
+            continue;
+        }
+        let moved = resolve(local, clock + days);
+        if clock.date() < old_day && at > now && moved <= now {
+            continue;
+        }
+        alarm.set(Trigger::Absolute { at: moved }.to_property());
+        ring_unless_past(alarm, Some(moved), now);
+    }
+}
+
+/// Let a moved alarm ring again, unless `rings` has gone by at `now`: then
+/// there is nothing left to remind of, on any device.
+fn ring_unless_past(alarm: &mut Component, rings: Option<DateTime<Utc>>, now: DateTime<Utc>) {
+    if rings.is_some_and(|at| at <= now) {
+        alarm.set(Property::new("ACKNOWLEDGED", format_utc(&now)));
+    } else {
+        alarm.remove("ACKNOWLEDGED");
     }
 }
 
@@ -694,14 +753,7 @@ fn shift(todo: &mut Component, delta: Duration, now: DateTime<Utc>, local: Tz) {
             *at += delta;
             alarm.set(trigger.to_property());
         }
-        match trigger_instant(&trigger, due.as_ref(), local) {
-            Some(rings) if rings <= now => {
-                alarm.set(Property::new("ACKNOWLEDGED", format_utc(&now)));
-            }
-            _ => {
-                alarm.remove("ACKNOWLEDGED");
-            }
-        }
+        ring_unless_past(alarm, trigger_instant(&trigger, due.as_ref(), local), now);
     }
 }
 
@@ -790,6 +842,93 @@ UID:6C2F3A0B\r\nX-WR-ALARMUID:6C2F3A0B\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALEND
             "alarm identity kept: {out}"
         );
         assert!(out.contains("X-APPLE-SORT-ORDER:28\r\n"));
+    }
+
+    /// #85: `Pills every day !9am`, put off to another day.
+    #[test]
+    fn a_repeating_tasks_clock_time_reminder_moves_with_its_day() {
+        let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        let at = |m, d, h, min| resolve(ny(), day(m, d).and_hms_opt(h, min, 0).unwrap());
+        let date = |m, d| When::Date { date: day(m, d) };
+        let five_pm = |m, d| When::local(day(m, d).and_hms_opt(17, 0, 0).unwrap(), ny());
+        let task = |due: When, rule: Option<&str>, alarms: &[DateTime<Utc>]| {
+            let mut ical = new_ical("pills", now());
+            let absolute = |at: &DateTime<Utc>| Trigger::Absolute { at: *at };
+            let edits = [
+                Edit::Due(Some(due)),
+                Edit::Rrule(rule.map(str::to_string)),
+                Edit::Alarms(alarms.iter().map(absolute).collect()),
+            ];
+            apply(&mut ical, &edits, now(), ny()).unwrap();
+            ical.to_string()
+        };
+        let moved = |src: &str, due: When| {
+            let (_, t) = edited(src, &[Edit::Due(Some(due))]);
+            (t.alarm_instants(ny()), t.unacknowledged_alarms(ny()).len())
+        };
+        let daily = Some("FREQ=DAILY");
+
+        let pills = task(date(9, 15), daily, &[at(9, 15, 9, 0), at(9, 14, 20, 0)]);
+        assert_eq!(
+            moved(&pills, date(9, 18)),
+            (vec![at(9, 18, 9, 0), at(9, 17, 20, 0)], 2)
+        );
+        assert_eq!(moved(&pills, five_pm(9, 16)).0[0], at(9, 16, 9, 0));
+        assert_eq!(
+            moved(&pills, date(11, 2)).0[0],
+            at(11, 2, 9, 0),
+            "nine o'clock still, with the clocks changed"
+        );
+        // It is noon on the 14th.
+        let missed = task(date(9, 11), daily, &[at(9, 11, 9, 0)]);
+        assert_eq!(
+            moved(&missed, date(9, 14)),
+            (vec![at(9, 14, 9, 0)], 0),
+            "gone by on the new day: silent, as after completing"
+        );
+
+        let timed = task(five_pm(9, 15), daily, &[at(9, 15, 17, 0), at(9, 15, 9, 0)]);
+        assert_eq!(
+            moved(&timed, five_pm(9, 16)).0,
+            [at(9, 16, 17, 0), at(9, 16, 9, 0)]
+        );
+        let later = When::local(day(9, 15).and_hms_opt(18, 0, 0).unwrap(), ny());
+        assert_eq!(
+            moved(&timed, later).0,
+            [at(9, 15, 18, 0), at(9, 15, 9, 0)],
+            "the same day: only the one at the due time"
+        );
+
+        let once = task(date(9, 15), None, &[at(9, 15, 9, 0)]);
+        assert_eq!(moved(&once, date(9, 18)).0, [at(9, 15, 9, 0)]);
+
+        let day_before = task(five_pm(9, 16), daily, &[at(9, 15, 17, 0)]);
+        assert_eq!(
+            moved(&day_before, five_pm(9, 17)).0,
+            [at(9, 16, 17, 0)],
+            "moved to the old due time, and still a day before"
+        );
+        let both = task(five_pm(9, 16), daily, &[at(9, 15, 17, 0), at(9, 16, 17, 0)]);
+        assert_eq!(
+            moved(&both, five_pm(9, 17)).0,
+            [at(9, 16, 17, 0), at(9, 17, 17, 0)]
+        );
+
+        for (due, alarm, new, why) in [
+            (11, at(9, 14, 13, 0), 14, "overdue, and set for later today"),
+            (11, at(9, 15, 9, 0), 15, "overdue, and set for tomorrow"),
+            (15, at(9, 14, 12, 1), 14, "ahead by a minute"),
+        ] {
+            let src = task(date(9, due), daily, &[alarm]);
+            assert_eq!(moved(&src, date(9, new)), (vec![alarm], 1), "{why}");
+        }
+
+        let nine = task(date(9, 15), daily, &[at(9, 15, 9, 0)]);
+        assert_eq!(
+            moved(&nine, date(9, 14)),
+            (vec![at(9, 14, 9, 0)], 0),
+            "its own day's: gone by today, and right again from the next one on"
+        );
     }
 
     #[test]
@@ -1115,6 +1254,31 @@ DUE;VALUE=DATE:202609{day}\r\nRRULE:FREQ=DAILY;UNTIL={until}\r\nEND:VTODO\r\nEND
             }
             let t = Task::from_ical(&ical).unwrap();
             assert_eq!(t.status, Status::Completed, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_last_day_stays_when_the_due_date_goes_and_another_is_set() {
+        let ny_20 = "FREQ=DAILY;UNTIL=20260921T035959Z";
+        let evening = at_clock("America/New_York", 20, 30);
+        for (tzid, end) in [
+            ("America/New_York", "20260921T035959Z"),
+            ("Europe/Lisbon", "20260920T225959Z"),
+            ("Asia/Seoul", "20260920T145959Z"),
+        ] {
+            let zone: Tz = tzid.parse().unwrap();
+            let mut ical = Ical::parse(IOS);
+            let edits = [
+                Edit::Due(Some(evening.clone())),
+                Edit::Rrule(Some(ny_20.into())),
+                Edit::Due(None),
+            ];
+            apply(&mut ical, &edits, now(), zone).unwrap();
+            let rule = |ical: &Ical| Task::from_ical(ical).unwrap().rrule.unwrap();
+            assert_eq!(rule(&ical), "FREQ=DAILY;UNTIL=20260920", "{tzid}");
+            let morning = Edit::Due(Some(at_clock(tzid, 9, 0)));
+            apply(&mut ical, &[morning], now(), zone).unwrap();
+            assert_eq!(rule(&ical), format!("FREQ=DAILY;UNTIL={end}"), "{tzid}");
         }
     }
 

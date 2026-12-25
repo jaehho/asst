@@ -18,16 +18,13 @@ use asst_core::config::first_snooze;
 use asst_core::event::EventView;
 use asst_core::fmt;
 use asst_core::store::Row;
-use asst_core::task::{Task, priority_level};
+use asst_core::task::{GRACE, Task, priority_level};
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use futures_util::StreamExt;
 use zbus::{DBusError, Variant};
 
 use crate::daemon::Daemon;
-
-/// An alarm missed by more than this (laptop off) is not worth a notification.
-const GRACE: chrono::Duration = chrono::Duration::hours(12);
 
 /// How much of a task's notes, or an event's place, a notification carries.
 const NOTE_CHARS: usize = 120;
@@ -167,7 +164,13 @@ pub async fn run(daemon: Arc<Daemon>, conn: zbus::Connection) {
         }
     };
     let shown: Shown = Arc::default();
-    tokio::spawn(buttons(daemon.clone(), proxy.clone(), shown.clone()));
+    tokio::join!(
+        buttons(daemon.clone(), proxy.clone(), shown.clone()),
+        ring_each_when_due(&daemon, &proxy, &shown),
+    );
+}
+
+async fn ring_each_when_due(daemon: &Daemon, proxy: &NotificationsProxy<'_>, shown: &Shown) {
     let _ = daemon
         .store()
         .prune_fired(Utc::now() - chrono::Duration::days(30));
@@ -175,12 +178,10 @@ pub async fn run(daemon: Arc<Daemon>, conn: zbus::Connection) {
     let mut outage = Outage::default();
     loop {
         let now = Utc::now();
-        let (due, next) = collect(&daemon, now);
-        let notify = |what: What, replaces| {
-            let (proxy, daemon) = (&proxy, &daemon);
-            async move { show(proxy, daemon, &what, replaces).await }
-        };
-        ring(&daemon, due, &shown, &mut outage, started, notify).await;
+        let (due, next) = collect(daemon, now);
+        let notify =
+            |what: What, replaces| async move { show(proxy, daemon, &what, replaces).await };
+        ring(daemon, due, shown, &mut outage, started, notify).await;
         let wait = next
             .and_then(|n| (n - Utc::now()).to_std().ok())
             .unwrap_or(Duration::from_secs(60))
@@ -667,6 +668,53 @@ mod tests {
         };
         let href = daemon.add(&spec).unwrap().task.href;
         (daemon, href)
+    }
+
+    /// #84: one alarm absurdly far off ended the loop, and with it every
+    /// reminder.
+    #[test]
+    fn odd_files_from_the_server_do_not_stop_the_others_from_ringing() {
+        let at = ago(5);
+        let (daemon, href) = with_task(vec![Trigger::Absolute { at }]);
+        let calendar = RemoteList {
+            href: "/cal/events/".into(),
+            name: "Personal".into(),
+            color: None,
+            order: None,
+            sync_token: None,
+            ctag: None,
+            writable: true,
+        };
+        daemon.store().apply_calendars(&[calendar]).unwrap();
+        for seed in 0..200 {
+            let name = format!("odd-{seed}");
+            let mut store = daemon.store();
+            let task = asst_core::odd_files::task(&name, seed);
+            let to = format!("/cal/work/{name}.ics");
+            store
+                .put_server("/cal/work/", &to, "1", &task, Utc::now())
+                .unwrap();
+            let event = asst_core::odd_files::event(&name, seed);
+            let to = format!("/cal/events/{name}.ics");
+            store.put_event("/cal/events/", &to, "1", &event).unwrap();
+        }
+        let now = Utc::now();
+        let (due, _) = collect(&daemon, now);
+        assert!(due.iter().any(|r| r.what.href() == href && r.at == at));
+        let local = now.with_timezone(&daemon.zone());
+        for ring in due {
+            match &ring.what {
+                What::Task(row) => body(&row.task, None, local),
+                What::Event(event) => event_body(event, local),
+            };
+        }
+        // What asstd passes on for the window to draw.
+        for row in daemon.store().list_tasks("/cal/work/").unwrap() {
+            body(&row.task, None, local);
+        }
+        for event in daemon.store().events_on(local.date_naive()).unwrap() {
+            event_body(&event, local);
+        }
     }
 
     /// One pass of `run` against a notification server that is up or not.

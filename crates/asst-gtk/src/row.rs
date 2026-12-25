@@ -33,6 +33,12 @@ pub fn dragging() -> Option<String> {
     DRAGGING.with(|d| d.borrow().clone())
 }
 
+/// No drag is in the air: it ended, or its row left the window, after which
+/// nothing would say that it ended.
+pub fn forget_drag() {
+    DRAGGING.with(|d| *d.borrow_mut() = None);
+}
+
 pub struct RowOpts {
     pub now: DateTime<Tz>,
     pub show_list: bool,
@@ -97,18 +103,38 @@ fn origin_caption(
     (!text.is_empty()).then_some((text, tip))
 }
 
-/// The change a schedule picker's answer makes, or none.
-pub fn schedule_change(before: &TaskView, s: &Schedule) -> Option<Change> {
-    schedule_step(&Schedule::of(&before.task), s)
+/// The date picker for task `t`. It stays open over several answers, and each
+/// sends only what it changed from the one before, starting from the task as
+/// the picker opened: the task as shown elsewhere stands still while it is
+/// open, and another client may change a field the person did not touch,
+/// which keeps that change.
+pub fn date_picker(t: &TaskView, sunday_first: bool, tx: &Tx) -> gtk::Popover {
+    let (tx, href) = (tx.clone(), t.href.clone());
+    let shown = RefCell::new(Schedule::of(&t.task));
+    let zone = pickers::zone();
+    pickers::date_popover(
+        Schedule::of(&t.task),
+        DateOpts {
+            sunday_first,
+            full: true,
+            clear: false,
+        },
+        move |s| {
+            if let Some(c) = schedule_step(&shown.replace(s.clone()), &s, zone) {
+                tx.emit(Msg::Edit(href.clone(), Box::new(c)));
+            }
+        },
+    )
 }
 
 /// The fields `s` changes from `before`, or none.
-fn schedule_step(before: &Schedule, s: &Schedule) -> Option<Change> {
+fn schedule_step(before: &Schedule, s: &Schedule, zone: Tz) -> Option<Change> {
     let mut c = Change::default();
     if s.due != before.due {
         c.due = Some(s.due.clone());
     }
-    if s.rrule != before.rrule {
+    // The end of a repeat goes along with a new due date in asstd by itself.
+    if s.rrule != before.with_due(s.due.clone(), zone).rrule {
         c.rrule = Some(s.rrule.clone());
     }
     (c != Change::default()).then_some(c)
@@ -319,8 +345,10 @@ pub fn task_row(t: &TaskView, o: &RowOpts, tx: &Tx) -> gtk::ListBoxRow {
                 src.set_icon(Some(&gtk::WidgetPaintable::new(Some(&item))), 12, 12);
             }
         });
-        drag.connect_drag_end(|_, _, _| {
-            DRAGGING.with(|d| *d.borrow_mut() = None);
+        let tx = tx.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            forget_drag();
+            tx.emit(Msg::Resume);
         });
         row.add_controller(drag);
     }
@@ -412,11 +440,7 @@ pub enum Picker {
 }
 
 /// Pop up picker `kind` for task `t` on its row in `window`: `anchor`,
-/// the row its menu hung from, if it is still there. Each answer of the
-/// date picker sends only what it changed from the one before, starting
-/// from the task as the picker opened: another client may change the task
-/// while the picker is open, and a field the person did not touch keeps
-/// that change.
+/// the row its menu hung from, if it is still there.
 #[allow(clippy::too_many_arguments)]
 pub fn show_picker(
     kind: Picker,
@@ -430,23 +454,7 @@ pub fn show_picker(
 ) {
     let h = t.href.clone();
     let picker = match kind {
-        Picker::Date => {
-            let (tx, h) = (tx.clone(), h.clone());
-            let shown = RefCell::new(Schedule::of(&t.task));
-            pickers::date_popover(
-                Schedule::of(&t.task),
-                DateOpts {
-                    sunday_first,
-                    full: true,
-                    clear: false,
-                },
-                move |s| {
-                    if let Some(c) = schedule_step(&shown.replace(s.clone()), &s) {
-                        tx.emit(Msg::Edit(h.clone(), Box::new(c)));
-                    }
-                },
-            )
-        }
+        Picker::Date => date_picker(t, sunday_first, tx),
         Picker::List => {
             let make = {
                 let (tx, h) = (tx.clone(), h.clone());
@@ -710,11 +718,13 @@ pub fn publish_item(repo: &str, href: &str, tx: &Tx) -> gtk::Widget {
 
 #[cfg(test)]
 mod tests {
+    use asst_core::time::When;
+
     use super::*;
 
     #[test]
     fn a_picker_answer_sends_only_what_it_changed() {
-        let day = |d| asst_core::time::When::Date {
+        let day = |d| When::Date {
             date: chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap(),
         };
         let shown = Schedule {
@@ -727,10 +737,68 @@ mod tests {
         };
         // A repeat another client set while the picker was open is not in
         // the change, so it stays (#41).
-        let c = schedule_step(&shown, &moved).expect("the date changed");
+        let c = schedule_step(&shown, &moved, Tz::UTC).expect("the date changed");
         assert_eq!(c.due, Some(Some(day(16))));
         assert_eq!(c.rrule, None);
-        assert_eq!(schedule_step(&moved, &moved), None);
+        assert_eq!(schedule_step(&moved, &moved, Tz::UTC), None);
+    }
+
+    /// #74: a repeat written in New York, its due date changed step by step in
+    /// one picker on a machine elsewhere.
+    #[test]
+    fn a_repeat_keeps_its_last_day_through_each_step_of_a_picker() {
+        let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 9, d).unwrap();
+        let at = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        let ny: Tz = "America/New_York".parse().unwrap();
+        for zone in [ny, Tz::Europe__Lisbon, Tz::Asia__Seoul] {
+            let last_day = |s: &Schedule| {
+                let rule = s.rrule.as_deref().unwrap();
+                let end = model::Repeat::parse(rule, s.due.as_ref(), zone)
+                    .unwrap()
+                    .end;
+                (fmt::repeat_label(rule, s.due.as_ref(), zone), end)
+            };
+            let ends_on = |d| {
+                let label = format!("daily until Sep {d} 2026");
+                (label, model::End::Until(day(d)))
+            };
+            let time = |s: &Schedule, h| model::at_time(s.due.as_ref(), at(h, 0), day(1), zone);
+            let no_time = |s: &Schedule| When::Date {
+                date: s.due.as_ref().unwrap().local_date(zone),
+            };
+            let mut s = Schedule {
+                due: Some(When::local(day(14).and_time(at(20, 30)), ny)),
+                rrule: Some("FREQ=DAILY;UNTIL=20260921T035959Z".into()),
+            };
+            assert_eq!(last_day(&s), ends_on(20), "{zone}");
+
+            let mut step = |change: &dyn Fn(&Schedule) -> When| {
+                let next = s.with_due(Some(change(&s)), zone);
+                let sent = schedule_step(&s, &next, zone).expect("the due date changed");
+                assert_eq!(sent.due, Some(next.due.clone()), "{zone}");
+                assert_eq!(sent.rrule, None, "{zone}: the repeat was not touched");
+                s = next;
+                last_day(&s)
+            };
+            assert_eq!(step(&|s| time(s, 18)), ends_on(20), "{zone}");
+            assert_eq!(step(&no_time), ends_on(20), "{zone}, all day");
+            let other_day = |s: &Schedule| model::on_date(s.due.as_ref(), day(17), zone);
+            assert_eq!(step(&other_day), ends_on(20), "{zone}, another day");
+            assert_eq!(step(&|s| time(s, 9)), ends_on(20), "{zone}, its own time");
+            assert_eq!(step(&|s| time(s, 20)), ends_on(20), "{zone}, another time");
+
+            // An end picked in Custom goes out as its day, and stays.
+            let picked = Schedule {
+                rrule: Some("FREQ=DAILY;UNTIL=20260922".into()),
+                ..s.clone()
+            };
+            let sent = schedule_step(&s, &picked, zone).expect("the repeat changed");
+            assert_eq!((sent.due, sent.rrule), (None, Some(picked.rrule.clone())));
+            let all_day = picked.with_due(Some(no_time(&picked)), zone);
+            assert_eq!(last_day(&all_day), ends_on(22), "{zone}");
+            let sent = schedule_step(&picked, &all_day, zone).expect("the due date changed");
+            assert_eq!(sent.rrule, None, "{zone}");
+        }
     }
 
     fn text(origin: &str, issue: Option<u32>) -> Option<String> {

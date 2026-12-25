@@ -14,7 +14,7 @@ use asst_core::api::{
 use asst_core::caldav::{self, Account, CalDav, RemoteError, RemoteList};
 use asst_core::config::{self, AccountConfig, Config};
 use asst_core::github::{self, ReplacedNotes};
-use asst_core::quickadd::{self, Kind};
+use asst_core::quickadd::{self, Kind, Reminder};
 use asst_core::store::{GH_LOG_KEEP, GhLinkRow, LogRow, Query, Row, Store, StoreError};
 use asst_core::sync::{self, Report, SyncError};
 use asst_core::task::{Edit, priority_from_level};
@@ -696,21 +696,10 @@ impl Daemon {
             .ok_or_else(|| Error::Invalid(format!("not a date: {t:?}")))
     }
 
-    /// The reminder a task with a due time gets unless it has its own: at
-    /// that time, as iOS gives one, or the set minutes before it.
     fn due_alarm(&self, due: &Option<When>) -> Option<Trigger> {
-        let due = due.as_ref().filter(|d| d.has_time())?;
-        let cfg = self.config();
-        cfg.alarm_at_due.then(|| match cfg.alarm_before {
-            0 => Trigger::Absolute {
-                at: due.instant(self.zone()),
-            },
-            // Relative, as quick add's `!30m` is, so it moves with the date.
-            minutes => Trigger::Relative {
-                offset: -chrono::Duration::minutes(i64::from(minutes)),
-                from_due: false,
-            },
-        })
+        self.config()
+            .default_reminder()
+            .on(due.as_ref(), self.zone())
     }
 
     pub fn add(&self, spec: &AddSpec) -> Result<Added> {
@@ -762,28 +751,40 @@ impl Daemon {
             Some(t) => rrule_from_text(t, self.now_local())?,
             None => None,
         };
-        if let Some(r) = spec
+        let rrule = spec
             .rrule
             .clone()
             .or(repeat)
-            .or_else(|| parsed.as_ref().and_then(|p| p.rrule.clone()))
-        {
+            .or_else(|| parsed.as_ref().and_then(|p| p.rrule.clone()));
+        let repeats = rrule.is_some();
+        if let Some(r) = rrule {
             if due.is_none() {
                 return Err(Error::Invalid("a repeating task needs a due date".into()));
             }
             edits.push(Edit::Rrule(Some(r)));
         }
+        let reminder = match (&spec.alarms, &parsed) {
+            (Some(_), _) => None,
+            (None, Some(p)) => Some(p.reminder(
+                due.as_ref(),
+                repeats,
+                self.config().default_reminder(),
+                now.with_timezone(&self.zone()),
+            )),
+            (None, None) => Some(Reminder::Default(self.due_alarm(&due), None)),
+        };
         let alarms = match &spec.alarms {
             Some(a) => a.clone(),
-            None => parsed
-                .as_ref()
-                .and_then(|p| p.alarm.clone())
-                .or_else(|| self.due_alarm(&due))
-                .into_iter()
+            None => reminder
+                .iter()
+                .filter_map(|r| r.trigger().cloned())
                 .collect(),
         };
         if !alarms.is_empty() {
             edits.push(Edit::Alarms(alarms));
+        }
+        if matches!(reminder, Some(Reminder::FromNext(_))) {
+            edits.push(Edit::AcknowledgePast(now));
         }
         edits.push(Edit::Source(Some(source.clone())));
         let mut store = self.store();
@@ -2285,6 +2286,133 @@ mod tests {
         while events.try_recv().is_ok() {}
         daemon.set_zone(lisbon);
         assert!(events.try_recv().is_err(), "the same zone again is no news");
+    }
+
+    /// #62: the card and `--due` send the date beside the text.
+    #[test]
+    fn a_typed_reminder_is_for_the_date_sent_beside_the_text() {
+        let zone: Tz = "America/New_York".parse().unwrap();
+        let (daemon, _events) = in_zone(zone);
+        let day = daemon.now_local().date_naive() + chrono::Duration::days(3);
+        let at = |h, m| asst_core::time::resolve(zone, day.and_hms_opt(h, m, 0).unwrap());
+        let rings = |text: &str, due: When| {
+            let spec = AddSpec {
+                text: text.into(),
+                parse: true,
+                list: Some("work".into()),
+                due: Some(due),
+                ..AddSpec::default()
+            };
+            let task = daemon.add(&spec).unwrap().task.task;
+            task.unacknowledged_alarms(zone)
+        };
+        let three = When::local(day.and_hms_opt(15, 0, 0).unwrap(), zone);
+        assert_eq!(rings("Dentist !9am", When::Date { date: day }), [at(9, 0)]);
+        assert_eq!(rings("Dentist !9am", three.clone()), [at(9, 0)]);
+        assert_eq!(rings("Dentist !30m", three.clone()), [at(14, 30)]);
+        assert_eq!(rings("Dentist !", three), [at(15, 0)]);
+    }
+
+    /// A zone where it is noon now, so that 9am has gone by and 3pm has not
+    /// whenever the test runs.
+    fn noon_zone() -> Tz {
+        use chrono::Timelike;
+        // POSIX names count west of Greenwich as plus.
+        let west = i64::from(Utc::now().hour()) - 12;
+        format!("Etc/GMT{west:+}").parse().unwrap()
+    }
+
+    /// #62: due today, added after the time of its reminder.
+    #[test]
+    fn a_repeating_tasks_reminder_stays_on_its_day_and_does_not_ring_at_once() {
+        let zone = noon_zone();
+        let (daemon, _events) = in_zone(zone);
+        let today = daemon.now_local().date_naive();
+        let on = |days: i64, h, m| {
+            let day = today + chrono::Duration::days(days);
+            asst_core::time::resolve(zone, day.and_hms_opt(h, m, 0).unwrap())
+        };
+        let spec = |text: &str| AddSpec {
+            text: text.into(),
+            parse: true,
+            list: Some("work".into()),
+            ..AddSpec::default()
+        };
+        let due = Some(When::Date { date: today });
+        for (from, spec, h, m) in [
+            ("the text", spec("Pills every day !9am"), 9, 0),
+            (
+                "the Date button",
+                AddSpec {
+                    due: due.clone(),
+                    rrule: Some("FREQ=DAILY".into()),
+                    ..spec("Pills !9am")
+                },
+                9,
+                0,
+            ),
+            (
+                "--repeat",
+                AddSpec {
+                    due_text: Some("today".into()),
+                    repeat_text: Some("every day".into()),
+                    ..spec("Pills !30m")
+                },
+                8,
+                30,
+            ),
+        ] {
+            let task = daemon.add(&spec).unwrap().task;
+            assert_eq!(task.task.alarm_instants(zone), [on(0, h, m)], "{from}");
+            let copy = daemon.duplicate(&task.href).unwrap();
+            for task in [&task, &copy] {
+                let rings = task.task.unacknowledged_alarms(zone);
+                assert!(
+                    rings.is_empty(),
+                    "{from}: silent here, copied, on the phone"
+                );
+            }
+            let task = daemon.complete(&task.href).unwrap();
+            assert_eq!(
+                task.task.unacknowledged_alarms(zone),
+                [on(1, h, m)],
+                "{from}"
+            );
+        }
+    }
+
+    /// #62: a reminder that would be for a moment gone by.
+    #[test]
+    fn a_typed_reminder_gone_by_gives_way_to_the_default() {
+        let zone = noon_zone();
+        let (daemon, _events) = in_zone(zone);
+        let today = daemon.now_local().date_naive();
+        let at = |days: i64, h| {
+            let day = today + chrono::Duration::days(days);
+            asst_core::time::resolve(zone, day.and_hms_opt(h, 0, 0).unwrap())
+        };
+        let rings = |text: &str| {
+            let spec = AddSpec {
+                text: text.into(),
+                parse: true,
+                list: Some("work".into()),
+                ..AddSpec::default()
+            };
+            daemon
+                .add(&spec)
+                .unwrap()
+                .task
+                .task
+                .unacknowledged_alarms(zone)
+        };
+        assert!(rings("Milk today !30m").is_empty(), "nothing to ring for");
+        assert_eq!(rings("Call today 3pm !1d"), [at(0, 15)]);
+        assert_eq!(rings("Call today 3pm !9am"), [at(0, 15)]);
+        assert_eq!(rings("Gym today !9am"), [at(1, 9)], "no time of its own");
+        daemon.config.write().unwrap().alarm_before = 60;
+        assert_eq!(rings("Call today 3pm !9am"), [at(0, 14)]);
+        daemon.config.write().unwrap().alarm_at_due = false;
+        assert!(rings("Call today 3pm !9am").is_empty());
     }
 
     /// What counts as today follows the zone. These two are 25 hours

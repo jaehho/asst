@@ -788,6 +788,34 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         );
     }
 
+    /// #84: one file the server let through stopped every later round.
+    #[tokio::test]
+    async fn odd_files_on_the_server_do_not_stop_a_round() {
+        const EVENTS: &str = "/cal/events/";
+        let (store, server) = setup();
+        server.add_calendar(EVENTS, "Personal");
+        for seed in 0..100 {
+            let name = format!("odd-{seed}");
+            server.put_external(
+                &format!("{LIST}{name}.ics"),
+                &crate::odd_files::task(&name, seed),
+            );
+            server.put_external(
+                &format!("{EVENTS}{name}.ics"),
+                &crate::odd_files::event(&name, seed),
+            );
+        }
+        let r = sync(&store, &server).await.unwrap();
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        let new = store
+            .lock()
+            .unwrap()
+            .create("Inbox", &[Edit::Summary("Made here".into())], Utc::now())
+            .unwrap();
+        sync(&store, &server).await.unwrap();
+        assert!(server.data(&new.href).is_some());
+    }
+
     #[tokio::test]
     async fn edits_on_both_sides_merge() {
         let (store, server) = setup();

@@ -676,12 +676,9 @@ fn parse_home(body: &str) -> Result<Home, ParseResponseError> {
             href,
             name,
             // Apple writes #RRGGBBAA; the alpha is noise.
-            color: text_of(child(prop, NS_APPLE, "calendar-color")).map(|c| {
-                if c.len() == 9 && c.starts_with('#') {
-                    c[..7].to_string()
-                } else {
-                    c
-                }
+            color: text_of(child(prop, NS_APPLE, "calendar-color")).map(|c| match c.get(..7) {
+                Some(rgb) if c.len() == 9 && c.starts_with('#') => rgb.to_string(),
+                _ => c,
             }),
             order: text_of(child(prop, NS_APPLE, "calendar-order")).and_then(|o| o.parse().ok()),
             sync_token: text_of(child(prop, NS_DAV, "sync-token")),
@@ -970,6 +967,9 @@ mod tests {
         // VEVENT only, and a collection that names no set, which takes both.
         let names: Vec<&str> = home.calendars.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Personal", "Family"]);
+        // Nine bytes with none of them alpha: kept, not cut inside `가`.
+        let odd = parse_home(&body.replace("#3C6DFFFF", "#abcde가")).unwrap();
+        assert_eq!(odd.lists[0].color.as_deref(), Some("#abcde가"));
     }
 
     #[test]

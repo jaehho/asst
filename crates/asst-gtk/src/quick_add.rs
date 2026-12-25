@@ -7,13 +7,13 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use asst_core::api::{AddSpec, Added, ListView};
+use asst_core::api::{Added, ListView, Settings};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, gdk, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp};
 
-use crate::addcard::{AddCard, Target};
+use crate::addcard::{AddCard, Sent, Target};
 use crate::client;
 use crate::prefs::Prefs;
 
@@ -45,7 +45,7 @@ pub struct Widgets {
 
 #[derive(Debug)]
 pub enum Msg {
-    Add(Box<AddSpec>),
+    Add(Box<Sent>),
     MakeList(String),
     Close,
 }
@@ -53,8 +53,9 @@ pub enum Msg {
 #[derive(Debug)]
 pub enum Cmd {
     Lists(client::Result<Vec<ListView>>),
+    Settings(client::Result<Settings>),
     ListMade(client::Result<ListView>),
-    Added(client::Result<Box<Added>>),
+    Added(Box<Sent>, client::Result<Box<Added>>),
 }
 
 impl Component for QuickAdd {
@@ -92,7 +93,7 @@ impl Component for QuickAdd {
         let card = {
             let (add, close) = (sender.clone(), sender.clone());
             AddCard::new(
-                move |spec| add.input(Msg::Add(Box::new(spec))),
+                move |sent| add.input(Msg::Add(Box::new(sent))),
                 move || close.input(Msg::Close),
             )
         };
@@ -173,6 +174,7 @@ impl Component for QuickAdd {
         root.present();
         card.focus();
         sender.oneshot_command(async { Cmd::Lists(client::lists().await) });
+        sender.oneshot_command(async { Cmd::Settings(client::settings().await) });
 
         ComponentParts {
             model: QuickAdd {
@@ -192,14 +194,13 @@ impl Component for QuickAdd {
         _root: &gtk::Window,
     ) {
         match msg {
-            Msg::Add(spec) => {
+            Msg::Add(sent) => {
                 if self.busy {
                     return;
                 }
                 self.busy = true;
-                sender.oneshot_command(async move {
-                    Cmd::Added(client::add(&spec).await.map(Box::new))
-                });
+                let added = client::add(&sent.spec);
+                sender.oneshot_command(async move { Cmd::Added(sent, added.await.map(Box::new)) });
             }
             Msg::MakeList(name) => {
                 let color = crate::ui::unused_color(self.colors.iter().map(|c| Some(c.as_str())));
@@ -257,7 +258,13 @@ impl Component for QuickAdd {
                 }
             }
             Cmd::Lists(Err(e)) => say(&e, true),
-            Cmd::Added(result) => {
+            // An asstd that doesn't answer is said by the lists.
+            Cmd::Settings(settings) => {
+                if let Ok(s) = settings {
+                    widgets.card.set_default_reminder(s.default_reminder());
+                }
+            }
+            Cmd::Added(sent, result) => {
                 self.busy = false;
                 if let Ok(added) = &result
                     && Prefs::load().remember_list
@@ -281,7 +288,10 @@ impl Component for QuickAdd {
                         ),
                         false,
                     ),
-                    Err(e) => say(&e, true),
+                    Err(e) => {
+                        widgets.card.put_back(*sent);
+                        say(&e, true);
+                    }
                 }
                 self.keep_open.set(false);
             }
