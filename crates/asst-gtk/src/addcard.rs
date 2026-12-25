@@ -557,7 +557,7 @@ impl AddCard {
     }
 
     /// Something is typed that is no task yet.
-    fn holds_draft(&self) -> bool {
+    pub fn holds_draft(&self) -> bool {
         !self.entry.text().trim().is_empty() || !self.notes_text().trim().is_empty()
     }
 

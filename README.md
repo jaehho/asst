@@ -58,6 +58,8 @@ IDs are the shortest unambiguous UID prefix shown in listings. `--json` works ev
 hl.exec_cmd("asst-gtk --background") -- in hl.on("hyprland.start", ...)
 ```
 
+**The window, ready to add** (`asst-gtk add`): shows the window with the add card open and the keyboard in its title, starting asst first if it isn't running. A card that is already open keeps what you typed. `gapplication action dev.jaeho.Asst add-task` does the same without going through the wrapper `make install` puts in `~/.local/bin`, which may rebuild first.
+
 **Quick add** (`asst-gtk quick-add`): a layer-shell popup with the same card. Enter adds, Shift+Enter (or the Keep adding button, Ctrl+K) adds and stays open, Esc closes, and running it again closes it. It can start in the list it added to last (Preferences → More options → Quick add remembers the list). Bind it in Hyprland:
 
 ```lua

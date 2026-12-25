@@ -87,6 +87,30 @@ pub fn run(start: Start) {
     app.run::<Window>(());
 }
 
+/// `asst-gtk add`: ask the bus for the `add-task` action, which starts asst
+/// first when it isn't running. The compositor's activation token, when the
+/// command was given one, goes along so the window may take focus.
+pub fn show_add_card() -> Result<(), glib::Error> {
+    let app_id = crate::devel::app_id();
+    let platform = glib::VariantDict::new(None);
+    if let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN") {
+        platform.insert("activation-token", token);
+    }
+    let no_parameter: Vec<glib::Variant> = Vec::new();
+    gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)?.call_sync(
+        Some(app_id),
+        &format!("/{}", app_id.replace('.', "/")),
+        "org.freedesktop.Application",
+        "ActivateAction",
+        Some(&("add-task", no_parameter, platform.end()).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        -1,
+        None::<&gio::Cancellable>,
+    )?;
+    Ok(())
+}
+
 /// Whether an instance owns the app's name on the session bus.
 fn running(app_id: &str) -> bool {
     let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) else {
@@ -263,6 +287,9 @@ pub enum Msg {
     /// Show the window at a task: the `open-task` action, as a reminder's
     /// notification sends it.
     OpenTask(String),
+    /// Show the window with the add card open: the `add-task` action. A card
+    /// already open keeps what is in it.
+    AddTask,
     /// Show the window at a day in the Day view: the `open-day` action, as
     /// an event's reminder sends it.
     OpenDay(chrono::NaiveDate),
@@ -524,6 +551,8 @@ pub struct Window {
     adding: Option<Target>,
     /// The add card is folding away.
     add_folding: bool,
+    /// `add-task` came before the tasks did: the card opens with them.
+    add_once_loaded: bool,
     select_mode: bool,
     selected: HashSet<String>,
     completing: HashMap<String, Completing>,
@@ -1050,6 +1079,11 @@ impl Component for Window {
                 }
             });
             relm4::main_application().add_action(&open);
+            // For a key that shows the window to add a task.
+            let add = gio::SimpleAction::new("add-task", None);
+            let add_tx = tx.clone();
+            add.connect_activate(move |_, _| add_tx.emit(Msg::AddTask));
+            relm4::main_application().add_action(&add);
             // An event's reminder shows its day.
             let day = gio::SimpleAction::new("open-day", Some(glib::VariantTy::STRING));
             let day_tx = tx.clone();
@@ -1187,6 +1221,7 @@ impl Component for Window {
             refocus: Refocus::Keep,
             adding: None,
             add_folding: false,
+            add_once_loaded: false,
             select_mode: false,
             selected: HashSet::new(),
             completing: HashMap::new(),
@@ -2186,6 +2221,19 @@ impl Component for Window {
                 w.window.present();
                 sender.input(Msg::Reveal(id));
             }
+            Msg::AddTask => {
+                let hidden = !w.window.is_visible();
+                w.window.present();
+                match self.page() {
+                    "tasks" => {
+                        self.show_add_again(w, &sender, hidden);
+                        return;
+                    }
+                    "loading" => self.add_once_loaded = true,
+                    // Signing in, or an error, is in the card's place.
+                    _ => {}
+                }
+            }
             Msg::OpenDay(day) => {
                 w.window.present();
                 sender.input(Msg::Navigate(Nav::Day));
@@ -2435,6 +2483,10 @@ impl Component for Window {
                         }
                     }
                     Err(e) => self.error = Some(e),
+                }
+                if std::mem::take(&mut self.add_once_loaded) && self.page() == "tasks" {
+                    self.show_add(w, &sender, None);
+                    return;
                 }
             }
             Cmd::CompletedLoaded(generation, result) => {
@@ -3091,6 +3143,50 @@ impl Window {
         self.shown = 0;
         self.render(w, sender, false);
         w.add_card.focus();
+    }
+
+    /// `show_add` for a call from outside the window, which may find it in
+    /// any state: a card already open stays where it is, and what covers the
+    /// card or holds the keyboard makes way. An open dialog stays, since
+    /// closing one drops what was typed in it; the card is ready behind it.
+    fn show_add_again(&mut self, w: &mut Widgets, sender: &ComponentSender<Self>, hidden: bool) {
+        ui::close_popovers();
+        if w.outer.is_collapsed() {
+            w.outer.set_show_sidebar(false);
+        }
+        let open = still_open(
+            self.adding.as_ref(),
+            hidden,
+            w.add_card.holds_draft(),
+            self.now().date_naive(),
+        );
+        self.show_add(w, sender, open);
+        if let Some(dialog) = w.window.visible_dialog() {
+            let card = w.add_card.clone();
+            dialog.connect_closed(move |_| {
+                if card.root.is_mapped() {
+                    card.focus();
+                }
+            });
+        }
+    }
+
+    /// The page of `Widgets::stack` to show: the tasks, or what stands in
+    /// for them.
+    fn page(&self) -> &'static str {
+        let signed_out = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.state == SyncState::NoAccount);
+        if self.error.is_some() {
+            "error"
+        } else if signed_out {
+            "signin"
+        } else if !self.loaded {
+            "loading"
+        } else {
+            "tasks"
+        }
     }
 
     /// A list's icon, or none; kept with the window's prefs.
@@ -3760,22 +3856,14 @@ impl Window {
             w.view_button.remove_css_class("filtered");
         }
 
-        let signed_out = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.state == SyncState::NoAccount);
-        let page = if let Some(e) = &self.error {
+        let page = self.page();
+        if let Some(e) = &self.error {
             w.error_page
                 .set_description(Some(&glib::markup_escape_text(e)));
-            "error"
-        } else if signed_out {
+        }
+        if page == "signin" {
             self.render_sign_in(w);
-            "signin"
-        } else if !self.loaded {
-            "loading"
-        } else {
-            "tasks"
-        };
+        }
         w.stack.set_visible_child_name(page);
         w.view_button.set_visible(page == "tasks");
         // The ⋮ menu is a list's: select, edit, delete.
@@ -5185,6 +5273,22 @@ fn add_target(nav: &Nav, inbox: Option<&str>, today: NaiveDate, viewed: NaiveDat
     }
 }
 
+/// Where the add card still is for `add-task` to leave it, or none to open it
+/// where the view adds. Hiding the window added what the card held, so it
+/// starts over then. So does an empty one whose day has passed: left open
+/// overnight, it would date the next task yesterday.
+fn still_open(
+    adding: Option<&Target>,
+    hidden: bool,
+    holds_draft: bool,
+    today: NaiveDate,
+) -> Option<Target> {
+    let passed = |t: &Target| matches!(t, Target::Day(day) if *day < today);
+    adding
+        .filter(|t| !hidden && (holds_draft || !passed(t)))
+        .cloned()
+}
+
 /// A task's title as a file name: no slashes or control characters, not too long.
 fn file_name(title: &str) -> String {
     let name: String = title
@@ -5628,5 +5732,30 @@ mod tests {
             add_target(&Nav::Inbox, inbox, today, viewed),
             Target::List("/u/inbox/".into())
         );
+    }
+
+    #[test]
+    fn add_task_leaves_an_open_card_where_it_is_unless_its_day_passed_unused() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 18).unwrap();
+        let friday = Target::Day(today + Days::days(5));
+        let yesterday = Target::Day(today - Days::days(1));
+        let list = Target::List("/u/work/".into());
+        // (open at, window hidden, something typed) -> left there
+        for (adding, hidden, typed, left) in [
+            (None, false, false, false),
+            (Some(&friday), false, false, true),
+            (Some(&friday), false, true, true),
+            (Some(&list), false, false, true),
+            (Some(&yesterday), false, true, true),
+            (Some(&yesterday), false, false, false),
+            (Some(&friday), true, false, false),
+        ] {
+            let expected = adding.filter(|_| left).cloned();
+            assert_eq!(
+                still_open(adding, hidden, typed, today),
+                expected,
+                "{adding:?} hidden: {hidden} typed: {typed}"
+            );
+        }
     }
 }
