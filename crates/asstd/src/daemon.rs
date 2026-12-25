@@ -205,10 +205,11 @@ pub enum Event {
 impl Daemon {
     pub fn new(
         config: Config,
-        store: Store,
+        mut store: Store,
         zone: Tz,
     ) -> (Arc<Daemon>, tokio::sync::mpsc::UnboundedReceiver<Event>) {
         let (events, rx) = tokio::sync::mpsc::unbounded_channel();
+        store.set_inbox(config.inbox.clone());
         let state = if config.account.is_some() {
             SyncState::Idle
         } else {
@@ -516,30 +517,15 @@ impl Daemon {
 
     // -- reads ------------------------------------------------------------------
 
-    /// Whether quick add files to this list when none is named: the one
-    /// `config.inbox` names, else a list called Inbox, else the first.
+    /// Whether quick add files to this list when none is named.
     pub fn is_inbox(&self, href: &str) -> bool {
-        self.inbox(&self.store()).as_deref() == Some(href)
-    }
-
-    fn inbox(&self, store: &Store) -> Option<String> {
-        let lists = store.lists().ok()?;
-        let writable = || lists.iter().filter(|l| l.writable);
-        match self.config().inbox {
-            Some(name) => store.find_list(&name).ok().map(|l| l.href),
-            None => None,
-        }
-        .or_else(|| {
-            writable()
-                .find(|l| l.name.eq_ignore_ascii_case("inbox"))
-                .map(|l| l.href.clone())
-        })
-        .or_else(|| writable().next().map(|l| l.href.clone()))
+        let inbox = self.store().inbox();
+        inbox.is_ok_and(|i| i.as_deref() == Some(href))
     }
 
     pub fn lists(&self) -> Result<Vec<ListView>> {
         let store = self.store();
-        let inbox = self.inbox(&store);
+        let inbox = store.inbox()?;
         let counts = store.counts()?;
         Ok(store
             .lists()?
@@ -797,8 +783,8 @@ impl Daemon {
             .or_else(|| parsed.as_ref().and_then(|p| p.list.clone()))
         {
             Some(l) => store.find_list(&l)?.href,
-            None => self
-                .inbox(&store)
+            None => store
+                .inbox()?
                 .ok_or_else(|| Error::Invalid("there are no lists yet; sync first".into()))?,
         };
         let row = store.create(&list, &edits, now)?;
@@ -1425,6 +1411,7 @@ impl Daemon {
         };
         let before = self.config();
         let cfg = self.update_config(|cfg| apply_settings(cfg, change, inbox))?;
+        self.store().set_inbox(cfg.inbox.clone());
         if cfg.interval != before.interval {
             self.settings_changed.notify_one();
         }
@@ -1466,9 +1453,7 @@ impl Daemon {
     }
 
     fn reset_store(&self) -> Result<()> {
-        let mut store = self.store();
-        store.apply_lists(&[])?;
-        drop(store);
+        self.store().forget_lists()?;
         self.wake_github.notify_one();
         self.wake_reminder_loops();
         self.emit(Event::Changed);

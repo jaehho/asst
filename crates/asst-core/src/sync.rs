@@ -414,10 +414,13 @@ async fn pull_calendar<R: Remote>(
 
 #[cfg(test)]
 pub(crate) mod fake {
-    //! A CalDAV server in memory, with sync tokens and ETags that behave
-    //! like sabre's.
+    //! A CalDAV server in memory that answers as Nextcloud 35 does (asked on
+    //! 2026-12-25): a file's ETag is a hash of what is in it, so one that was
+    //! moved away and back has the ETag it had, and a list in the trash bin
+    //! is not in the home but still takes and gives files.
 
     use std::collections::BTreeMap;
+    use std::hash::{DefaultHasher, Hash, Hasher};
     use std::sync::Mutex;
 
     use super::*;
@@ -430,6 +433,7 @@ pub(crate) mod fake {
         objects: BTreeMap<String, (String, String)>,
         /// (token, href) for every change, deletions included.
         log: Vec<(u64, String)>,
+        in_trash: bool,
     }
 
     type During = Box<dyn FnOnce(&str) + Send>;
@@ -439,7 +443,6 @@ pub(crate) mod fake {
         lists: Mutex<BTreeMap<String, Collection>>,
         /// Hrefs of the collections that hold events, not tasks.
         calendars: Mutex<Vec<String>>,
-        etag_counter: Mutex<u64>,
         /// Apply the next write but report a network failure.
         pub lose_next_response: Mutex<bool>,
         /// What happens on this side once the next file is stored and before
@@ -474,6 +477,16 @@ pub(crate) mod fake {
             self.calendars.lock().unwrap().push(href.into());
         }
 
+        /// The phone deletes a list, which goes to the trash bin.
+        pub fn trash_list(&self, href: &str) {
+            self.lists.lock().unwrap().get_mut(href).unwrap().in_trash = true;
+        }
+
+        /// The same where the trash bin is turned off.
+        pub fn purge_list(&self, href: &str) {
+            self.lists.lock().unwrap().remove(href).unwrap();
+        }
+
         /// The calendar is gone from the home, as a delete elsewhere leaves it.
         pub fn remove_calendar(&self, href: &str) {
             self.lists.lock().unwrap().remove(href);
@@ -486,7 +499,9 @@ pub(crate) mod fake {
 
         /// A write from another client (the phone).
         pub fn put_external(&self, href: &str, data: &str) {
-            let etag = self.next_etag();
+            let mut hash = DefaultHasher::new();
+            data.hash(&mut hash);
+            let etag = format!("\"{:x}\"", hash.finish());
             let mut lists = self.lists.lock().unwrap();
             let c = lists.get_mut(&Server::list_of(href)).unwrap();
             c.token += 1;
@@ -512,14 +527,38 @@ pub(crate) mod fake {
         }
 
         pub fn etag(&self, href: &str) -> String {
-            let lists = self.lists.lock().unwrap();
-            lists[&Server::list_of(href)].objects[href].0.clone()
+            self.found(href).unwrap()
         }
 
-        /// Every file of every list: its href and what is in it.
+        /// The ETag of a file that is there.
+        fn found(&self, href: &str) -> Result<String, RemoteError> {
+            let lists = self.lists.lock().unwrap();
+            let c = lists.get(&Server::list_of(href));
+            let file = c.and_then(|c| c.objects.get(href));
+            file.map(|(etag, _)| etag.clone())
+                .ok_or(RemoteError::NotFound)
+        }
+
+        fn has_list(&self, list: &str) -> Result<(), RemoteError> {
+            match self.lists.lock().unwrap().contains_key(list) {
+                true => Ok(()),
+                false => Err(RemoteError::NotFound),
+            }
+        }
+
+        /// What a request with `If-Match` meets.
+        fn matches(&self, href: &str, etag: &str) -> Result<(), RemoteError> {
+            match self.found(href)? == etag {
+                true => Ok(()),
+                false => Err(RemoteError::Conflict),
+            }
+        }
+
+        /// Every file of every list in the home: its href and what is in it.
         pub fn files(&self) -> Vec<(String, String)> {
             let lists = self.lists.lock().unwrap();
-            let objects = lists.values().flat_map(|c| &c.objects);
+            let shown = lists.values().filter(|c| !c.in_trash);
+            let objects = shown.flat_map(|c| &c.objects);
             objects.map(|(h, (_, d))| (h.clone(), d.clone())).collect()
         }
 
@@ -531,12 +570,6 @@ pub(crate) mod fake {
                 .objects
                 .iter()
                 .any(|(name, (_, data))| name != href && uid(data) == wanted)
-        }
-
-        fn next_etag(&self) -> String {
-            let mut n = self.etag_counter.lock().unwrap();
-            *n += 1;
-            format!("\"etag-{n}\"")
         }
 
         fn log(&self, what: String) {
@@ -564,6 +597,7 @@ pub(crate) mod fake {
                 .lock()
                 .unwrap()
                 .iter()
+                .filter(|(_, c)| !c.in_trash)
                 .map(|(href, c)| RemoteList {
                     href: href.clone(),
                     name: c.name.clone(),
@@ -589,12 +623,11 @@ pub(crate) mod fake {
         ) -> impl Future<Output = Result<Changes, RemoteError>> + Send {
             self.log(format!("REPORT {list} {token:?}"));
             let lists = self.lists.lock().unwrap();
-            let c = &lists[list];
-            let result = match token
-                .map(|t| t.strip_prefix("sync/").and_then(|n| n.parse::<u64>().ok()))
-            {
-                Some(None) => Err(RemoteError::InvalidToken),
-                Some(Some(since)) => {
+            let since = token.map(|t| t.strip_prefix("sync/").and_then(|n| n.parse::<u64>().ok()));
+            let result = match (lists.get(list), since) {
+                (None, _) => Err(RemoteError::NotFound),
+                (_, Some(None)) => Err(RemoteError::InvalidToken),
+                (Some(c), Some(Some(since))) => {
                     let mut changes = Changes {
                         token: Some(format!("sync/{}", c.token)),
                         ..Default::default()
@@ -613,7 +646,7 @@ pub(crate) mod fake {
                     }
                     Ok(changes)
                 }
-                None => Ok(Changes {
+                (Some(c), None) => Ok(Changes {
                     token: Some(format!("sync/{}", c.token)),
                     changed: c
                         .objects
@@ -634,18 +667,19 @@ pub(crate) mod fake {
         ) -> impl Future<Output = Result<Vec<Fetched>, RemoteError>> + Send {
             self.log(format!("MULTIGET {}", hrefs.len()));
             let lists = self.lists.lock().unwrap();
-            let c = &lists[list];
-            let out = hrefs
-                .iter()
-                .filter_map(|h| {
-                    c.objects.get(h).map(|(e, d)| Fetched {
-                        href: h.clone(),
-                        etag: e.clone(),
-                        data: d.clone(),
+            let out = lists.get(list).ok_or(RemoteError::NotFound).map(|c| {
+                hrefs
+                    .iter()
+                    .filter_map(|h| {
+                        c.objects.get(h).map(|(e, d)| Fetched {
+                            href: h.clone(),
+                            etag: e.clone(),
+                            data: d.clone(),
+                        })
                     })
-                })
-                .collect();
-            async move { Ok(out) }
+                    .collect()
+            });
+            async move { out }
         }
 
         fn create(
@@ -654,17 +688,16 @@ pub(crate) mod fake {
             ics: &str,
         ) -> impl Future<Output = Result<Option<String>, RemoteError>> + Send {
             self.log(format!("PUT create {href}"));
-            let exists = self.data(href).is_some();
-            let result = if exists {
+            let result = if let Err(e) = self.has_list(&Server::list_of(href)) {
+                Err(e)
+            } else if self.data(href).is_some() {
                 Err(RemoteError::Conflict)
             } else if self.holds_uid_of(href, ics) {
                 // RFC 4791's no-uid-conflict, which Nextcloud enforces.
                 Err(RemoteError::Status(409))
             } else {
                 self.put_external(href, ics);
-                let etag = self.lists.lock().unwrap()[&Server::list_of(href)].objects[href]
-                    .0
-                    .clone();
+                let etag = self.etag(href);
                 self.happens(href);
                 if self.lose() {
                     Err(RemoteError::Network("connection reset".into()))
@@ -682,26 +715,15 @@ pub(crate) mod fake {
             etag: &str,
         ) -> impl Future<Output = Result<Option<String>, RemoteError>> + Send {
             self.log(format!("PUT update {href}"));
-            let current = self.lists.lock().unwrap()[&Server::list_of(href)]
-                .objects
-                .get(href)
-                .map(|(e, _)| e.clone());
-            let result = match current {
-                None => Err(RemoteError::NotFound),
-                Some(e) if e != etag => Err(RemoteError::Conflict),
-                Some(_) => {
-                    self.put_external(href, ics);
-                    let etag = self.lists.lock().unwrap()[&Server::list_of(href)].objects[href]
-                        .0
-                        .clone();
-                    self.happens(href);
-                    if self.lose() {
-                        Err(RemoteError::Network("connection reset".into()))
-                    } else {
-                        Ok(Some(etag))
-                    }
+            let result = self.matches(href, etag).and_then(|()| {
+                self.put_external(href, ics);
+                let etag = self.etag(href);
+                self.happens(href);
+                match self.lose() {
+                    true => Err(RemoteError::Network("connection reset".into())),
+                    false => Ok(Some(etag)),
                 }
-            };
+            });
             async move { result }
         }
 
@@ -711,21 +733,15 @@ pub(crate) mod fake {
             etag: &str,
         ) -> impl Future<Output = Result<(), RemoteError>> + Send {
             self.log(format!("DELETE {href}"));
-            let current = self.lists.lock().unwrap()[&Server::list_of(href)]
-                .objects
-                .get(href)
-                .map(|(e, _)| e.clone());
-            let result = match current {
-                None => Err(RemoteError::NotFound),
-                Some(e) if e != etag => Err(RemoteError::Conflict),
-                Some(_) => match *self.refuse_deletes.lock().unwrap() {
+            let result = self.matches(href, etag).and_then(|()| {
+                match *self.refuse_deletes.lock().unwrap() {
                     Some(status) => Err(RemoteError::Status(status)),
                     None => {
                         self.remove_external(href);
                         Ok(())
                     }
-                },
-            };
+                }
+            });
             async move { result }
         }
     }
@@ -1077,9 +1093,9 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         let (href, task) = there.next().unwrap();
         assert_eq!(there.next(), None, "twice on the server");
         let s = store.lock().unwrap();
-        let mut here = s.list_tasks(LIST).unwrap();
-        here.extend(s.list_tasks(WORK).unwrap());
-        here.retain(|r| r.task.uid == "A");
+        let lists = s.lists().unwrap();
+        let rows = lists.iter().flat_map(|l| s.list_tasks(&l.href).unwrap());
+        let here: Vec<_> = rows.filter(|r| r.task.uid == "A").collect();
         assert_eq!(here.len(), 1, "once here");
         assert_eq!((&here[0].href, &here[0].task), (&href, &task));
         (href, task)
@@ -1087,7 +1103,6 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
 
     #[tokio::test]
     async fn a_move_takes_along_what_the_phone_changed() {
-        const A: &str = "/cal/inbox/A.ics";
         let daily = |summary| {
             phone_task("A", summary).replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO")
         };
@@ -1118,7 +1133,6 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
 
     #[tokio::test]
     async fn an_edit_on_its_way_when_the_task_is_moved_is_made_once() {
-        const A: &str = "/cal/inbox/A.ics";
         let (store, server) = two_lists().await;
         let daily = phone_task("A", "Daily").replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
         server.put_external(A, &daily);
@@ -1168,7 +1182,6 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
 
     #[tokio::test]
     async fn a_completion_that_arrived_unanswered_is_not_done_again() {
-        const A: &str = "/cal/inbox/A.ics";
         let (store, server) = two_lists().await;
         let daily = phone_task("A", "Daily").replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
         server.put_external(A, &daily);
@@ -1193,7 +1206,6 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
     /// match a server copy that never got the edit.
     #[tokio::test]
     async fn a_schedule_that_never_arrived_is_sent_whatever_else_the_phone_changed() {
-        const A: &str = "/cal/inbox/A.ics";
         let day = |d| When::Date {
             date: NaiveDate::from_ymd_opt(2026, 9, d).unwrap(),
         };
@@ -1237,7 +1249,6 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
 
     #[tokio::test]
     async fn a_reminder_that_arrived_unanswered_is_not_set_back() {
-        const A: &str = "/cal/inbox/A.ics";
         let at = |h| When::Floating {
             at: NaiveDate::from_ymd_opt(2030, 9, 14)
                 .unwrap()
@@ -1370,6 +1381,62 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
             assert_eq!((copies(LIST), copies(WORK)), (1, 0));
             assert!(server.data(&href).is_none(), "the first file went");
         }
+    }
+
+    const A: &str = "/cal/inbox/A.ics";
+
+    /// #82. What happens to the list on the server, after what.
+    #[tokio::test]
+    async fn a_task_that_waits_for_a_list_the_phone_deleted_goes_to_the_inbox() {
+        type Deletes = fn(&Server, &str);
+        let ways: [(&str, Deletes); 2] =
+            [("trash", Server::trash_list), ("purge", Server::purge_list)];
+        for (way, delete) in ways {
+            for answered in [true, false] {
+                let (store, server) = two_lists().await;
+                let part = Edit::Parent(Some("GONE".into()));
+                let new = {
+                    let mut s = store.lock().unwrap();
+                    s.edit(A, &[Edit::Priority(1)], Utc::now()).unwrap();
+                    s.move_to(A, "Work").unwrap();
+                    let edits = [Edit::Summary("Made here".into()), part];
+                    s.create("Work", &edits, Utc::now()).unwrap().task.uid
+                };
+                if !answered {
+                    // The delete of the old file and the first upload arrive.
+                    *server.lose_next_response.lock().unwrap() = true;
+                    assert!(sync(&store, &server).await.is_err());
+                }
+                delete(&server, WORK);
+                sync(&store, &server).await.unwrap();
+                settle(&store, &server).await;
+                let (href, task) = only_a(&store, &server);
+                assert!(href.starts_with(LIST), "{way}");
+                assert_eq!((&*task.summary, task.priority), ("From the phone", 1));
+                let new = store.lock().unwrap().find(&new).unwrap();
+                assert_eq!(new.list, LIST, "{way}");
+                assert_eq!(new.task.parent.as_deref(), Some("GONE"));
+                assert!(server.data(&new.href).unwrap().contains("Made here"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_that_was_in_a_list_the_phone_deleted_is_gone() {
+        let (store, server) = two_lists().await;
+        let moved = {
+            let mut s = store.lock().unwrap();
+            s.move_to(A, "Work").unwrap().href
+        };
+        settle(&store, &server).await;
+        let edit = [Edit::Priority(1)];
+        let edited = store.lock().unwrap().edit(&moved, &edit, Utc::now());
+        edited.unwrap();
+        server.trash_list(WORK);
+        sync(&store, &server).await.unwrap();
+        settle(&store, &server).await;
+        assert!(!known(&store, "A"));
+        assert_eq!(server.files(), []);
     }
 
     const CALENDAR: &str = "/cal/personal/";

@@ -201,6 +201,7 @@ pub const GH_LOG_KEEP: i64 = 500;
 pub struct Store {
     conn: Connection,
     zone: Tz,
+    inbox: Option<String>,
 }
 
 const SCHEMA: &str = "
@@ -240,6 +241,7 @@ CREATE INDEX IF NOT EXISTS tasks_list ON tasks(list);
 CREATE INDEX IF NOT EXISTS tasks_source ON tasks(source);
 CREATE TABLE IF NOT EXISTS fired (href TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (href, at));
 CREATE TABLE IF NOT EXISTS snoozed (href TEXT PRIMARY KEY, until INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS uploads (href TEXT PRIMARY KEY);
 DROP TABLE IF EXISTS todo_seen;
 DROP TABLE IF EXISTS links;
 CREATE TABLE IF NOT EXISTS gh_links (
@@ -447,7 +449,11 @@ impl Store {
         if !has_column(&conn, "blocks", "composition")? {
             conn.execute_batch("ALTER TABLE blocks ADD COLUMN composition TEXT;")?;
         }
-        let mut store = Store { conn, zone };
+        let mut store = Store {
+            conn,
+            zone,
+            inbox: None,
+        };
         store.set_zone(zone)?;
         Ok(store)
     }
@@ -521,22 +527,21 @@ impl Store {
 
     /// A list by href, exact name, or unambiguous name prefix (any case).
     pub fn find_list(&self, key: &str) -> Result<ListRow> {
-        let lists = self.lists()?;
-        if let Some(l) = lists
-            .iter()
-            .find(|l| l.href == key || l.name.eq_ignore_ascii_case(key))
-        {
-            return Ok(l.clone());
+        match named(&self.lists()?, key) {
+            Some(l) => Ok(l.clone()),
+            None => Err(StoreError::NoList(key.to_string())),
         }
-        let lower = key.to_lowercase();
-        let matches: Vec<&ListRow> = lists
-            .iter()
-            .filter(|l| l.name.to_lowercase().starts_with(&lower))
-            .collect();
-        match matches.as_slice() {
-            [one] => Ok((*one).clone()),
-            _ => Err(StoreError::NoList(key.to_string())),
-        }
+    }
+
+    /// The name of the list that new tasks go to, as the config has it.
+    pub fn set_inbox(&mut self, name: Option<String>) {
+        self.inbox = name;
+    }
+
+    /// The list that a task goes to when none is named: the one the config
+    /// names, else a list called Inbox, else the first that takes tasks.
+    pub fn inbox(&self) -> Result<Option<String>> {
+        Ok(inbox_of(&self.lists()?, self.inbox.as_deref()))
     }
 
     /// Take the server's list of lists. Returns the lists whose contents
@@ -566,13 +571,8 @@ impl Store {
                 params![l.href, l.name, l.color, l.order, l.writable],
             )?;
         }
-        for href in known.keys() {
-            if !remote.iter().any(|l| &l.href == href) {
-                remove_list_rows(&tx, href)?;
-                changed_meta = true;
-            }
-        }
         tx.commit()?;
+        changed_meta |= self.drop_lists(remote)?;
         let stale = self
             .lists()?
             .into_iter()
@@ -587,7 +587,53 @@ impl Store {
         Ok((stale, changed_meta))
     }
 
-    /// Forget a list that is gone from the server, with its tasks and any
+    /// Drop the lists that are not in the server's listing, with their tasks
+    /// and the edits to them. A task that whoever deleted the list cannot
+    /// have seen in it goes to the inbox, to be sent from there (#82): one
+    /// that was never sent, or whose upload was answered after the last
+    /// listing, since a list in Nextcloud's trash bin still takes files.
+    /// With no list to go to, such a task keeps its own. Returns whether any
+    /// list went.
+    fn drop_lists(&mut self, remote: &[RemoteList]) -> Result<bool> {
+        let (here, gone): (Vec<ListRow>, Vec<ListRow>) = self
+            .lists()?
+            .into_iter()
+            .partition(|l| remote.iter().any(|r| r.href == l.href));
+        let writable: Vec<ListRow> = here.into_iter().filter(|l| l.writable).collect();
+        let inbox = inbox_of(&writable, self.inbox.as_deref());
+        let tx = self.conn.transaction()?;
+        let mut dropped = false;
+        for list in gone {
+            let waiting = unseen_in(&tx, &list.href)?;
+            match &inbox {
+                Some(inbox) => move_unsent(&tx, &waiting, inbox)?,
+                None if !waiting.is_empty() => continue,
+                None => {}
+            }
+            remove_list_rows(&tx, &list.href)?;
+            dropped = true;
+        }
+        tx.execute("DELETE FROM uploads", [])?;
+        tx.commit()?;
+        Ok(dropped)
+    }
+
+    /// Forget every list with all that is in it, unsent or not: the account
+    /// they were of is.
+    pub fn forget_lists(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let hrefs: Vec<String> = tx
+            .prepare("SELECT href FROM lists")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for href in hrefs {
+            remove_list_rows(&tx, &href)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forget a list that was deleted from here, with its tasks and any
     /// edits to them still waiting to be sent. Returns whether it was known.
     pub fn remove_list(&mut self, href: &str) -> Result<bool> {
         let tx = self.conn.transaction()?;
@@ -684,6 +730,12 @@ impl Store {
             tx.execute("DELETE FROM tasks WHERE href = ?1", [&twin])?;
             hand_over_reminders(&tx, &twin, href)?;
         }
+        // The upload whose answer was lost.
+        tx.execute(
+            "INSERT OR IGNORE INTO uploads
+             SELECT href FROM tasks WHERE href = ?1 AND uid = ?2 AND etag IS NULL",
+            [href, &task.uid],
+        )?;
         tx.execute(
             "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', 0, '{}')
@@ -985,6 +1037,8 @@ impl Store {
             .execute("DELETE FROM fired WHERE href = ?1", [href])?;
         self.conn
             .execute("DELETE FROM snoozed WHERE href = ?1", [href])?;
+        self.conn
+            .execute("DELETE FROM uploads WHERE href = ?1", [href])?;
         Ok(())
     }
 
@@ -1073,6 +1127,9 @@ impl Store {
             "UPDATE tasks SET etag = ?2 WHERE href = ?1",
             params![p.href, etag],
         )?;
+        if p.op == Op::Create {
+            tx.execute("INSERT OR IGNORE INTO uploads VALUES (?1)", [&p.href])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1203,10 +1260,7 @@ impl Store {
     /// back, since its delete may be on the way already and would take the
     /// revived task along.
     fn has_row(&self, href: &str) -> Result<bool> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT 1 FROM tasks WHERE href = ?1")?;
-        Ok(stmt.exists([href])?)
+        has_row(&self.conn, href)
     }
 
     /// Mark a task as deleted; its row goes once the server knows. That
@@ -1847,6 +1901,65 @@ fn event_view(href: &str, calendar: &ListRow, event: &Event, o: Occurrence) -> E
     }
 }
 
+/// A list by href, exact name, or unambiguous name prefix (any case).
+fn named<'a>(lists: &'a [ListRow], key: &str) -> Option<&'a ListRow> {
+    if let Some(l) = lists
+        .iter()
+        .find(|l| l.href == key || l.name.eq_ignore_ascii_case(key))
+    {
+        return Some(l);
+    }
+    let lower = key.to_lowercase();
+    let mut matches = lists
+        .iter()
+        .filter(|l| l.name.to_lowercase().starts_with(&lower));
+    matches.next().filter(|_| matches.next().is_none())
+}
+
+/// The list that a task goes to when none is named (`Store::inbox`).
+fn inbox_of(lists: &[ListRow], name: Option<&str>) -> Option<String> {
+    let writable = || lists.iter().filter(|l| l.writable);
+    name.and_then(|name| named(lists, name))
+        .or_else(|| writable().find(|l| l.name.eq_ignore_ascii_case("inbox")))
+        .or_else(|| writable().next())
+        .map(|l| l.href.clone())
+}
+
+fn has_row(conn: &Connection, href: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM tasks WHERE href = ?1")?;
+    Ok(stmt.exists([href])?)
+}
+
+/// The href and UID of the tasks in a list that is gone which nobody has seen
+/// there. None of them counts as sent any more.
+fn unseen_in(conn: &Connection, list: &str) -> Result<Vec<(String, String)>> {
+    conn.execute(
+        "UPDATE tasks SET etag = NULL
+         WHERE list = ?1 AND deleted = 0 AND href IN (SELECT href FROM uploads)",
+        [list],
+    )?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT href, uid FROM tasks
+         WHERE list = ?1 AND deleted = 0 AND etag IS NULL ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map([list], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Put unsent tasks (href and UID) in another list.
+fn move_unsent(conn: &Connection, tasks: &[(String, String)], list: &str) -> Result<()> {
+    for (href, uid) in tasks {
+        let to = free_name(list, uid, |name| has_row(conn, name))?;
+        conn.execute(
+            "UPDATE tasks SET href = ?2, list = ?3 WHERE href = ?1",
+            [href, &to, list],
+        )?;
+        hand_over_reminders(conn, href, &to)?;
+        log::warn!("the list of {href} was deleted elsewhere before it was there: now {to}");
+    }
+    Ok(())
+}
+
 /// A list's row and everything hanging off it. Returns whether it existed.
 fn remove_list_rows(conn: &Connection, href: &str) -> Result<bool> {
     let in_list = "SELECT href FROM tasks WHERE list = ?1";
@@ -2374,7 +2487,7 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
     }
 
     #[test]
-    fn a_list_gone_from_the_server_takes_its_tasks_and_unsent_edits() {
+    fn a_list_gone_from_the_server_takes_the_tasks_that_were_in_it() {
         let mut s = store();
         s.put_server("/cal/work/", "/cal/work/a.ics", "\"e1\"", SERVER, now())
             .unwrap();
@@ -2400,8 +2513,9 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
             .unwrap();
         assert!(changed);
         let pending = s.pending().unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].list, "/cal/inbox/");
+        assert!(pending.iter().all(|p| p.list == "/cal/inbox/"));
+        let titles = pending.iter().map(|p| s.find(&p.uid).unwrap().task.summary);
+        assert_eq!(titles.collect::<Vec<_>>(), ["New", "Stays"]);
         let rows: i64 = s
             .conn
             .query_row(
@@ -2412,12 +2526,46 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
             .unwrap();
         assert_eq!(rows, 0);
         assert!(s.snoozed().unwrap().is_empty());
+        let kept = s.find(&fresh.task.uid).unwrap().href;
+        assert!(s.fired(&kept, now()).unwrap());
         assert!(!s.fired(&fresh.href, now()).unwrap());
         assert!(s.gh_links().unwrap().is_empty());
         assert_eq!(s.meta("full-sync:/cal/work/").unwrap(), None);
 
         assert!(s.remove_list("/cal/inbox/").unwrap());
         assert!(!s.remove_list("/cal/inbox/").unwrap());
+        assert!(s.pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unsent_task_goes_to_the_inbox_the_config_names_or_stays_where_it_is() {
+        let work = list("/cal/work/", "Work", "t1");
+        let read_only = RemoteList {
+            writable: false,
+            ..list("/cal/shared/", "Shared", "t1")
+        };
+        let later = list("/cal/later/", "Later", "t1");
+        let mut s = Store::in_memory(ny()).unwrap();
+        s.set_inbox(Some("Later".into()));
+        s.apply_lists(std::slice::from_ref(&work)).unwrap();
+        let title = [Edit::Summary("New".into())];
+        let new = s.create("Work", &title, now()).unwrap();
+        s.put_server("/cal/work/", "/cal/work/a.ics", "\"e1\"", SERVER, now())
+            .unwrap();
+        s.apply_lists(&[work, read_only.clone()]).unwrap();
+
+        for _ in 0..2 {
+            s.apply_lists(std::slice::from_ref(&read_only)).unwrap();
+            assert_eq!(s.find(&new.task.uid).unwrap().href, new.href);
+        }
+        let inbox = list("/cal/inbox/", "Inbox", "t1");
+        s.apply_lists(&[inbox, read_only, later]).unwrap();
+        assert_eq!(s.find(&new.task.uid).unwrap().list, "/cal/later/");
+        assert!(s.find("ABC-123").is_err());
+        assert!(s.find_list("Work").is_err());
+
+        s.forget_lists().unwrap();
+        assert!(s.lists().unwrap().is_empty());
         assert!(s.pending().unwrap().is_empty());
     }
 
