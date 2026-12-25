@@ -656,12 +656,10 @@ impl Store {
         )?;
         // One row at most waits for this task's first upload elsewhere: the
         // one it was moved to from here, or one moved to this list.
-        let deleted = "EXISTS (SELECT 1 FROM tasks WHERE href = ?1 AND uid = ?2 AND deleted = 1)";
-        let unsent = "uid = ?2 AND href != ?1 AND deleted = 0 AND etag IS NULL";
-        let moved_to =
-            self.waiting(&format!("{unsent} AND {deleted}"), [href, &server_task.uid])?;
+        let moved_to = self.moved_to(href, &server_task.uid)?;
         let twin = self.waiting(
-            &format!("{unsent} AND list = ?3 AND NOT {deleted}"),
+            "uid = ?2 AND href != ?1 AND deleted = 0 AND etag IS NULL AND list = ?3
+             AND NOT EXISTS (SELECT 1 FROM tasks WHERE href = ?1 AND uid = ?2 AND deleted = 1)",
             [href, &server_task.uid, list],
         )?;
         let absorbed = twin.as_ref().map(|t| t.href.clone());
@@ -727,6 +725,18 @@ impl Store {
             Some((href, etag, base)) => self.put_server(&p.list, &href, &etag, &base, now),
             None => Ok(false),
         }
+    }
+
+    /// The unsent row that a deleted one was moved to, while both hold the
+    /// same server copy. A row with another copy has edits in it that are
+    /// nowhere else (it was sent before and moved on, or the version before
+    /// #69 made it), so it must not be given the old file's.
+    fn moved_to(&self, href: &str, uid: &str) -> Result<Option<Waiting>> {
+        self.waiting(
+            "uid = ?2 AND href != ?1 AND deleted = 0 AND etag IS NULL
+             AND base = (SELECT base FROM tasks WHERE href = ?1 AND uid = ?2 AND deleted = 1)",
+            [href, uid],
+        )
     }
 
     /// The edits waiting in the first row that fits.
@@ -2617,6 +2627,44 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         s.move_to("/cal/inbox/a.ics", "Work").unwrap();
         let both = (tasks(&s, "/cal/inbox/"), tasks(&s, "/cal/work/"));
         assert_eq!(both, (0, 1));
+    }
+
+    #[test]
+    fn a_task_moved_by_the_version_before_keeps_its_edits() {
+        let mut s = store();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", SERVER, now())
+            .unwrap();
+        s.edit("/cal/inbox/a.ics", &[Edit::Priority(1)], now())
+            .unwrap();
+        let moved = s.move_to("/cal/inbox/a.ics", "Work").unwrap();
+        // That version did not keep the edits apart from the copy.
+        s.conn
+            .execute(
+                "UPDATE tasks SET base = ics, edits = '[]' WHERE href = ?1",
+                [&moved.href],
+            )
+            .unwrap();
+        let renamed = SERVER.replace("Buy milk", "Renamed on the phone");
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e2\"", &renamed, now())
+            .unwrap();
+        assert_eq!(s.get(&moved.href).unwrap().unwrap().task, moved.task);
+    }
+
+    #[test]
+    fn a_task_moved_on_keeps_what_it_was_sent_with() {
+        let mut s = store();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", SERVER, now())
+            .unwrap();
+        let first = s.move_to("/cal/inbox/a.ics", "Work").unwrap();
+        s.edit(&first.href, &[Edit::Priority(1)], now()).unwrap();
+        // The first file is still there: its list refuses the delete.
+        let sent = s.pending_at(&first.href).unwrap().unwrap();
+        s.pushed(&sent, "\"w1\"", &sent.body, now()).unwrap();
+        let second = s.move_to(&first.href, "Inbox").unwrap();
+        let renamed = SERVER.replace("Buy milk", "Renamed by its owner");
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e2\"", &renamed, now())
+            .unwrap();
+        assert_eq!(s.get(&second.href).unwrap().unwrap().task, second.task);
     }
 
     #[test]
