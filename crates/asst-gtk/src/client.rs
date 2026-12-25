@@ -9,7 +9,13 @@ use asst_core::store::Query;
 
 use crate::model::LinkEdit;
 use serde::de::DeserializeOwned;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, RwLock};
+
+/// asstd works on the calls it has side by side, so of two sent together
+/// either can land last. A change to a task waits here for the answers to
+/// those before it. Completes and deletes, each of its own task, wait for
+/// the others but not for one another.
+static TURN: RwLock<()> = RwLock::const_new(());
 
 static PROXY: OnceCell<AsstProxy<'static>> = OnceCell::const_new();
 
@@ -106,6 +112,7 @@ pub async fn track_ingest(date: &str) -> Result<TrackIngested> {
 }
 
 pub async fn add(spec: &AddSpec) -> Result<Added> {
+    let _turn = TURN.write().await;
     json(
         proxy()
             .await?
@@ -115,6 +122,7 @@ pub async fn add(spec: &AddSpec) -> Result<Added> {
 }
 
 pub async fn edit(id: &str, change: &Change) -> Result<TaskView> {
+    let _turn = TURN.write().await;
     json(
         proxy()
             .await?
@@ -127,10 +135,12 @@ pub async fn edit(id: &str, change: &Change) -> Result<TaskView> {
 }
 
 pub async fn complete(id: &str) -> Result<TaskView> {
+    let _turn = TURN.read().await;
     json(proxy().await?.complete(id).await)
 }
 
 pub async fn reopen(id: &str) -> Result<TaskView> {
+    let _turn = TURN.write().await;
     json(proxy().await?.reopen(id).await)
 }
 
@@ -144,7 +154,13 @@ pub async fn snooze(id: &str, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
 }
 
 pub async fn delete(id: &str) -> Result<()> {
+    let _turn = TURN.read().await;
     proxy().await?.delete(id).await.map_err(|e| describe(&e))
+}
+
+/// The changes sent before this are all answered.
+pub async fn settled() {
+    let _turn = TURN.write().await;
 }
 
 pub async fn sync() -> Result<()> {
@@ -161,6 +177,7 @@ pub async fn get(id: &str) -> Result<TaskView> {
 }
 
 pub async fn duplicate(id: &str) -> Result<TaskView> {
+    let _turn = TURN.write().await;
     json(proxy().await?.duplicate(id).await)
 }
 
@@ -191,6 +208,7 @@ pub async fn update_list(href: &str, change: &ListChange) -> Result<ListView> {
 
 /// A list's completed tasks, or every list's → how many went.
 pub async fn delete_completed(list: Option<&str>) -> Result<u32> {
+    let _turn = TURN.write().await;
     proxy()
         .await?
         .delete_completed(list.unwrap_or(""))
@@ -204,6 +222,9 @@ pub async fn ics(id: &str) -> Result<String> {
 }
 
 pub async fn delete_list(href: &str) -> Result<()> {
+    // A task on its way out of the list is not to go with it. The delete
+    // itself asks the server, which is too long to hold the others back.
+    settled().await;
     proxy()
         .await?
         .delete_list(href)
