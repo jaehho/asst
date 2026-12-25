@@ -715,8 +715,7 @@ async fn pass(
             .filter(|r| !anyway.contains(&r.task.uid))
             .map(|r| r.task.uid.as_str())
             .collect();
-        let sent = daemon.gh_sent(repo);
-        let mut ops = github::plan_holding(&issues, &tasks, &pairs, &held, &sent);
+        let mut ops = github::plan_holding(&issues, &tasks, &pairs, &held);
         ops.retain(|op| !op.task().is_some_and(|uid| settled.waiting.contains(uid)));
         let waiting = tasks
             .iter()
@@ -882,7 +881,6 @@ fn apply_here(
                 *changed = true;
             }
             store.gh_pair(repo, &m.seen)?;
-            daemon.gh_paired(repo, &m.seen.uid);
             if !m.issue.is_empty() {
                 let (from, to) = (m.seen.clone(), m.agreed.clone());
                 let asked = Asked::Change { from, to };
@@ -892,7 +890,8 @@ fn apply_here(
         }
         Op::NewIssue { .. } => {
             if let Some(task) = planned {
-                daemon.gh_sending(repo, task.clone());
+                let asked = Asked::Open(task.clone());
+                store.gh_send(repo, &Sent { at, asked })?;
             }
             return Ok(Here::Send);
         }
@@ -1034,7 +1033,6 @@ async fn send(daemon: &Daemon, gh: &GitHub, row: &GhLinkRow, op: Op) -> Result<b
                 return Ok(false);
             };
             store.gh_pair(repo, &pair)?;
-            daemon.gh_paired(repo, &pair.uid);
         }
         Op::CompleteTask { .. } | Op::Unpair { .. } | Op::NewTask { .. } => {}
     }
@@ -2171,6 +2169,8 @@ mod tests {
         rig.publish(9, "jaehho/demo", false);
         let old = [Edit::Description(Some("Old.".into()))];
         let uid = rig.typed("jaehho/demo", "One", &old);
+        // The older task is sent first
+        rig.now += chrono::Duration::minutes(1);
         let other = rig.typed("jaehho/demo", "Two", &old);
         let post = "/repos/jaehho/demo/issues";
         rig.fake.reply("POST", post, Reply::hang());
@@ -2779,6 +2779,151 @@ mod tests {
                 assert_eq!(task_says(&rig, &uid).0, "B", "{status}");
             }
         }
+    }
+
+    /// GitHub without issues, whose first request to open one goes as `lost`
+    /// says and which takes those after it. What it holds.
+    fn lose_first_issue(rig: &Rig, lost: Lost) -> Arc<Mutex<Vec<serde_json::Value>>> {
+        let there = [1, 2, 3].map(|n| issue(n, "", None, &[]));
+        let issues = rig.serve_issues("jaehho/demo", &there);
+        issues.lock().unwrap().clear();
+        let all = issues.clone();
+        let first = Mutex::new(true);
+        let post = "/repos/jaehho/demo/issues";
+        rig.fake.on("POST", post, move |req| {
+            let lose = std::mem::take(&mut *first.lock().unwrap());
+            if lose && lost == Lost::Request {
+                return Reply::hang();
+            }
+            let mut all = all.lock().unwrap();
+            let mut new = issue(all.len() as u32 + 1, "", None, &[]);
+            patch(&mut new, &req.body);
+            all.push(new.clone());
+            match lose {
+                true => Reply::hang(),
+                false => Reply::json(201, &new.to_string()),
+            }
+        });
+        issues
+    }
+
+    #[tokio::test]
+    async fn an_edit_after_a_lost_answer_to_a_new_issue_stands() {
+        type Act = fn(&Rig, &str);
+        let edits: [(&str, Act); 6] = [
+            ("nothing", |_, _| {}),
+            ("renamed", |rig, uid| {
+                rig.daemon.edit(uid, &say("title", "Two")).unwrap();
+            }),
+            ("new notes", |rig, uid| {
+                rig.daemon.edit(uid, &say("notes", "Newer.")).unwrap();
+            }),
+            ("both, and a priority", |rig, uid| {
+                rig.daemon.edit(uid, &say("title", "Two")).unwrap();
+                rig.daemon.edit(uid, &say("notes", "Newer.")).unwrap();
+                rig.daemon.edit(uid, &say("priority", "1")).unwrap();
+            }),
+            ("completed", |rig, uid| {
+                rig.daemon.complete(uid).unwrap();
+            }),
+            ("deleted", |rig, uid| rig.daemon.delete(uid).unwrap()),
+        ];
+        for (what, edit) in edits {
+            for lost in [Lost::Answer, Lost::Request] {
+                let case = format!("{what}, {lost:?} lost");
+                let mut rig = Rig::new(&["jaehho/demo"]).await;
+                rig.publish(9, "jaehho/demo", false);
+                let issues = lose_first_issue(&rig, lost);
+                let old = [Edit::Description(Some("Old.".into()))];
+                let uid = rig.typed("jaehho/demo", "One", &old);
+                assert_eq!(rig.go().await, Round::Offline, "{case}");
+                edit(&rig, &uid);
+                let here = (what != "deleted").then(|| task_says(&rig, &uid));
+                for _ in 0..3 {
+                    rig.now += chrono::Duration::minutes(2);
+                    assert_eq!(rig.go().await, Round::Done, "{case}");
+                }
+
+                let list = rig.row("jaehho/demo").list;
+                let tasks = rig.daemon.store().list_tasks(&list).unwrap();
+                assert_eq!(tasks.len(), usize::from(here.is_some()), "{case}");
+                let there: Vec<Four> = issues.lock().unwrap().iter().map(issue_says).collect();
+                let gone = ("One".to_string(), "Old.".to_string(), 4, false);
+                let want = match (here.clone(), lost) {
+                    // Done with before GitHub ever heard of it
+                    (None | Some((.., false)), Lost::Request) => vec![],
+                    (None, Lost::Answer) => vec![gone],
+                    (Some(here), _) => vec![here],
+                };
+                assert_eq!(there, want, "{case}");
+                if let Some(here) = here {
+                    assert_eq!(task_says(&rig, &uid), here, "{case}");
+                }
+                assert!(rig.log().is_empty(), "{case}");
+                let left = rig.daemon.store().gh_sent("jaehho/demo").unwrap();
+                assert!(left.is_empty(), "{case}: {left:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_issue_that_is_not_listed_yet_is_not_opened_again() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let issues = lose_first_issue(&rig, Lost::Answer);
+        let uid = rig.typed("jaehho/demo", "One", &[]);
+        assert_eq!(rig.go().await, Round::Offline);
+        let made = std::mem::take(&mut *issues.lock().unwrap());
+        rig.daemon.edit(&uid, &say("title", "Two")).unwrap();
+        rig.now += chrono::Duration::seconds(2);
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo"), ["One"]);
+
+        *issues.lock().unwrap() = made;
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo"), ["One"]);
+        assert_eq!(issues.lock().unwrap()[0]["title"], "Two");
+        let list = rig.row("jaehho/demo").list;
+        assert_eq!(rig.daemon.store().list_tasks(&list).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn someone_elses_issue_is_not_taken_for_a_lost_one() {
+        // While the request is unanswered: one with other notes
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let issues = lose_first_issue(&rig, Lost::Request);
+        let old = [Edit::Description(Some("Mine.".into()))];
+        let uid = rig.typed("jaehho/demo", "One", &old);
+        assert_eq!(rig.go().await, Round::Offline);
+        let theirs = issue(1, "One", Some("Theirs."), &[]);
+        issues.lock().unwrap().push(theirs.clone());
+        rig.daemon.edit(&uid, &say("title", "Two")).unwrap();
+        for _ in 0..3 {
+            rig.now += chrono::Duration::minutes(2);
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(issues.lock().unwrap()[0], theirs);
+        assert_eq!(issues.lock().unwrap()[1]["title"], "Two");
+        assert_eq!(issues.lock().unwrap().len(), 2);
+        assert_eq!(task_says(&rig, &uid).0, "Two");
+
+        // Once a pass has seen that nothing came of the request: the same
+        // title and notes are a new issue
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let issues = lose_first_issue(&rig, Lost::Request);
+        let uid = rig.typed("jaehho/demo", "One", &[]);
+        assert_eq!(rig.go().await, Round::Offline);
+        rig.daemon.complete(&uid).unwrap();
+        rig.now += chrono::Duration::minutes(2);
+        assert_eq!(rig.go().await, Round::Done);
+        issues.lock().unwrap().push(issue(1, "One", None, &[]));
+        for _ in 0..2 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(issues.lock().unwrap()[0]["state"], "open");
+        assert_eq!(Rig::all_but(&rig.daemon, "jaehho/demo", "").len(), 1);
     }
 
     #[tokio::test]
