@@ -845,7 +845,11 @@ fn apply_here(
                 edit_task(&mut store, &href, &m.task)?;
                 *changed = true;
             }
-            return Ok(Here::Send);
+            store.gh_pair(repo, &m.seen)?;
+            daemon.gh_paired(repo, &m.seen.uid);
+            if !m.issue.is_empty() {
+                return Ok(Here::Send);
+            }
         }
         Op::NewIssue { .. } => {
             if let Some(task) = planned {
@@ -921,14 +925,11 @@ async fn apply(
     }
     match op {
         Op::Merge(m) => {
-            if !m.issue.is_empty() {
-                gh.update(repo, m.agreed.number, &m.issue, false).await?;
-            }
+            gh.update(repo, m.agreed.number, &m.issue, false).await?;
             let Some(store) = if_linked(daemon, repo, list)? else {
                 return Ok(false);
             };
             store.gh_pair(repo, &m.agreed)?;
-            daemon.gh_paired(repo, &m.agreed.uid);
         }
         Op::CloseIssue { number, .. } => {
             let close = Change {
@@ -2198,6 +2199,58 @@ mod tests {
         assert_eq!(rig.go().await, Round::Done);
         assert!(rig.link("jaehho/demo").error.is_none());
         assert_eq!(heard(&mut rig), 1);
+    }
+
+    /// What a client asks for to make a task repeat every week.
+    fn weekly() -> asst_core::api::Change {
+        asst_core::api::Change {
+            due: Some(Some(asst_core::time::When::Date {
+                date: chrono::NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+            })),
+            rrule: Some(Some("FREQ=WEEKLY".into())),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_change_moves_a_repeating_task_on_once_and_is_sent_again() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.pair_up("jaehho/demo", 7, "Water");
+        let uid = Rig::all_but(&rig.daemon, "jaehho/demo", "").remove(0);
+        let renamed = asst_core::api::Change {
+            summary: Some("Water the plants".into()),
+            ..weekly()
+        };
+        rig.daemon.edit(&uid, &renamed).unwrap();
+        let mut closed = issue(7, "Water", Some("Twice."), &[]);
+        closed["state"] = "closed".into();
+        rig.serve_issues("jaehho/demo", &[closed.clone()]);
+        rig.fake
+            .reply("PATCH", "/repos/jaehho/demo/issues/7", Reply::status(403));
+        for _ in 0..4 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        let list = rig.row("jaehho/demo").list;
+        let count = |rig: &Rig| rig.daemon.store().list_tasks(&list).unwrap().len();
+        assert_eq!(count(&rig), 2, "the task and one done copy");
+        assert!(rig.link("jaehho/demo").error.is_some());
+
+        // GitHub takes changes again: what was not sent is
+        let issues = rig.serve_issues("jaehho/demo", &[closed]);
+        for _ in 0..2 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        let now = issues.lock().unwrap()[0].clone();
+        assert_eq!(
+            (&now["title"], &now["body"]),
+            (&"Water the plants".into(), &"Twice.".into())
+        );
+        let task = rig.daemon.get(&uid).unwrap().task;
+        assert_eq!(task.summary, "Water the plants");
+        assert_eq!(task.description.as_deref(), Some("Twice."));
+        assert_eq!(count(&rig), 2);
+        assert_eq!(rig.link("jaehho/demo").error, None);
     }
 
     #[tokio::test]

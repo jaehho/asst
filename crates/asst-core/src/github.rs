@@ -103,6 +103,11 @@ impl Change {
 pub struct Merge {
     pub task: Change,
     pub issue: Change,
+    /// What the issue says now. With `task` done, the task differs from it
+    /// only in what `issue` has yet to say, so this is the pair until GitHub
+    /// has taken that: the next pass finds the same change to send, and
+    /// nothing more to do to the task.
+    pub seen: Pair,
     pub agreed: Pair,
     /// The task's notes, when `task` replaces them and GitHub never had
     /// them: nothing else keeps them.
@@ -288,6 +293,14 @@ fn merge(p: &Pair, i: &Issue, t: &Ref) -> Merge {
     Merge {
         task,
         issue,
+        seen: Pair {
+            number: p.number,
+            uid: p.uid.clone(),
+            title: i.title.clone(),
+            open: i.open,
+            body: i.body.clone(),
+            priority: i.priority,
+        },
         agreed,
         replaced,
     }
@@ -972,10 +985,26 @@ mod tests {
         merged_as(task, issue, pair(1, "a", title, open))
     }
 
+    /// The merge that ends in `agreed`: the issue says that already, but for
+    /// what `issue` changes, which was open, "Fix it" and empty before.
     fn merged_as(task: Change, issue: Change, agreed: Pair) -> Op {
+        let mut seen = agreed.clone();
+        if issue.title.is_some() {
+            seen.title = "Fix it".into();
+        }
+        if issue.open.is_some() {
+            seen.open = true;
+        }
+        if issue.body.is_some() {
+            seen.body = None;
+        }
+        if issue.priority.is_some() {
+            seen.priority = 0;
+        }
         Op::Merge(Box::new(Merge {
             task,
             issue,
+            seen,
             agreed,
             replaced: None,
         }))
