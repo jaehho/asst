@@ -4,7 +4,7 @@ Tasks and reminders on Nextcloud CalDAV for one setup: Arch + Hyprland laptop, i
 
 ## Shape
 
-One Cargo workspace, app ID `dev.jaeho.Asst` (matches `dev.jaeho.Steno`).
+One Cargo workspace, app ID `dev.jaeho.Asst`.
 
 | Piece | Role |
 |---|---|

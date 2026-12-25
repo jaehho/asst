@@ -1409,9 +1409,10 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contract/consumers.json");
         let consumers: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let mut seen = 0;
         for (who, c) in consumers.as_object().unwrap() {
-            for call in c["calls"].as_array().unwrap() {
+            let calls = c["calls"].as_array().unwrap();
+            assert!(!calls.is_empty(), "{who} makes no call");
+            for call in calls {
                 let argv: Vec<&str> = std::iter::once("asst")
                     .chain(call.as_array().unwrap().iter().map(|a| a.as_str().unwrap()))
                     .collect();
@@ -1421,9 +1422,7 @@ mod tests {
                         argv.join(" ")
                     );
                 }
-                seen += 1;
             }
         }
-        assert!(seen > 0, "consumers.json holds a call");
     }
 }
