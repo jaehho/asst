@@ -72,6 +72,8 @@ pub struct AddCard {
     suggest_rows: gtk::ListBox,
     /// The names in `suggest_rows`, in order.
     suggested: RefCell<Vec<String>>,
+    /// The `#word` they were offered for.
+    suggested_for: RefCell<Option<String>>,
     /// The `#word` the last suggestion row would make a list of.
     suggest_new: RefCell<Option<String>>,
     /// Makes a list nothing is named for. Without it, no row offers one.
@@ -248,6 +250,7 @@ impl AddCard {
             suggest,
             suggest_rows,
             suggested: RefCell::default(),
+            suggested_for: RefCell::default(),
             suggest_new: RefCell::default(),
             on_create: RefCell::default(),
             making: RefCell::default(),
@@ -330,6 +333,14 @@ impl AddCard {
                 };
                 if !c.suggesting() {
                     return glib::Propagation::Proceed;
+                }
+                // Offered for the word before the last keys, when they came
+                // too fast.
+                if *c.suggested_for.borrow() != c.hash_word().map(|(_, _, w)| w) {
+                    c.suggest_lists();
+                    if !c.suggesting() {
+                        return glib::Propagation::Proceed;
+                    }
                 }
                 let chosen = c.suggest_rows.selected_row().is_some();
                 match key {
@@ -796,6 +807,7 @@ impl AddCard {
                 .to_lowercase()
         };
         let word = self.hash_word().map(|(_, _, w)| w);
+        *self.suggested_for.borrow_mut() = word.clone();
         let lower = word.as_deref().map(str::to_lowercase);
         let offered = self.pickable();
         let lists = self.lists.borrow();

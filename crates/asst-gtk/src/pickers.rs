@@ -356,14 +356,14 @@ pub fn date_popover(
         })
     };
     fill_defaults();
-    {
+    let read = {
         let chips = chips.clone();
         let typed = typed.clone();
         let fill_defaults = fill_defaults.clone();
         let state = state.clone();
         let on_change = on_change.clone();
         let popover = popover.clone();
-        search.connect_search_changed(move |e| {
+        move |e: &gtk::SearchEntry| {
             let text = e.text().trim().to_string();
             if text.is_empty() {
                 *typed.borrow_mut() = None;
@@ -399,14 +399,17 @@ pub fn date_popover(
                     popover.popdown();
                 },
             ));
-        });
-    }
+        }
+    };
+    search.connect_search_changed(read.clone());
     {
         let typed = typed.clone();
         let state = state.clone();
         let on_change = on_change.clone();
         let popover = popover.clone();
-        search.connect_activate(move |_| {
+        // As in the list picker, Enter can come before `search-changed`.
+        search.connect_activate(move |e| {
+            read(e);
             if let Some(s) = typed.borrow().clone() {
                 *state.borrow_mut() = s.clone();
                 on_change(s);
@@ -1104,26 +1107,29 @@ pub fn list_popover_with(
         });
     }
     {
-        let listbox = listbox.clone();
-        let create_row = create_row.clone();
-        search.connect_search_changed(move |e| {
-            let text = e.text();
-            let q = text.trim().to_lowercase();
-            let mut i = 0;
-            while let Some(row) = listbox.row_at_index(i) {
-                if row != create_row {
-                    row.set_visible(row.widget_name().contains(q.as_str()));
+        let filter = {
+            let listbox = listbox.clone();
+            let create_row = create_row.clone();
+            move |e: &gtk::SearchEntry| {
+                let text = e.text();
+                let q = text.trim().to_lowercase();
+                let mut i = 0;
+                while let Some(row) = listbox.row_at_index(i) {
+                    if row != create_row {
+                        row.set_visible(row.widget_name().contains(q.as_str()));
+                    }
+                    i += 1;
                 }
-                i += 1;
+                let new = !q.is_empty() && !names.contains(&q);
+                create_row.set_visible(new);
+                create_label.set_text(&format!("Create list “{}”", text.trim()));
             }
-            let new = !q.is_empty() && !names.contains(&q);
-            create_row.set_visible(new);
-            create_label.set_text(&format!("Create list “{}”", text.trim()));
-        });
-    }
-    {
-        let listbox = listbox.clone();
-        search.connect_activate(move |_| {
+        };
+        search.connect_search_changed(filter.clone());
+        // `search-changed` waits a moment for more keys, and Enter can come
+        // sooner.
+        search.connect_activate(move |e| {
+            filter(e);
             let mut i = 0;
             while let Some(row) = listbox.row_at_index(i) {
                 if row.is_visible() {
