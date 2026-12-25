@@ -75,10 +75,12 @@ impl Style {
     }
 }
 
-/// How `asst show` says a task repeats.
+/// How `asst show` says a task repeats: in words, then as the rule
+/// `--repeat` takes back.
 pub fn repeats(task: &Task, zone: Tz) -> Option<String> {
     let rule = task.rrule.as_deref()?;
-    Some(fmt::repeat_label(rule, task.due.as_ref(), zone))
+    let words = fmt::repeat_label(rule, task.due.as_ref(), zone);
+    Some(format!("{words} ({rule})"))
 }
 
 /// `a1b2  !! Call the bank  tomorrow 5pm ↻ ⏰  #Errands`
@@ -475,7 +477,7 @@ mod tests {
         let lisbon: Tz = "Europe/Lisbon".parse().unwrap();
         assert_eq!(
             repeats(&task(due, rule), lisbon).as_deref(),
-            Some("daily until Sep 20 2026")
+            Some("daily until Sep 20 2026 (FREQ=DAILY;UNTIL=20260921T035959Z)")
         );
         assert_eq!(repeats(&task(due, ""), lisbon), None);
     }
