@@ -615,7 +615,7 @@ impl Store {
     }
 
     /// Store the server's copy of a resource. Unsent edits are re-applied on
-    /// top of it, unless the server copy already shows them (a write whose
+    /// top of it, but for those the server copy already shows (a write whose
     /// response was lost). Returns false when the resource is not a task.
     pub fn put_server(
         &mut self,
@@ -640,25 +640,18 @@ impl Store {
             .optional()?;
         let (edits, ics, task) = match existing {
             Some((base, edits_json, _)) if edits_json != "[]" => {
-                let edits: Vec<Edit> = serde_json::from_str(&edits_json)
+                let mut edits: Vec<Edit> = serde_json::from_str(&edits_json)
                     .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-                let mut expected = Ical::parse(&base);
-                let applied = task::apply(&mut expected, &edits, now, self.zone)
-                    .ok()
-                    .and_then(|()| Task::from_ical(&expected))
-                    .is_some_and(|exp| already_applied(&exp, &server_task, &edits));
-                if applied {
-                    (Vec::new(), data.to_string(), server_task)
-                } else {
-                    let mut rebased = ical.clone();
-                    match task::apply(&mut rebased, &edits, now, self.zone) {
-                        Ok(()) => {
-                            let t = Task::from_ical(&rebased).unwrap_or(server_task);
-                            (edits, rebased.to_string(), t)
-                        }
-                        // The edits no longer make sense on this copy: the server wins.
-                        Err(_) => (Vec::new(), data.to_string(), server_task),
+                let shown = already_shown(&base, &edits, &server_task, now, self.zone);
+                edits.drain(..shown);
+                let mut rebased = ical.clone();
+                match task::apply(&mut rebased, &edits, now, self.zone) {
+                    Ok(()) => {
+                        let t = Task::from_ical(&rebased).unwrap_or(server_task);
+                        (edits, rebased.to_string(), t)
                     }
+                    // The edits no longer make sense on this copy: the server wins.
+                    Err(_) => (Vec::new(), data.to_string(), server_task),
                 }
             }
             _ => (Vec::new(), data.to_string(), server_task),
@@ -1819,6 +1812,24 @@ fn write_derived(conn: &Connection, href: &str, t: &Task, zone: Tz) -> Result<()
     Ok(())
 }
 
+/// How many of `edits`, from the first, the server copy already shows: the
+/// longest run it does. A request holds the edits made before it was sent,
+/// so when its answer was lost, only the ones after it still have to go.
+fn already_shown(base: &str, edits: &[Edit], server: &Task, now: DateTime<Utc>, zone: Tz) -> usize {
+    let mut expected = Ical::parse(base);
+    let mut shown = 0;
+    for (i, edit) in edits.iter().enumerate() {
+        if task::apply(&mut expected, std::slice::from_ref(edit), now, zone).is_err() {
+            break;
+        }
+        let run = &edits[..=i];
+        if Task::from_ical(&expected).is_some_and(|exp| already_applied(&exp, server, run)) {
+            shown = run.len();
+        }
+    }
+    shown
+}
+
 /// Does the server copy already show what these edits would do?
 fn already_applied(expected: &Task, server: &Task, edits: &[Edit]) -> bool {
     edits.iter().all(|e| match e {
@@ -2001,6 +2012,79 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
                 date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap()
             })
         );
+    }
+
+    /// A daily task due on the 14th, completed here, and the body that was
+    /// sent for that: the answer to it never came.
+    fn completed_without_an_answer() -> (Store, String) {
+        let mut s = store();
+        let daily = SERVER.replace(
+            "X-APPLE-SORT-ORDER:3\r\n",
+            "X-APPLE-SORT-ORDER:3\r\nRRULE:FREQ=DAILY\r\n",
+        );
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", &daily, now())
+            .unwrap();
+        s.edit("/cal/inbox/a.ics", &[Edit::Complete(now())], now())
+            .unwrap();
+        let sent = s.pending().unwrap()[0].body.clone();
+        (s, sent)
+    }
+
+    fn due_day(row: &Row) -> u32 {
+        chrono::Datelike::day(&row.task.due.as_ref().unwrap().local_date(ny()))
+    }
+
+    #[test]
+    fn an_edit_after_a_lost_response_does_not_repeat_the_completion_before_it() {
+        let (mut s, sent) = completed_without_an_answer();
+        s.edit("/cal/inbox/a.ics", &[Edit::Priority(1)], now())
+            .unwrap();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e2\"", &sent, now())
+            .unwrap();
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!((due_day(&row), row.task.priority), (15, 1));
+        let pending = s.pending().unwrap();
+        assert_eq!(pending[0].sent_edits, 1, "only the priority is unsent");
+        assert!(pending[0].body.contains("PRIORITY:1"));
+
+        // Completed once more: the next occurrence, not the one after it.
+        let (mut s, sent) = completed_without_an_answer();
+        s.edit("/cal/inbox/a.ics", &[Edit::Complete(now())], now())
+            .unwrap();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e2\"", &sent, now())
+            .unwrap();
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!(due_day(&row), 16);
+        assert!(row.pending);
+    }
+
+    #[test]
+    fn an_edit_the_server_copy_does_not_show_is_never_dropped() {
+        // The request never arrived, and the phone set the priority that the
+        // second edit sets too: the completion before it still has to go.
+        let (mut s, sent) = completed_without_an_answer();
+        s.edit("/cal/inbox/a.ics", &[Edit::Priority(1)], now())
+            .unwrap();
+        let phone = SERVER.replace(
+            "X-APPLE-SORT-ORDER:3\r\n",
+            "X-APPLE-SORT-ORDER:3\r\nRRULE:FREQ=DAILY\r\nPRIORITY:1\r\n",
+        );
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e2\"", &phone, now())
+            .unwrap();
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!((due_day(&row), row.task.priority), (15, 1));
+        assert!(row.pending);
+
+        // It arrived, and the phone renamed the task since: both stay.
+        let (mut s, _) = completed_without_an_answer();
+        s.edit("/cal/inbox/a.ics", &[Edit::Priority(1)], now())
+            .unwrap();
+        let renamed = sent.replace("Buy milk", "Buy milk and eggs");
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e3\"", &renamed, now())
+            .unwrap();
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!((due_day(&row), row.task.priority), (15, 1));
+        assert_eq!(row.task.summary, "Buy milk and eggs");
     }
 
     #[test]
