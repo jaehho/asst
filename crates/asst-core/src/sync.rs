@@ -1993,6 +1993,75 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         }
     }
 
+    /// A new task whose first upload was not answered, which the phone moved
+    /// and wrote notes on, and which he then moved back.
+    #[tokio::test]
+    async fn what_the_phone_wrote_stays_when_he_moves_the_task_on_from_there() {
+        let (store, server) = two_lists().await;
+        let new = add(&store, &[Edit::Summary("Made here".into())]);
+        *server.lose_next_response.lock().unwrap() = true;
+        assert!(sync(&store, &server).await.is_err());
+        let data = server.data(&new.href).unwrap();
+        let title = "SUMMARY:Made here\r\n";
+        let noted = data.replace(title, &format!("{title}DESCRIPTION:Hers\r\n"));
+        let there = "/cal/work/phone.ics";
+        phone_moves(&server, &new.href, there, &noted);
+        *server.unreadable.lock().unwrap() = Some((LIST.into(), 503));
+        sync(&store, &server).await.unwrap();
+        let moved = store.lock().unwrap().move_to(there, "Inbox");
+        moved.unwrap();
+        // Once more, before the old file is deleted.
+        server.put_external(there, &noted.replace("Hers", "Hers again"));
+        *server.unreadable.lock().unwrap() = None;
+        settle(&store, &server).await;
+        let task = store.lock().unwrap().find(&new.task.uid).unwrap().task;
+        assert_eq!(task.description.as_deref(), Some("Hers again"));
+        assert_eq!(server.files().len(), 2, "A and the new one");
+    }
+
+    /// The phone moved the task that he had edited, and he sees it in both
+    /// lists until the old one is read. What he then moves is the new one.
+    #[tokio::test]
+    async fn an_edit_finds_the_task_that_he_moved_on_from_where_the_phone_put_it() {
+        for (cut, moved_before) in [(true, false), (false, false), (true, true)] {
+            let (store, server) = two_lists().await;
+            server.add_list("/cal/errands/", "Errands");
+            settle(&store, &server).await;
+            let edits = [
+                Edit::Summary("Typed here".into()),
+                Edit::Description(Some("A long text".into())),
+            ];
+            {
+                let mut s = store.lock().unwrap();
+                s.edit(A, &edits, Utc::now()).unwrap();
+                if moved_before {
+                    s.move_to(A, "Work").unwrap();
+                }
+            }
+            let new = "/cal/errands/A.ics";
+            let data = phone_task("A", "From the phone").replace("ORDER:7", "ORDER:8");
+            phone_moves(&server, A, new, &data);
+            let here = store.clone();
+            let moves = move || drop(here.lock().unwrap().move_to(new, "Work").unwrap());
+            if cut {
+                *server.unreadable.lock().unwrap() = Some((LIST.into(), 503));
+                sync(&store, &server).await.unwrap();
+                moves();
+                *server.unreadable.lock().unwrap() = None;
+            } else {
+                let read = "REPORT /cal/inbox/";
+                *server.during_answer.lock().unwrap() = Some((read, Box::new(moves)));
+                sync(&store, &server).await.unwrap();
+            }
+            settle(&store, &server).await;
+            let (href, task) = only_a(&store, &server);
+            assert!(href.starts_with(WORK), "{href}");
+            assert_eq!(task.summary, "Typed here");
+            assert_eq!(task.description.as_deref(), Some("A long text"));
+            assert!(server.data(&href).unwrap().contains("ORDER:8"));
+        }
+    }
+
     /// #80. His move wins, with what the phone changed.
     #[tokio::test]
     async fn a_task_both_sides_moved_to_different_lists_is_in_his() {

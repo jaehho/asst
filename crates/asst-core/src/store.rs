@@ -891,9 +891,9 @@ impl Store {
         let at = self.server_time()?;
         let tx = self.conn.transaction()?;
         if let Some(other) = new_name {
-            for table in ["tasks", "fired", "snoozed"] {
+            for table in ["tasks", "fired", "snoozed", "arrived"] {
                 tx.execute(
-                    &format!("UPDATE {table} SET href = ?2 WHERE href = ?1"),
+                    &format!("UPDATE OR REPLACE {table} SET href = ?2 WHERE href = ?1"),
                     [href, &other],
                 )?;
             }
@@ -987,8 +987,10 @@ impl Store {
     /// for the task goes to where it is now:
     ///
     /// - An unsent edit goes to the row that has `arrived` for the task.
+    ///   When he has moved that one on since, it goes along.
     /// - So does a move, which then starts from there, or ends there when
-    ///   both sides moved the task to one list.
+    ///   both sides moved the task to one list. When he moved that row on to
+    ///   another list than this one, both moves stay.
     /// - When none has and an old file of the task still waits to be deleted,
     ///   the phone moved the task back into that one: it stays.
     ///
@@ -1017,10 +1019,11 @@ impl Store {
             return Ok(true);
         };
         let mut found = self.waiting(
-            "uid = ?2 AND href != ?1 AND deleted = 0 AND etag IS NOT NULL
+            "uid = ?2 AND href != ?1 AND deleted = 0
+             AND (etag IS NOT NULL OR NOT ?3 OR list = (SELECT list FROM tasks WHERE href = ?1))
              AND href IN (SELECT href FROM arrived)
              AND list IN (SELECT href FROM lists WHERE writable = 1)",
-            [&waiting.href, &uid],
+            params![waiting.href, uid, deleted],
         )?;
         if found.is_none() && !read && (deleted || new || !waiting.edits.is_empty()) {
             return Ok(false);
@@ -1149,10 +1152,11 @@ impl Store {
         Ok(())
     }
 
-    /// The edits waiting in the first row that fits.
+    /// The edits waiting in the newest row that fits: the one that a task went
+    /// to last.
     fn waiting(&self, fits: &str, params: impl rusqlite::Params) -> Result<Option<Waiting>> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT href, base, edits FROM tasks WHERE {fits} ORDER BY rowid LIMIT 1"
+            "SELECT href, base, edits FROM tasks WHERE {fits} ORDER BY rowid DESC LIMIT 1"
         ))?;
         let row: Option<(String, String, String)> = stmt
             .query_row(params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -1695,6 +1699,12 @@ impl Store {
         insert_unsent(&tx, &moved, self.zone)?;
         mark_deleted(&tx, href)?;
         hand_over_reminders(&tx, href, &moved.href)?;
+        // What waits elsewhere for a task that the phone moved finds it also
+        // when he has moved it on.
+        tx.execute(
+            "INSERT OR REPLACE INTO arrived SELECT ?2, at FROM arrived WHERE href = ?1",
+            [href, &moved.href],
+        )?;
         tx.commit()?;
         self.get(&moved.href)?
             .ok_or(StoreError::NotFound(moved.href))
@@ -2422,6 +2432,10 @@ fn move_unsent(
         conn.execute(
             "UPDATE tasks SET href = ?2, list = ?3 WHERE href = ?1",
             [href, &to, list],
+        )?;
+        conn.execute(
+            "UPDATE OR REPLACE arrived SET href = ?2 WHERE href = ?1",
+            [href, &to],
         )?;
         hand_over_reminders(conn, href, &to)?;
         let (ics, stored, source): (String, String, Option<String>) = conn.query_row(

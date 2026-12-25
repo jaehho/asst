@@ -11,12 +11,15 @@ use chrono::{Datelike, NaiveDate, Utc};
 use chrono_tz::Tz;
 
 use super::fake::Server;
+use super::tests::an_hour_passes;
 use super::*;
 use crate::store::Row;
 use crate::task::{Edit, Status};
 use crate::time::When;
 
 const INBOX: &str = "/cal/inbox/";
+/// A list that some runs have and that can never be read. Nobody uses it.
+const BROKEN: &str = "/cal/broken/";
 /// How many runs of each kind `cargo test` does. ASST_RUNS sets another
 /// number, for a change to sync.rs or store.rs: thousands take a minute.
 const RUNS: u64 = 40;
@@ -59,8 +62,11 @@ impl Want {
 }
 
 /// What happened to a task since both sides last had the same.
-#[derive(Default)]
 struct Since {
+    /// What he had here when both sides last had the same, in each row.
+    before: Vec<Want>,
+    /// What either side gave each field, and the lists it was moved to.
+    given: Vec<(Field, String)>,
     /// The titles that nobody replaced after seeing them, and whether the
     /// phone wrote them. Any of them may be the one that stays.
     titles: Vec<(bool, String)>,
@@ -73,22 +79,91 @@ struct Since {
     deleted: bool,
     /// He changed it while a pull that was cut short showed it in the list it
     /// was in and in the one the phone moved it to. Which of two changes to
-    /// one field came last is not kept across rows.
+    /// one field came last is not kept across rows: a text that he typed
+    /// earlier can win over a later one, and it is the later one that is lost.
+    /// What still holds is that a field he or the phone gave a value has one
+    /// of those, not the one it had before.
     twice: bool,
     /// He moved it here. With `twice`, the row he moved and the other one
     /// may both stay.
     moved: bool,
+    /// Two rows of it met in one list: the phone took it back to one that it
+    /// was in before, or he moved both rows to one. With `twice`, what one of
+    /// them was given can be lost, since nothing says that they are one task.
+    met: bool,
     /// The lists that the phone moved it to. Where both sides move it, his
     /// list is the right one, but the phone may have moved it on from there.
     phone_lists: Vec<String>,
 }
 
-impl Since {
-    fn of(phone: bool, title: &str) -> Since {
-        Since {
-            titles: vec![(phone, title.into())],
-            ..Since::default()
+/// A field of `Want`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Field {
+    List,
+    Title,
+    Notes,
+    Priority,
+    Day,
+    Done,
+}
+
+impl Field {
+    const ALL: [Field; 6] = [
+        Field::List,
+        Field::Title,
+        Field::Notes,
+        Field::Priority,
+        Field::Day,
+        Field::Done,
+    ];
+
+    fn of(self, w: &Want) -> String {
+        match self {
+            Field::List => w.list.clone(),
+            Field::Title => w.title.clone(),
+            Field::Notes => format!("{:?}", w.notes),
+            Field::Priority => w.priority.to_string(),
+            Field::Day => w.day.to_string(),
+            Field::Done => w.done.to_string(),
         }
+    }
+}
+
+impl Since {
+    fn of(phone: bool, before: Want) -> Since {
+        Since {
+            titles: vec![(phone, before.title.clone())],
+            before: vec![before],
+            given: Vec::new(),
+            his: None,
+            unanswered: false,
+            deleted: false,
+            twice: false,
+            moved: false,
+            met: false,
+            phone_lists: Vec::new(),
+        }
+    }
+
+    /// The task went from `old` to `new` in one place.
+    fn gave(&mut self, old: &Want, new: &Want) {
+        let changed = Field::ALL.into_iter().filter(|f| f.of(old) != f.of(new));
+        self.given.extend(changed.map(|f| (f, f.of(new))));
+    }
+
+    /// The first field that none of these rows has as somebody gave it.
+    fn lost(&self, rows: &[&Want]) -> Option<Field> {
+        if self.met || self.before.len() > 1 {
+            return None;
+        }
+        Field::ALL.into_iter().find(|field| {
+            let mut given = self.given.iter().filter(|(f, _)| f == field).peekable();
+            let has = |value: &str| rows.iter().any(|w| field.of(w) == value);
+            match given.peek() {
+                None => !has(&field.of(&self.before[0])),
+                Some(_) => !given.any(|(_, value)| has(value)),
+            }
+        })
     }
 
     /// He writes a title here while `shown` is the one he sees.
@@ -138,9 +213,16 @@ struct World {
     log: Mutex<Vec<String>>,
 }
 
-/// The titles that the phone wrote.
+/// Whether he or the phone can put a task in the list.
+fn usable(list: &str) -> bool {
+    list != BROKEN
+}
+
+/// The titles that the phone wrote since both sides last had the same.
 #[derive(Default)]
 struct PhoneTitles {
+    /// Where the log ended then.
+    end: i64,
     /// All of them, with the task's UID.
     all: Vec<(String, String)>,
     /// The ones that he saw here, or that the phone itself replaced.
@@ -149,7 +231,8 @@ struct PhoneTitles {
     /// list that he moved it to, a task lives on.
     deleted: BTreeSet<String>,
     /// The tasks that he changed while they showed `twice`. When he moves
-    /// both rows to one list, one title gives way and the log may not say so.
+    /// both rows to one list, one title gives way and the log may not say so,
+    /// or has his own.
     twice: BTreeSet<String>,
 }
 
@@ -162,6 +245,10 @@ impl World {
         let server = Server::with_list(INBOX, "Inbox");
         server.add_list("/cal/work/", "Work");
         server.add_list("/cal/errands/", "Errands");
+        if seed.is_multiple_of(3) {
+            server.add_list(BROKEN, "Broken");
+            *server.unreadable.lock().unwrap() = Some((BROKEN.into(), 503));
+        }
         let zone: Tz = "America/New_York".parse().unwrap();
         World {
             server,
@@ -240,8 +327,8 @@ impl World {
         self.model
             .lock()
             .unwrap()
-            .insert(row.task.uid.clone(), want);
-        let since = Since::of(false, &row.task.summary);
+            .insert(row.task.uid.clone(), want.clone());
+        let since = Since::of(false, want);
         self.since
             .lock()
             .unwrap()
@@ -273,7 +360,8 @@ impl World {
         let shown = self.rows(&s);
         let titles = shown.iter().map(|r| r.task.summary.clone());
         self.phone_titles.lock().unwrap().seen.extend(titles);
-        let lists = s.lists().unwrap();
+        let mut lists = s.lists().unwrap();
+        lists.retain(|l| usable(&l.href));
         let what = self.roll(12);
         if what < 3 || shown.is_empty() {
             let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
@@ -296,6 +384,7 @@ impl World {
             self.phone_titles.lock().unwrap().twice.insert(uid.clone());
         }
         self.say(format!("{what} on {href} {}", row.task.summary));
+        let mut at = href.clone();
         match what {
             3 | 4 => {
                 let priority = (self.next() % 9 + 1) as u8;
@@ -327,8 +416,15 @@ impl World {
             8 | 9 => {
                 let to = &lists[self.roll(lists.len())].href;
                 self.say(format!("  to {to}"));
-                s.move_to(href, to).unwrap();
-                self.note(uid, |since| since.moved |= *to != row.list);
+                at = s.move_to(href, to).unwrap().href;
+                let mut others = shown
+                    .iter()
+                    .filter(|r| r.task.uid == *uid && r.href != *href);
+                let meets = others.any(|r| r.list == *to);
+                self.note(uid, |since| {
+                    since.moved |= *to != row.list;
+                    since.met |= meets;
+                });
                 self.change(uid, |w| w.list = to.clone());
             }
             10 | 11 => {
@@ -339,12 +435,24 @@ impl World {
             }
             _ => {}
         }
+        if let Some(now) = s.get(&at).unwrap() {
+            let old = Want::of(&row.list, &row.task);
+            let new = Want::of(&now.list, &now.task);
+            // Two completions, one on each row, are two days.
+            let day = self.model.lock().unwrap().get(uid).map(|w| w.day);
+            self.note(uid, |since| {
+                since.gave(&old, &new);
+                if let Some(day) = day.filter(|_| old.day != new.day) {
+                    since.given.push((Field::Day, day.to_string()));
+                }
+            });
+        }
     }
 
     /// He deletes a list on the phone and makes another.
     fn phone_deletes_a_list(&self) {
         let mut lists = self.server.list_hrefs();
-        lists.retain(|l| l != INBOX);
+        lists.retain(|l| l != INBOX && usable(l));
         let list = &lists[self.roll(lists.len())];
         for (href, data) in self.files() {
             if href.starts_with(list) {
@@ -382,7 +490,7 @@ impl World {
             1 | 2 if self.phone_does.moves => {
                 let (_, name) = href.rsplit_once('/').unwrap();
                 let mut lists = self.server.list_hrefs();
-                lists.retain(|l| !href.starts_with(l.as_str()));
+                lists.retain(|l| !href.starts_with(l.as_str()) && usable(l));
                 let list = &lists[self.roll(lists.len())];
                 let to = match self.roll(2) {
                     0 => format!("{list}{name}"),
@@ -396,7 +504,12 @@ impl World {
                     self.say(format!("phone moves {href} to {to}"));
                     self.server.remove_external(href);
                     self.server.put_external(&to, data);
-                    self.note(&old.uid, |since| since.phone_lists.push(list.clone()));
+                    self.note(&old.uid, |since| {
+                        let been = since.given.iter().any(|(_, value)| value == list);
+                        since.met |= been || since.before.iter().any(|w| w.list == *list);
+                        since.phone_lists.push(list.clone());
+                        since.given.push((Field::List, list.clone()));
+                    });
                 }
             }
             3 => {
@@ -407,6 +520,8 @@ impl World {
                 let zone = chrono_tz::UTC;
                 crate::task::apply(&mut ical, &[edit], Utc::now(), zone).unwrap();
                 self.server.put_external(href, &ical.to_string());
+                let given = (Field::Notes, format!("{:?}", Some(&notes)));
+                self.note(&old.uid, |since| since.given.push(given));
                 self.change(&old.uid, |w| w.notes = Some(notes));
             }
             _ => {
@@ -422,6 +537,7 @@ impl World {
                 }
                 self.note(&old.uid, |since| {
                     since.title_on_the_phone(&old.summary, &title);
+                    since.given.push((Field::Title, title));
                 });
             }
         }
@@ -502,13 +618,22 @@ impl World {
             }
             let shown = match places.as_slice() {
                 [] => return Err(format!("nobody deleted {uid}, and it is gone")),
+                more if since.twice => {
+                    if more.len() > 1 && !since.moved {
+                        return Err(format!("in several lists: {more:?}"));
+                    }
+                    match since.lost(more) {
+                        Some(Field::List) if self.phone_does.deletes => continue,
+                        None => continue,
+                        Some(field) => {
+                            let given = &since.given;
+                            return Err(format!("{uid} lost its {field:?}: {more:?} {given:?}"));
+                        }
+                    }
+                }
                 [one] => *one,
-                _ if since.twice && since.moved => continue,
                 more => return Err(format!("in several lists: {more:?}")),
             };
-            if since.twice {
-                continue;
-            }
             if !since.titles.iter().any(|(_, t)| *t == shown.title) {
                 return Err(format!("{uid} {shown:?}, not one of {:?}", since.titles));
             }
@@ -527,8 +652,13 @@ impl World {
     /// The log has the phone's titles that he typed over without having seen
     /// them, and no text that is not the phone's.
     fn check_log(&self, here: &Tasks) -> Result<(), String> {
-        let rows = self.store.lock().unwrap().replaced_since(0).unwrap();
         let titles = self.phone_titles.lock().unwrap();
+        let rows = self
+            .store
+            .lock()
+            .unwrap()
+            .replaced_since(titles.end)
+            .unwrap();
         let mut kept = BTreeSet::new();
         for (_, old) in rows {
             let phones = titles.all.iter().any(|(_, title)| *title == old.text);
@@ -556,15 +686,21 @@ impl World {
         let mut model = BTreeMap::new();
         for row in self.rows(&self.store.lock().unwrap()) {
             let uid = row.task.uid.clone();
-            model.insert(uid.clone(), Want::of(&row.list, &row.task));
-            let now = Since::of(true, &row.task.summary);
-            if since.insert(uid.clone(), now).is_some() {
+            let want = Want::of(&row.list, &row.task);
+            model.insert(uid.clone(), want.clone());
+            let now = Since::of(true, want);
+            if let Some(other) = since.insert(uid.clone(), now) {
                 let two: &mut Since = since.get_mut(&uid).unwrap();
                 (two.twice, two.moved) = (true, true);
+                two.before.extend(other.before);
             }
         }
         *self.since.lock().unwrap() = since;
         *self.model.lock().unwrap() = model;
+        *self.phone_titles.lock().unwrap() = PhoneTitles {
+            end: self.store.lock().unwrap().log_end().unwrap(),
+            ..PhoneTitles::default()
+        };
     }
 
     /// A file was sent; note it when nobody knows whether it arrived.
@@ -639,8 +775,10 @@ async fn run(w: &World) -> Result<(), String> {
         w.say("quiet".into());
         for _ in 0..4 {
             sync(&w.store, w).await.unwrap();
+            an_hour_passes(&w.store);
         }
-        let last = sync(&w.store, w).await.unwrap();
+        let mut last = sync(&w.store, w).await.unwrap();
+        last.problems.retain(|p| !p.starts_with("reading Broken"));
         if last != Report::default() || !w.store.lock().unwrap().pending().unwrap().is_empty() {
             return Err(format!("never settles: {last:?}"));
         }
