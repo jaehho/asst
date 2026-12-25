@@ -2414,7 +2414,13 @@ impl Component for Window {
                 if self.add_once_loaded
                     && self.page() == "loading"
                     && !matches!(key, Key::Close | Key::Quit) => {}
-            Msg::Key(key) => self.key(w, key, &sender),
+            // A key pressed first thing after midnight is for the new day.
+            // Not every message can have this: the Today button's step is
+            // from the day it was clicked on.
+            Msg::Key(key) => {
+                self.follow_today(w, &sender);
+                self.key(w, key, &sender);
+            }
             Msg::Drive(command) => self.drive(w, &sender, &command),
             Msg::Dump(path) => self.dump(w, &path),
             Msg::CloseWindow => {
