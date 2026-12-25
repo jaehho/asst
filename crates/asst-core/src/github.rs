@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use http::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use http::{Method, Request, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -76,7 +77,7 @@ fn labels_for(labels: &[String], priority: u8) -> Vec<String> {
 }
 
 /// An issue and its task, with what the two last agreed on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pair {
     pub number: u32,
     pub uid: String,
@@ -84,6 +85,104 @@ pub struct Pair {
     pub open: bool,
     pub body: Option<String>,
     pub priority: u8,
+}
+
+/// What GitHub was asked for, kept until it answers. When the answer is
+/// lost, GitHub may have done it or not, and its issues have to tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    pub at: DateTime<Utc>,
+    pub asked: Asked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Asked {
+    /// Change a pair's issue: the pair as it was, and as it is when GitHub
+    /// has done it.
+    Change { from: Pair, to: Pair },
+}
+
+impl Sent {
+    /// The task it was about.
+    pub fn uid(&self) -> &str {
+        match &self.asked {
+            Asked::Change { from, .. } => &from.uid,
+        }
+    }
+}
+
+/// A listing this soon after a request that was not answered can be from
+/// before GitHub was done with it.
+const SETTLES_WITHIN: chrono::Duration = chrono::Duration::minutes(1);
+
+/// What an issue listing says of requests whose answers were lost.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// Pairs as they would be had the answers come.
+    pub pairs: Vec<Pair>,
+    /// Tasks whose request cannot be told yet: leave them for a later pass.
+    pub waiting: HashSet<String>,
+}
+
+/// Read the listing for what became of each request in `sent`. All of them
+/// but the ones still `waiting` are to be forgotten after this: kept, one
+/// would make a change made on GitHub later look like asst's own.
+///
+/// A field is agreed on only where the issue says exactly what it was sent,
+/// so an issue changed by someone since still counts as moved. A pair that
+/// is not the one the request was made from has been through a merge since,
+/// by a build that keeps no requests, and stands.
+pub fn settle(sent: &[Sent], issues: &[Issue], pairs: &[Pair], now: DateTime<Utc>) -> Settled {
+    let mut out = Settled::default();
+    for s in sent {
+        let early = (now - s.at).abs() < SETTLES_WITHIN;
+        match &s.asked {
+            Asked::Change { from, to } => {
+                let Some(i) = issues.iter().find(|i| i.id == from.number) else {
+                    continue;
+                };
+                if !pairs.contains(from) {
+                    continue;
+                }
+                let settled = said(from, to, i);
+                if settled != *to && early {
+                    out.waiting.insert(from.uid.clone());
+                } else {
+                    out.pairs.push(settled);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `from`, with each field `to` has where the issue says so.
+fn said(from: &Pair, to: &Pair, i: &Issue) -> Pair {
+    fn either<T: Clone + PartialEq>(from: &T, to: &T, issue: &T) -> T {
+        if issue == to { to } else { from }.clone()
+    }
+    Pair {
+        number: from.number,
+        uid: from.uid.clone(),
+        title: either(&from.title, &to.title, &i.title),
+        open: either(&from.open, &to.open, &i.open),
+        body: either(&from.body, &to.body, &i.body),
+        priority: match label_of(i.priority) == label_of(to.priority) {
+            true => to.priority,
+            false => from.priority,
+        },
+    }
+}
+
+/// Whether an error is GitHub's answer that it did not do what was asked. A
+/// lost connection is no answer, and a failure on GitHub's side (a 5xx) can
+/// come after the change was made.
+pub fn refused(e: &RemoteError) -> bool {
+    match e {
+        RemoteError::Network(_) | RemoteError::Protocol(_) => false,
+        RemoteError::Status(n) => *n < 500,
+        _ => true,
+    }
 }
 
 /// What to change on one side; `None` leaves that field. The issue's labels

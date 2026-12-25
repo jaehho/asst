@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::caldav::RemoteList;
 use crate::event::{Event, EventRing, EventView, Occurrence};
-use crate::github::Pair;
+use crate::github::{Pair, Sent};
 use crate::ical::Ical;
 use crate::task::{self, Edit, EditError, Task};
 
@@ -268,6 +268,12 @@ CREATE TABLE IF NOT EXISTS gh_pairs (
   body TEXT,
   priority INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (repo, number)
+);
+CREATE TABLE IF NOT EXISTS gh_sent (
+  repo TEXT NOT NULL REFERENCES gh_links(repo) ON UPDATE CASCADE ON DELETE CASCADE,
+  uid TEXT NOT NULL,
+  request TEXT NOT NULL,
+  PRIMARY KEY (repo, uid)
 );
 CREATE TABLE IF NOT EXISTS blocks (
   id INTEGER PRIMARY KEY,
@@ -1605,6 +1611,41 @@ impl Store {
         Ok(())
     }
 
+    /// GitHub is about to be asked for this: remember it until
+    /// `gh_answered`, across a restart too. A task has one request at a time.
+    pub fn gh_send(&self, repo: &str, sent: &Sent) -> Result<()> {
+        let json = serde_json::to_string(sent).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO gh_sent(repo, uid, request) VALUES (?1, ?2, ?3)",
+            params![repo, sent.uid(), json],
+        )?;
+        Ok(())
+    }
+
+    /// What GitHub was asked for and has not answered. A request that cannot
+    /// be read is left out: a pass does without it, and must not stop at it.
+    pub fn gh_sent(&self, repo: &str) -> Result<Vec<Sent>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT request FROM gh_sent WHERE repo = ?1 ORDER BY uid")?;
+        let rows: Vec<String> = stmt
+            .query_map([repo], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .iter()
+            .filter_map(|json| serde_json::from_str(json).ok())
+            .collect())
+    }
+
+    /// What became of the request about this task is known: forget it.
+    pub fn gh_answered(&self, repo: &str, uid: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM gh_sent WHERE repo = ?1 AND uid = ?2",
+            [repo, uid],
+        )?;
+        Ok(())
+    }
+
     pub fn gh_unpair(&self, repo: &str, number: u32) -> Result<()> {
         self.conn.execute(
             "DELETE FROM gh_pairs WHERE repo = ?1 AND number = ?2",
@@ -1853,6 +1894,7 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
+    use crate::github::Asked;
     use crate::time::When;
 
     fn ny() -> Tz {
@@ -2650,6 +2692,57 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         // The new build learns what the old one left blank, and nothing else
         assert!(s.gh_learn_id("jaehho/new", 44).unwrap());
         assert!(!s.gh_learn_id("jaehho/lab2", 99).unwrap());
+    }
+
+    #[test]
+    fn what_was_sent_outlives_a_restart_and_ends_with_the_link() {
+        let dir = Scratch::new("sent");
+        let pair = |title: &str| Pair {
+            number: 1,
+            uid: "u1".into(),
+            title: title.into(),
+            open: true,
+            body: Some("notes".into()),
+            priority: 5,
+        };
+        let sent = Sent {
+            at: at(18),
+            asked: Asked::Change {
+                from: pair("One"),
+                to: pair("Uno"),
+            },
+        };
+        let s = Store::open(&dir.db(), ny()).unwrap();
+        for repo in ["jaehho/lab", "jaehho/asst"] {
+            s.gh_link(repo, &format!("/cal/{repo}/")).unwrap();
+            s.gh_send(repo, &sent).unwrap();
+        }
+        drop(s);
+
+        let s = Store::open(&dir.db(), ny()).unwrap();
+        assert_eq!(s.gh_sent("jaehho/lab").unwrap()[0], sent);
+        s.gh_rename("jaehho/lab", "jaehho/lab-x", None, None)
+            .unwrap();
+        // The build before this one renames and unlinks too, and knows
+        // nothing of the table
+        let old = Connection::open(dir.db()).unwrap();
+        old.pragma_update(None, "foreign_keys", "ON").unwrap();
+        old.execute(
+            "UPDATE gh_links SET repo = ?2 WHERE repo = ?1",
+            ["jaehho/lab-x", "jaehho/lab2"],
+        )
+        .unwrap();
+        old.execute("DELETE FROM gh_links WHERE repo = ?1", ["jaehho/asst"])
+            .unwrap();
+        assert_eq!(s.gh_sent("jaehho/lab2").unwrap(), [sent]);
+        assert!(s.gh_sent("jaehho/asst").unwrap().is_empty());
+
+        // A request of a later build that this one cannot read is none
+        old.execute("UPDATE gh_sent SET request = '{\"at\":1}'", [])
+            .unwrap();
+        assert!(s.gh_sent("jaehho/lab2").unwrap().is_empty());
+        s.gh_answered("jaehho/lab2", "u1").unwrap();
+        assert_eq!(count(&old, "gh_sent"), 0);
     }
 
     #[test]
