@@ -1101,8 +1101,15 @@ impl Editor {
         }
         self.reminders.set_tooltip_text(Some(&reminders));
 
+        let focus = || self.root.root().and_then(|r| r.focus());
+        let in_card = focus().is_some_and(|f| f.is_ancestor(&self.root));
         for w in [&self.date, &self.list, &self.priority, &self.reminders] {
             w.set_sensitive(open);
+        }
+        // A task done elsewhere: GTK takes the keyboard from a button that
+        // goes insensitive, and the next key would act on a task in the list.
+        if in_card && focus().is_none() {
+            self.focus();
         }
     }
 

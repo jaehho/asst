@@ -174,6 +174,21 @@ pub fn detach(w: &impl IsA<gtk::Widget>) {
     }
 }
 
+/// What `focus` gives the keyboard back to: the widget its popover was opened
+/// from, or itself outside one. GTK hands it over only when the popover is
+/// closed from inside the window. One that a click in another window closed
+/// still has the focus for a moment, and cannot be given it again.
+pub fn outside_popovers(focus: gtk::Widget) -> gtk::Widget {
+    let mut focus = focus;
+    while let Some(opener) = focus
+        .ancestor(gtk::Popover::static_type())
+        .and_then(|p| p.parent())
+    {
+        focus = opener;
+    }
+    focus
+}
+
 /// Let Tab go on from `focus`, which has the keyboard and was moved into
 /// other parents under `top`. A parent remembers which child the focus is in,
 /// but GTK tells it so only when the focus changes, and a widget that is moved

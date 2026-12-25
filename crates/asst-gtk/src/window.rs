@@ -4286,7 +4286,7 @@ impl Window {
             self.key_parts = parts;
             self.shown_tracked = tracked;
             self.shown_clock = clock;
-            let focus = gtk::prelude::GtkWindowExt::focus(&w.window);
+            let focus = gtk::prelude::GtkWindowExt::focus(&w.window).map(ui::outside_popovers);
             let had_focus = focus.as_ref().is_some_and(|f| f.is_ancestor(&w.clamp));
             // The editor and the add card outlive rebuilds; so does the
             // keyboard in them.
@@ -5510,8 +5510,9 @@ fn file_name(title: &str) -> String {
 /// Where the keyboard is, which decides who gets a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
-    /// A field, or anything in the task open in place: its buttons take
-    /// Space and Enter, and letters only act on tasks once it is closed.
+    /// A field, or anything in the task open in place or the add card: their
+    /// buttons take Space and Enter, and letters only act on tasks once the
+    /// card is closed.
     Typing,
     /// The sidebar's tiles, list rows and buttons.
     Sidebar,
@@ -5528,7 +5529,8 @@ fn scope(focus: Option<&gtk::Widget>) -> Scope {
     let within = |class: &str| {
         std::iter::successors(Some(f.clone()), |w| w.parent()).any(|w| w.has_css_class(class))
     };
-    if f.is::<gtk::Text>() || f.is::<gtk::TextView>() || within("task-editor") {
+    let in_card = within("task-editor") || within("add-card");
+    if f.is::<gtk::Text>() || f.is::<gtk::TextView>() || in_card {
         Scope::Typing
     } else if within("app-sidebar") {
         Scope::Sidebar
