@@ -590,7 +590,8 @@ pub struct Window {
     /// folding finish on the widgets they started on.
     settle_until: Option<Instant>,
     serial: u64,
-    hidden: HashSet<String>,
+    /// Deleted tasks, each with the Undo toast its delete waits for, if any.
+    hidden: HashMap<String, Option<adw::Toast>>,
     load_generation: u64,
     completed_generation: u64,
     blocks_generation: u64,
@@ -626,7 +627,8 @@ pub struct SignIn {
 pub struct Widgets {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
-    staying: Rc<RefCell<Vec<Staying>>>,
+    /// How many toasts are up, or waiting to be, that only a press ends.
+    staying: Rc<Cell<usize>>,
     outer: adw::OverlaySplitView,
     sidebar: Rc<Sidebar>,
     header_title: gtk::Label,
@@ -752,46 +754,24 @@ fn toast(w: &Widgets, text: &str) {
     );
 }
 
-/// A toast that `stay` put up. It is made anew when the window hides, which
-/// dismisses them all.
-#[derive(Clone)]
-struct Staying {
-    toast: adw::Toast,
-    text: String,
-    button: &'static str,
-    act: Rc<dyn Fn()>,
-}
-
 /// A toast that is there until it is dismissed or its button is pressed.
-fn stay(w: &Widgets, text: &str, button: &'static str, act: impl Fn() + 'static) {
-    stay_with(w, text.to_string(), button, Rc::new(act));
-}
-
-fn stay_with(w: &Widgets, text: String, button: &'static str, act: Rc<dyn Fn()>) {
+fn stay(w: &Widgets, text: &str, button: &str, act: impl Fn() + 'static) {
     let toast = adw::Toast::builder()
-        .title(glib::markup_escape_text(&text))
+        .title(glib::markup_escape_text(text))
         .button_label(button)
         .timeout(0)
         .build();
-    {
-        let act = act.clone();
-        toast.connect_button_clicked(move |_| act());
-    }
+    toast.connect_button_clicked(move |_| act());
     let staying = w.staying.clone();
-    toast.connect_dismissed(move |t| staying.borrow_mut().retain(|s| s.toast != *t));
-    w.toasts.add_toast(toast.clone());
-    w.staying.borrow_mut().push(Staying {
-        toast,
-        text,
-        button,
-        act,
-    });
+    toast.connect_dismissed(move |_| staying.set(staying.get() - 1));
+    add_toast(w, toast);
+    w.staying.set(w.staying.get() + 1);
 }
 
 /// Over a toast that stays, which would hold the next ones back, a held
 /// delete's among them, and comes back after them.
 fn add_toast(w: &Widgets, toast: adw::Toast) {
-    if !w.staying.borrow().is_empty() {
+    if w.staying.get() > 0 {
         toast.set_priority(adw::ToastPriority::High);
     }
     w.toasts.add_toast(toast);
@@ -1305,7 +1285,7 @@ impl Component for Window {
             built: Built::default(),
             settle_until: None,
             serial: 0,
-            hidden: HashSet::new(),
+            hidden: HashMap::new(),
             load_generation: 0,
             completed_generation: 0,
             blocks_generation: 0,
@@ -1634,7 +1614,6 @@ impl Component for Window {
                     self.close_editor(w, &sender);
                     self.refocus = Refocus::Row;
                 }
-                self.hidden.insert(href.clone());
                 let toast = adw::Toast::builder()
                     .title(glib::markup_escape_text(&format!(
                         "Deleted {}",
@@ -1651,13 +1630,14 @@ impl Component for Window {
                     let (tx, h) = (tx.clone(), href.clone());
                     toast.connect_dismissed(move |_| tx.emit(Msg::DeleteNow(h.clone())));
                 }
+                self.hidden.insert(href, Some(toast.clone()));
                 add_toast(w, toast);
             }
             Msg::Undelete(href) => {
                 self.hidden.remove(&href);
             }
             Msg::DeleteNow(href) => {
-                if self.hidden.contains(&href)
+                if self.hidden.contains_key(&href)
                     && self
                         .open
                         .iter()
@@ -1995,7 +1975,7 @@ impl Component for Window {
                 );
             }
             Msg::Unadd(href) => {
-                self.hidden.insert(href.clone());
+                self.hidden.insert(href.clone(), None);
                 let deleted = client::delete(&href);
                 sender.oneshot_command(
                     async move { Cmd::Toast(deleted.await.map(|()| String::new())) },
@@ -2513,7 +2493,7 @@ impl Component for Window {
                 for href in checked {
                     self.send_complete(&sender, href);
                 }
-                let deletes = join_all(self.hidden.iter().map(|href| client::delete(href)));
+                let deletes = join_all(self.hidden.keys().map(|href| client::delete(href)));
                 let settled = client::settled();
                 sender.oneshot_command(async move {
                     let mut answered = pin!(async {
@@ -2991,7 +2971,7 @@ impl Window {
     fn view_data(&self) -> (Vec<ListView>, Vec<TaskView>, Option<Vec<TaskView>>) {
         let lists = self.ordered_lists();
         let kept = |t: &&TaskView| {
-            !self.hidden.contains(&t.href)
+            !self.hidden.contains_key(&t.href)
                 && (!self.prefs.is_archived(&t.list, &self.lists)
                     || self.nav == Nav::List(t.list.clone()))
         };
@@ -3029,7 +3009,7 @@ impl Window {
     fn visible_open(&self) -> Vec<TaskView> {
         self.open
             .iter()
-            .filter(|t| !self.hidden.contains(&t.href))
+            .filter(|t| !self.hidden.contains_key(&t.href))
             .cloned()
             .collect()
     }
@@ -3251,7 +3231,7 @@ impl Window {
             .chain(self.completed.iter().flatten())
             .map(|t| t.href.as_str())
             .collect();
-        self.hidden.retain(|h| known.contains(h.as_str()));
+        self.hidden.retain(|h, _| known.contains(h.as_str()));
         self.selected.retain(|h| known.contains(h.as_str()));
     }
 
@@ -3278,10 +3258,8 @@ impl Window {
         self.add_folding = false;
         self.add_once_loaded = false;
         self.close_editor(w, sender);
-        let staying = w.staying.take();
-        w.toasts.dismiss_all();
-        for s in staying {
-            stay_with(w, s.text, s.button, s.act);
+        for toast in self.hidden.values().flatten() {
+            toast.dismiss();
         }
         w.window.set_visible(false);
     }
@@ -3549,9 +3527,6 @@ impl Window {
         let tasks: Vec<TaskView> = hrefs.iter().filter_map(|h| self.find(h).cloned()).collect();
         match b {
             Batch::Delete => {
-                for h in &hrefs {
-                    self.hidden.insert(h.clone());
-                }
                 let toast_widget = adw::Toast::builder()
                     .title(if n == 1 {
                         "Deleted 1 task".to_string()
@@ -3577,6 +3552,9 @@ impl Window {
                             tx.emit(Msg::DeleteNow(h.clone()));
                         }
                     });
+                }
+                for h in hrefs {
+                    self.hidden.insert(h, Some(toast_widget.clone()));
                 }
                 add_toast(w, toast_widget);
             }
