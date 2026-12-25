@@ -681,8 +681,13 @@ async fn pass(
     let unanswered = daemon.store().gh_sent(repo)?;
     let opening = |s: &Sent| matches!(s.asked, Asked::Open { .. });
     let me = match unanswered.iter().any(opening) {
-        true => gh.login().await?,
-        false => None,
+        true => gh.login().await,
+        false => Ok(None),
+    };
+    let (me, unknown) = match me {
+        Ok(me) => (me, None),
+        Err(RemoteError::Unauthorized) => return Err(RemoteError::Unauthorized.into()),
+        Err(e) => (None, Some(e)),
     };
     let etag = memory.issues.get(repo).map(|(e, _)| e.as_str());
     let listed = clock.now();
@@ -726,7 +731,11 @@ async fn pass(
             return Ok(false);
         };
         let pairs = store.gh_pairs(repo)?;
-        let settled = github::settle(&unanswered, &issues, &pairs, listed, me.as_deref());
+        let mut settled = github::settle(&unanswered, &issues, &pairs, listed, me.as_deref());
+        let unsure = match &unknown {
+            Some(_) => settled.leave_new(&unanswered),
+            None => HashSet::new(),
+        };
         for pair in &settled.pairs {
             store.gh_pair(repo, pair)?;
         }
@@ -746,7 +755,10 @@ async fn pass(
             .map(|r| r.task.uid.as_str())
             .collect();
         let mut ops = github::plan_holding(&issues, &tasks, &pairs, &held);
-        ops.retain(|op| !op.task().is_some_and(|uid| settled.waiting.contains(uid)));
+        ops.retain(|op| match op {
+            Op::NewTask { number, .. } => !unsure.contains(number),
+            op => !op.task().is_some_and(|uid| settled.waiting.contains(uid)),
+        });
         let waiting = tasks
             .iter()
             .filter(|t| t.open && held.contains(t.id.as_str()))
@@ -762,13 +774,19 @@ async fn pass(
         let planned_on = PlannedOn { tasks, newest };
         (ops, planned_on, settled.waiting.is_empty())
     };
+    let all_told = match unknown {
+        Some(e) => Err(Error::Invalid(format!(
+            "a new issue waits, since GitHub did not say whose the token is ({e})"
+        ))),
+        None => Ok(all_told),
+    };
     if ops.is_empty() {
-        return Ok(all_told);
+        return all_told;
     }
     // What this pass writes changes the listing: read it whole next time.
     memory.issues.remove(repo);
     let mut changed = false;
-    let mut out = Ok(all_told);
+    let mut out = all_told;
     let mut failed = 0;
     for op in ops {
         match apply(daemon, gh, row, &planned_on, op, clock.now(), &mut changed).await {
@@ -3708,6 +3726,52 @@ mod tests {
         }
         assert!(rig.daemon.get(second).unwrap().task.is_open());
         assert_eq!(states(&issues), ["closed", "open"]);
+    }
+
+    #[tokio::test]
+    async fn only_new_issues_wait_while_github_fails_to_say_whose_the_token_is() {
+        let limited = || Reply::status(403).header("retry-after", "30");
+        for (what, answer) in [
+            ("429", Reply::status(429)),
+            ("a limit", limited()),
+            ("500", Reply::status(500)),
+            ("no JSON", Reply::json(200, "<html>")),
+            ("cut", Reply::cut()),
+        ] {
+            let mut rig = Rig::new(&["jaehho/demo", "jaehho/z"]).await;
+            rig.publish(9, "jaehho/demo", false);
+            rig.publish(10, "jaehho/z", false);
+            let issues = lose_first_issue(&rig, Lost::Answer);
+            let titles = || {
+                let issues = issues.lock().unwrap();
+                let titles = issues.iter().map(|i| i["title"].clone());
+                titles.collect::<Vec<_>>()
+            };
+            let uid = rig.typed("jaehho/demo", "One", &[]);
+            assert_eq!(rig.go().await, Round::Offline, "{what}");
+
+            rig.daemon.edit(&uid, &say("title", "Two")).unwrap();
+            rig.typed("jaehho/demo", "Other", &[]);
+            rig.fake.reply("GET", "/user", answer);
+            for round in 1..=2 {
+                rig.now += chrono::Duration::minutes(2);
+                assert_eq!(rig.go().await, Round::Done, "{what}");
+                assert_eq!(rig.issues_asked("jaehho/z"), round, "{what}");
+            }
+            assert_eq!(titles(), ["One", "Other"], "{what}");
+            let tasks = |rig: &Rig| rig.daemon.store().list_tasks("/cal/demo/").unwrap().len();
+            assert_eq!(tasks(&rig), 2, "{what}");
+            let error = rig.link("jaehho/demo").error.unwrap();
+            assert!(error.contains("whose the token is"), "{what}: {error}");
+
+            rig.fake
+                .reply("GET", "/user", Reply::json(200, r#"{"login":"me"}"#));
+            rig.now += chrono::Duration::minutes(2);
+            assert_eq!(rig.go().await, Round::Done, "{what}");
+            assert_eq!(titles(), ["Two", "Other"], "{what}");
+            assert_eq!(tasks(&rig), 2, "{what}");
+            assert_eq!(rig.link("jaehho/demo").error, None, "{what}");
+        }
     }
 
     #[tokio::test]

@@ -262,6 +262,22 @@ pub fn refused(e: &RemoteError) -> bool {
     }
 }
 
+impl Settled {
+    /// Take back what was found of requests to open an issue, for when it
+    /// could not be asked whose the issues are: their tasks wait. The issues
+    /// that may be theirs, which are to get no task of their own meanwhile.
+    pub fn leave_new(&mut self, sent: &[Sent]) -> HashSet<u32> {
+        let new: HashSet<&str> = sent
+            .iter()
+            .filter(|s| matches!(s.asked, Asked::Open { .. }))
+            .map(Sent::uid)
+            .collect();
+        self.waiting.extend(new.iter().map(|uid| uid.to_string()));
+        let found = |p: &mut Pair| new.contains(p.uid.as_str());
+        self.pairs.extract_if(.., found).map(|p| p.number).collect()
+    }
+}
+
 /// What to change on one side; `None` leaves that field. The issue's labels
 /// are given whole, its other labels already kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -955,10 +971,7 @@ impl GitHub {
             Target::Id(id) => format!("{}/repositories/{id}", self.base),
         };
         let (status, headers, body) = self.raw(Method::GET, &url, None, etag).await?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        observe(status, &headers, &body, now)
+        observe(status, &headers, &body, epoch_secs())
     }
 
     /// Where `repo` is called now, if it was renamed or moved to another
@@ -1086,13 +1099,15 @@ impl GitHub {
     }
 
     /// Whose token this is; `None` when GitHub does not say, as it does not
-    /// for an app's.
+    /// for an app's. A rate limit is an error, a 403 too.
     pub async fn login(&self) -> Result<Option<String>, RemoteError> {
         let url = format!("{}/user", self.base);
-        match self.call(Method::GET, &url, None, None).await {
-            Ok((_, _, body)) => Ok(Some(parse::<RawUser>(&body)?.login)),
-            Err(RemoteError::Status(403) | RemoteError::NotFound) => Ok(None),
-            Err(e) => Err(e),
+        let (status, headers, body) = self.raw(Method::GET, &url, None, None).await?;
+        match status.as_u16() {
+            200 => Ok(Some(parse::<RawUser>(&body)?.login)),
+            403 if retry_after(&headers, epoch_secs()).is_none() => Ok(None),
+            404 => Ok(None),
+            _ => Err(caldav::status_error(status)),
         }
     }
 
@@ -1110,6 +1125,12 @@ impl GitHub {
 
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, RemoteError> {
     serde_json::from_slice(body).map_err(|e| RemoteError::Protocol(e.to_string()))
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The answer to a repository lookup, read. `now` is the time in epoch
