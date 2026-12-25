@@ -18,16 +18,13 @@ use asst_core::config::first_snooze;
 use asst_core::event::EventView;
 use asst_core::fmt;
 use asst_core::store::Row;
-use asst_core::task::{Task, priority_level};
+use asst_core::task::{GRACE, Task, priority_level};
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use futures_util::StreamExt;
 use zbus::{DBusError, Variant};
 
 use crate::daemon::Daemon;
-
-/// An alarm missed by more than this (laptop off) is not worth a notification.
-const GRACE: chrono::Duration = chrono::Duration::hours(12);
 
 /// How much of a task's notes, or an event's place, a notification carries.
 const NOTE_CHARS: usize = 120;

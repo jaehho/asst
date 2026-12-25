@@ -2251,6 +2251,35 @@ mod tests {
         }
     }
 
+    /// #62: a reminder that would be for a moment gone by.
+    #[test]
+    fn a_typed_reminder_gone_by_gives_way_to_the_default() {
+        let zone = noon_zone();
+        let (daemon, _events) = in_zone(zone);
+        let today = daemon.now_local().date_naive();
+        let at = |days: i64, h| {
+            let day = today + chrono::Duration::days(days);
+            asst_core::time::resolve(zone, day.and_hms_opt(h, 0, 0).unwrap())
+        };
+        let rings = |text: &str| {
+            let spec = AddSpec {
+                text: text.into(),
+                parse: true,
+                list: Some("work".into()),
+                ..AddSpec::default()
+            };
+            daemon
+                .add(&spec)
+                .unwrap()
+                .task
+                .task
+                .unacknowledged_alarms(zone)
+        };
+        assert!(rings("Milk today !30m").is_empty(), "nothing to ring for");
+        assert_eq!(rings("Call today 3pm !1d"), [at(0, 15)]);
+        assert_eq!(rings("Gym today !9am"), [at(1, 9)], "no time of its own");
+    }
+
     /// What counts as today follows the zone. These two are 25 hours
     /// apart, so a day is today in one and still ahead in the other
     /// whenever the test runs.

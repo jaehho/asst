@@ -12,6 +12,9 @@ use crate::time::{Trigger, When, format_utc, parse_datetime, resolve_tzid, vtime
 
 pub const PRODID: &str = "-//jaehho//asst//EN";
 
+/// An alarm missed by more than this (laptop off) is not worth a notification.
+pub const GRACE: Duration = Duration::hours(12);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {

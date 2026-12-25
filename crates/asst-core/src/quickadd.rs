@@ -9,8 +9,9 @@
 //!   `this evening`, `tomorrow morning`
 //! - a repeat: `every day`, `daily`, `every weekday`, `every 2 weeks`,
 //!   `every mon, thu`, `every 15th`, `monthly`, with an optional time
-//! - `!`: remind at the due time; `!30m`, `!2h`, `!1d` before it; `!9am` at
-//!   that time on the due day, or the next 9am with no date or once that is past
+//! - `!`: remind at the due time; `!30m`, `!2h`, `!1d` before it, or before
+//!   9:00 on a day with no time; `!9am` at that time on the due day, or the
+//!   next 9am with no date (`Parsed::reminder` has the rest)
 //!
 //! The first date wins; a later date-like word stays in the title.
 //!
@@ -78,6 +79,8 @@ pub enum Reminder {
 pub enum Unusable {
     NoDate,
     NoTime,
+    /// It would ring as the task is added, or never.
+    Past,
 }
 
 impl Reminder {
@@ -142,7 +145,7 @@ impl Parsed {
                     on(now.date_naive() + Duration::days(1), t)
                 })
             }
-            _ => Reminder::Typed(typed),
+            _ => instead(Some(Unusable::Past)),
         }
     }
 }
@@ -1155,14 +1158,21 @@ mod tests {
             none         | !     | none, NoDate               | -
             today        | !9am  | Tue 15 9:00                | ~Mon 14 9:00
             today        | !11am | Mon 14 11:00               | Mon 14 11:00
+            today        | !30m  | none, Past                 | ~Mon 14 8:30
+            today        | !1d   | none, Past                 | ~Sun 13 9:00
             today        | !     | none, NoTime               | none, NoTime
             tomorrow     | !9am  | Tue 15 9:00                | Tue 15 9:00
             tomorrow     | !30m  | Tue 15 8:30                | Tue 15 8:30
+            tomorrow     | !1d   | none, Past                 | ~Mon 14 9:00
             overdue      | !9am  | Tue 15 9:00                | ~Fri 11 9:00
             overdue      | !11am | Mon 14 11:00               | ~Fri 11 11:00
+            overdue      | !30m  | none, Past                 | ~Fri 11 8:30
             today 3pm    | !11am | Mon 14 11:00               | Mon 14 11:00
             today 3pm    | !30m  | Mon 14 14:30               | Mon 14 14:30
+            today 3pm    | !1d   | default Mon 14 15:00, Past | ~Sun 13 15:00
             today 3pm    | !     | Mon 14 15:00               | Mon 14 15:00
+            today 9:30am | !30m  | default Mon 14 9:30, Past  | ~Mon 14 9:00
+            today 9:30am | !     | default Mon 14 9:30, Past  | ~Mon 14 9:30
             fri 3pm      | !9am  | Fri 18 9:00                | Fri 18 9:00
             fri 3pm      | !1d   | Thu 17 15:00               | Thu 17 15:00
             fri 3pm      |       | default Fri 18 15:00       | default Fri 18 15:00";

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use asst_core::api::{Change, LinkView, ListView, StatusView, SyncState, TaskView};
 use asst_core::fmt;
 use asst_core::quickadd::{Reminder, Unusable};
-use asst_core::task::{Task, priority_level};
+use asst_core::task::{GRACE, Task, priority_level, trigger_instant};
 use asst_core::time::{Trigger, When, resolve, weekday_code};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
@@ -2047,9 +2047,21 @@ pub fn typed_reminder_words(r: &Reminder, due: Option<&When>, now: DateTime<Tz>)
         }
         Reminder::Default(_, Some(Unusable::NoDate)) => "needs a due date".into(),
         Reminder::Default(_, Some(Unusable::NoTime)) => "needs a due time".into(),
-        Reminder::Default(t, None) => t
-            .as_ref()
-            .map_or_else(String::new, |t| reminder_words(t, due, now)),
+        Reminder::Default(default, _) => {
+            let rings = default
+                .as_ref()
+                .and_then(|t| Some((t, trigger_instant(t, due, zone)?)));
+            match rings {
+                Some((t, at)) if at > now => {
+                    format!("already past, so {}", reminder_words(t, due, now))
+                }
+                // asstd still shows one missed by no more than this.
+                Some((_, at)) if now.with_timezone(&Utc) - at <= GRACE => {
+                    "already past, so it rings once added".into()
+                }
+                _ => "already past, so none".into(),
+            }
+        }
     }
 }
 
@@ -2709,6 +2721,7 @@ mod tests {
             ("!", Some(day(14)), false, "needs a due time"),
             ("!9am", Some(day(14)), false, "tomorrow 9am"),
             ("!9am", Some(day(14)), true, "9am, starting next time"),
+            ("!30m", Some(day(14)), false, "already past, so none"),
             (
                 "!30m",
                 Some(day(14)),
@@ -2723,6 +2736,13 @@ mod tests {
             ),
             ("!30m", Some(on(14, 15, 0)), false, "30 min before"),
             ("!", Some(on(14, 15, 0)), false, "at the due time"),
+            (
+                "!30m",
+                Some(on(14, 9, 30)),
+                false,
+                "already past, so it rings once added",
+            ),
+            ("!30m", Some(on(11, 15, 0)), false, "already past, so none"),
         ] {
             let parsed = asst_core::quickadd::parse(&format!("x {typed}"), now(), &[]);
             let r = parsed.reminder(due.as_ref(), repeats, default, now());
