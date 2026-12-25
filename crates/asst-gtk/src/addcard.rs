@@ -1034,7 +1034,10 @@ pub fn chips(p: &quickadd::Parsed) -> Vec<(String, &'static str)> {
             }
             Kind::Repeat => {
                 if let (Some(r), Some(d)) = (&p.rrule, &p.due) {
-                    out.push((format!("↻ {}", fmt::repeat_label(r)), "repeat"));
+                    out.push((
+                        format!("↻ {}", fmt::repeat_label(r, Some(d), now.timezone())),
+                        "repeat",
+                    ));
                     out.push((format!("from {}", fmt::due_label(d, now)), "due"));
                 }
             }

@@ -118,7 +118,8 @@ pub fn span_label(start: DateTime<Tz>, end: DateTime<Tz>, today: NaiveDate) -> S
 
 /// `daily`, `every 2 weeks`, `every Mon, Thu`, `monthly on the 15th`; the
 /// rule itself when it says something more unusual.
-pub fn repeat_label(rrule: &str) -> String {
+/// `due` and `zone` say which day its end is on.
+pub fn repeat_label(rrule: &str, due: Option<&When>, zone: Tz) -> String {
     let mut freq = "";
     let (mut interval, mut byday, mut bymonthday, mut count, mut until) =
         (1u32, None, None, None, None);
@@ -133,7 +134,7 @@ pub fn repeat_label(rrule: &str) -> String {
             "BYDAY" => byday = Some(v),
             "BYMONTHDAY" => bymonthday = Some(v),
             "COUNT" => count = Some(v),
-            "UNTIL" => until = crate::time::parse_date(v),
+            "UNTIL" => until = crate::recur::until_day(v, due, zone),
             "WKST" => {}
             _ => other = true,
         }
@@ -195,7 +196,8 @@ pub fn repeat_label(rrule: &str) -> String {
 /// Words the quick-add reader turns back into this rule, for an edit field;
 /// the rule itself when there are none.
 pub fn repeat_phrase(rrule: &str) -> String {
-    let label = repeat_label(rrule);
+    // A rule with an end stays as it is, whatever day that is.
+    let label = repeat_label(rrule, None, Tz::UTC);
 
     match label.as_str() {
         "daily" => "every day".to_string(),
@@ -374,30 +376,30 @@ mod tests {
 
     #[test]
     fn repeats() {
-        assert_eq!(repeat_label("FREQ=DAILY"), "daily");
-        assert_eq!(repeat_label("FREQ=WEEKLY;INTERVAL=2"), "every 2 weeks");
-        assert_eq!(repeat_label("FREQ=WEEKLY;BYDAY=MO,TH"), "every Mon, Thu");
-        assert_eq!(repeat_label("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"), "weekdays");
+        let label = |rule: &str| repeat_label(rule, None, Tz::UTC);
+        assert_eq!(label("FREQ=DAILY"), "daily");
+        assert_eq!(label("FREQ=WEEKLY;INTERVAL=2"), "every 2 weeks");
+        assert_eq!(label("FREQ=WEEKLY;BYDAY=MO,TH"), "every Mon, Thu");
+        assert_eq!(label("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"), "weekdays");
+        assert_eq!(label("FREQ=MONTHLY;BYMONTHDAY=22"), "monthly on the 22nd");
+        assert_eq!(label("FREQ=DAILY;COUNT=5"), "daily, 5 times");
+        assert_eq!(label("FREQ=MONTHLY;BYDAY=-1FR"), "monthly on the last Fri");
         assert_eq!(
-            repeat_label("FREQ=MONTHLY;BYMONTHDAY=22"),
-            "monthly on the 22nd"
-        );
-        assert_eq!(repeat_label("FREQ=DAILY;COUNT=5"), "daily, 5 times");
-        assert_eq!(
-            repeat_label("FREQ=MONTHLY;BYDAY=-1FR"),
-            "monthly on the last Fri"
-        );
-        assert_eq!(
-            repeat_label("FREQ=MONTHLY;BYMONTHDAY=1,15"),
+            label("FREQ=MONTHLY;BYMONTHDAY=1,15"),
             "monthly on the 1st and 15th"
         );
         assert_eq!(
-            repeat_label("FREQ=MONTHLY;BYDAY=-1FR,2MO"),
+            label("FREQ=MONTHLY;BYDAY=-1FR,2MO"),
             "FREQ=MONTHLY;BYDAY=-1FR,2MO"
         );
+        assert_eq!(label("FREQ=MONTHLY;BYDAY=FR"), "FREQ=MONTHLY;BYDAY=FR");
+        // The end of the 20th in New York, for a task due there.
+        let ny: Tz = "America/New_York".parse().unwrap();
+        let at = ny.with_ymd_and_hms(2026, 9, 14, 20, 30, 0).unwrap();
+        let due = When::local(at.naive_local(), ny);
         assert_eq!(
-            repeat_label("FREQ=MONTHLY;BYDAY=FR"),
-            "FREQ=MONTHLY;BYDAY=FR"
+            repeat_label("FREQ=DAILY;UNTIL=20260921T035959Z", Some(&due), ny),
+            "daily until Sep 20 2026"
         );
     }
 

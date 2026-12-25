@@ -45,7 +45,12 @@ pub struct Reply {
     pub body: String,
     /// Take the request and never answer it.
     pub hang: bool,
+    /// Send the body in `PIECES`, each this long after the one before.
+    pub drip: Option<Duration>,
 }
+
+/// How many pieces a dripping body comes in.
+pub const PIECES: usize = 4;
 
 impl Reply {
     pub fn json(status: u16, body: &str) -> Reply {
@@ -57,6 +62,7 @@ impl Reply {
             )],
             body: body.into(),
             hang: false,
+            drip: None,
         }
     }
 
@@ -67,6 +73,7 @@ impl Reply {
             headers: Vec::new(),
             body: String::new(),
             hang: false,
+            drip: None,
         }
     }
 
@@ -75,6 +82,14 @@ impl Reply {
         Reply {
             hang: true,
             ..Reply::status(200)
+        }
+    }
+
+    /// The headers at once, then the body a piece at a time.
+    pub fn dripping(self, every: Duration) -> Reply {
+        Reply {
+            drip: Some(every),
+            ..self
         }
     }
 
@@ -251,10 +266,22 @@ async fn serve(mut stream: TcpStream, shared: Arc<Shared>) {
     // A 304 has no body, whatever the handler gave it.
     let body = if reply.status == 304 { "" } else { &reply.body };
     out.push_str(&format!(
-        "content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "content-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     ));
-    let _ = stream.write_all(out.as_bytes()).await;
+    let size = match reply.drip {
+        Some(_) => body.len().div_ceil(PIECES),
+        None => body.len(),
+    };
+    let mut sent = stream.write_all(out.as_bytes()).await;
+    for (i, piece) in body.as_bytes().chunks(size.max(1)).enumerate() {
+        if let (Some(every), true) = (reply.drip, i > 0) {
+            tokio::time::sleep(every).await;
+        }
+        if sent.is_ok() {
+            sent = stream.write_all(piece).await;
+        }
+    }
     let _ = stream.shutdown().await;
 }
 

@@ -14,7 +14,7 @@ use asst_core::api::{
 use asst_core::caldav::{self, Account, CalDav, RemoteError, RemoteList};
 use asst_core::config::{self, AccountConfig, Config};
 use asst_core::github::{self, ReplacedNotes};
-use asst_core::quickadd;
+use asst_core::quickadd::{self, Kind};
 use asst_core::store::{GH_LOG_KEEP, GhLinkRow, LogRow, Query, Row, Store, StoreError};
 use asst_core::sync::{self, Report, SyncError};
 use asst_core::task::{Edit, priority_from_level};
@@ -696,35 +696,6 @@ impl Daemon {
             .ok_or_else(|| Error::Invalid(format!("not a date: {t:?}")))
     }
 
-    /// `every mon`, `daily`, `2 weeks`, an RRULE, or `none`.
-    fn rrule_from_text(&self, text: &str) -> Result<Option<String>> {
-        let t = text.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("never") {
-            return Ok(None);
-        }
-        if t.to_ascii_uppercase().starts_with("FREQ=") {
-            asst_core::recur::validate(t).map_err(|e| Error::Invalid(format!("bad RRULE: {e}")))?;
-            return Ok(Some(t.to_string()));
-        }
-        let lower = t.to_lowercase();
-        let words = if lower.starts_with("every ")
-            || ["daily", "weekly", "monthly", "yearly"].contains(&lower.as_str())
-        {
-            lower
-        } else {
-            format!("every {lower}")
-        };
-        // No list names needed, and no store lock: callers may hold it.
-        quickadd::parse(&format!("x {words}"), self.now_local(), &[])
-            .rrule
-            .map(Some)
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "not a repeat: {t:?} (try `every monday` or `every 2 weeks`)"
-                ))
-            })
-    }
-
     /// The reminder a task with a due time gets unless it has its own: at
     /// that time, as iOS gives one, or the set minutes before it.
     fn due_alarm(&self, due: &Option<When>) -> Option<Trigger> {
@@ -788,7 +759,7 @@ impl Daemon {
             edits.push(Edit::Description(Some(d.clone())));
         }
         let repeat = match &spec.repeat_text {
-            Some(t) => self.rrule_from_text(t)?,
+            Some(t) => rrule_from_text(t, self.now_local())?,
             None => None,
         };
         if let Some(r) = spec
@@ -840,7 +811,7 @@ impl Daemon {
         let now = Utc::now();
         let repeat = match (&change.rrule, &change.repeat_text) {
             (Some(r), _) => Some(r.clone()),
-            (None, Some(t)) => Some(self.rrule_from_text(t)?),
+            (None, Some(t)) => Some(rrule_from_text(t, self.now_local())?),
             (None, None) => None,
         };
         let mut store = self.store();
@@ -1092,6 +1063,10 @@ impl Daemon {
                 changed: false,
                 kept: None,
             });
+        }
+        let list = store.find_list(&row.list)?;
+        if !list.writable {
+            return Err(StoreError::ReadOnly(list.name).into());
         }
         let kept = if now.trim().is_empty() {
             None
@@ -1610,6 +1585,44 @@ fn apply_settings(
     Ok(())
 }
 
+/// `every mon`, `daily`, `2 weeks`, an RRULE, or `none`.
+fn rrule_from_text(text: &str, now: DateTime<Tz>) -> Result<Option<String>> {
+    let t = text.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("never") {
+        return Ok(None);
+    }
+    if t.to_ascii_uppercase().starts_with("FREQ=") {
+        asst_core::recur::validate(t).map_err(|e| Error::Invalid(format!("bad RRULE: {e}")))?;
+        return Ok(Some(t.to_string()));
+    }
+    let lower = t.to_lowercase();
+    // The parser wants a title before the words it reads.
+    let before = if lower.starts_with("every ")
+        || ["daily", "weekly", "monthly", "yearly"].contains(&lower.as_str())
+    {
+        "x "
+    } else {
+        "x every "
+    };
+    let words = format!("{before}{lower}");
+    let parsed = quickadd::parse(&words, now, &[]);
+    let repeat = parsed.spans.iter().find(|(_, k)| *k == Kind::Repeat);
+    let (Some(rule), Some((span, _))) = (parsed.rrule, repeat) else {
+        return Err(Error::Invalid(format!(
+            "not a repeat: {t:?} (try `every monday` or `every 2 weeks`)"
+        )));
+    };
+    let skipped = words.get(before.len()..span.start).unwrap_or_default();
+    let left = [skipped.trim(), words[span.end..].trim()].join(" ");
+    if !left.trim().is_empty() {
+        return Err(Error::Invalid(format!(
+            "did not understand {:?} in the repeat {t:?} (an end date needs an RRULE, like `FREQ=DAILY;UNTIL=20261231`)",
+            left.trim()
+        )));
+    }
+    Ok(Some(rule))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1656,6 +1669,36 @@ mod tests {
         assert_eq!(cfg.inbox, None);
         assert_eq!(cfg.interval, 300, "absent fields stay");
         assert_eq!(cfg.follow_rename, github::FollowRename::Off);
+    }
+
+    #[test]
+    fn a_repeat_says_which_words_it_did_not_take() {
+        use chrono::TimeZone;
+        let zone: Tz = "America/New_York".parse().unwrap();
+        let now = zone.with_ymd_and_hms(2026, 9, 14, 10, 0, 0).unwrap();
+        let rule = |text: &str| rrule_from_text(text, now);
+        for (text, wanted) in [
+            ("every day", "FREQ=DAILY"),
+            ("Daily", "FREQ=DAILY"),
+            ("2 weeks", "FREQ=WEEKLY;INTERVAL=2"),
+            ("every mon, thu", "FREQ=WEEKLY;BYDAY=MO,TH"),
+            ("every 15th", "FREQ=MONTHLY;BYMONTHDAY=15"),
+            ("FREQ=DAILY;UNTIL=20260920", "FREQ=DAILY;UNTIL=20260920"),
+        ] {
+            assert_eq!(rule(text).unwrap().as_deref(), Some(wanted), "{text}");
+        }
+        assert_eq!(rule("none").unwrap(), None);
+        for (text, left) in [
+            ("every day until sep 20", "\"until sep 20\""),
+            ("day until sep 20", "\"until sep 20\""),
+            ("daily for 2 weeks", "\"for 2 weeks\""),
+            ("every mon !30m p1", "\"!30m p1\""),
+            ("water every day", "\"water\""),
+        ] {
+            let e = rule(text).expect_err(text).to_string();
+            assert!(e.contains(left), "{text}: {e}");
+        }
+        assert!(rule("sometimes").is_err());
     }
 
     #[test]
