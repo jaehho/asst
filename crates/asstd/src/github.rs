@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use asst_core::api::LinkState;
 use asst_core::caldav::RemoteError;
@@ -146,6 +146,21 @@ async fn token() -> Option<String> {
     (out.status.success() && !t.is_empty()).then_some(t)
 }
 
+/// The time in a round. `round` is what a test can move; what has passed
+/// since is read off the wall clock, which goes on while the laptop sleeps,
+/// as an `Instant` does not.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    round: DateTime<Utc>,
+    began: DateTime<Utc>,
+}
+
+impl Clock {
+    fn now(&self) -> DateTime<Utc> {
+        self.round + (Utc::now() - self.began)
+    }
+}
+
 /// Every link once: look at its repo, and if that is the linked repo, sync
 /// its issues. A link that fails does not stop the ones after it, but a lost
 /// connection or a rejected token does, since nothing else will get through.
@@ -158,9 +173,13 @@ async fn round(
     memory: &mut Memory,
     now: DateTime<Utc>,
 ) -> Round {
+    let clock = Clock {
+        round: now,
+        began: Utc::now(),
+    };
     let links = daemon.store().gh_link_rows().unwrap_or_default();
     for row in &links {
-        match link_round(daemon, gh, lists, memory, row, now).await {
+        match link_round(daemon, gh, lists, memory, row, clock).await {
             Ok(true) => daemon.gh_pass_done(&row.repo, Ok(())),
             Ok(false) => {}
             Err(Error::Remote(RemoteError::Unauthorized)) => {
@@ -191,11 +210,12 @@ async fn link_round(
     lists: &impl ListNames,
     memory: &mut Memory,
     row: &GhLinkRow,
-    now: DateTime<Utc>,
+    clock: Clock,
 ) -> Result<bool> {
+    let now = clock.round;
     let (gate, private) = identify(daemon, gh, memory, row, now).await?;
     let synced = match gate {
-        Gate::Go => pass(daemon, gh, memory, row, private, now).await,
+        Gate::Go => pass(daemon, gh, memory, row, private, clock).await,
         Gate::Moved | Gate::Stop => Ok(false),
     };
     // The list's name is not the issues' business: a listing that fails
@@ -655,9 +675,8 @@ async fn pass(
     memory: &mut Memory,
     row: &GhLinkRow,
     private: bool,
-    now: DateTime<Utc>,
+    clock: Clock,
 ) -> Result<bool> {
-    let started = Instant::now();
     let (repo, list) = (row.repo.as_str(), row.list.as_str());
     let unanswered = daemon.store().gh_sent(repo)?;
     let me = match unanswered.iter().any(|s| matches!(s.asked, Asked::Open(_))) {
@@ -665,6 +684,7 @@ async fn pass(
         false => None,
     };
     let etag = memory.issues.get(repo).map(|(e, _)| e.as_str());
+    let listed = clock.now();
     let fetched = match gh.issues(repo, etag).await {
         // Moved since the repo was looked at (a 304 can be minutes old):
         // look again next round, with no ETag to be answered by. Not
@@ -705,7 +725,7 @@ async fn pass(
             return Ok(false);
         };
         let pairs = store.gh_pairs(repo)?;
-        let settled = github::settle(&unanswered, &issues, &pairs, now, me.as_deref());
+        let settled = github::settle(&unanswered, &issues, &pairs, listed, me.as_deref());
         for pair in &settled.pairs {
             store.gh_pair(repo, pair)?;
         }
@@ -748,8 +768,7 @@ async fn pass(
     let mut out = Ok(all_told);
     let mut failed = 0;
     for op in ops {
-        let at = now + started.elapsed();
-        match apply(daemon, gh, row, &tasks, op, at, &mut changed).await {
+        match apply(daemon, gh, row, &tasks, op, clock.now(), &mut changed).await {
             Ok(true) => {}
             Ok(false) => {
                 log::info!("{repo} is no longer linked to {list}; its pass stops");
@@ -3202,6 +3221,32 @@ mod tests {
         assert_eq!(rig.opened("jaehho/demo"), ["One"]);
         assert_eq!(issues.lock().unwrap()[0]["title"], "Two");
         assert_eq!(notes_of(&rig, &uid), " \n", "his to clear");
+    }
+
+    #[tokio::test]
+    async fn a_request_has_the_time_it_was_sent_at_not_the_rounds() {
+        let mut rig = Rig::new(&["jaehho/a", "jaehho/b"]).await;
+        rig.publish(9, "jaehho/a", false);
+        rig.publish(10, "jaehho/b", false);
+        // Each short of the client's patience
+        let slow = Duration::from_millis(200);
+        for path in ["/repos/jaehho/a", "/repos/jaehho/a/issues"] {
+            let body = match path.ends_with("issues") {
+                true => "[]".to_string(),
+                false => record(9, "jaehho/a", false),
+            };
+            rig.fake.on("GET", path, move |_| {
+                std::thread::sleep(slow);
+                Reply::json(200, &body)
+            });
+        }
+        rig.typed("jaehho/b", "One", &[]);
+        let post = "/repos/jaehho/b/issues";
+        rig.fake.reply("POST", post, Reply::cut());
+        assert_eq!(rig.go().await, Round::Offline);
+        let sent = rig.daemon.store().gh_sent("jaehho/b").unwrap();
+        let after = (sent[0].at - rig.now).to_std().unwrap();
+        assert!(after >= 2 * slow, "{after:?}");
     }
 
     #[tokio::test]
