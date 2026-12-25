@@ -1318,6 +1318,7 @@ impl Component for Window {
                 if self.nav == Nav::Day && matches!(self.adding, Some(Target::Day(_))) {
                     self.adding = Some(Target::Day(day));
                     w.add_card.set_target(Target::Day(day));
+                    self.say_whether_the_card_moves(w);
                 }
                 self.reload_blocks(&sender, day);
                 self.shown = 0;
@@ -3113,6 +3114,16 @@ impl Window {
                 self.reload_blocks(sender, day);
             }
         }
+        self.say_whether_the_card_moves(w);
+    }
+
+    /// Tell the add card if its day moves on at midnight.
+    fn say_whether_the_card_moves(&self, w: &Widgets) {
+        let inbox = model::inbox(&self.lists).map(|l| l.href.as_str());
+        let moves = self.adding.as_ref().is_some_and(|adding| {
+            moves_at_midnight(adding, &self.nav, inbox, self.today, self.day_day)
+        });
+        w.add_card.moves_with(moves.then_some(self.today));
     }
 
     /// Load the events of the day on view, or of its week, then pull the
@@ -3232,6 +3243,7 @@ impl Window {
             w.add_card.open(target.clone());
         }
         self.adding = Some(target);
+        self.say_whether_the_card_moves(w);
         // Its chips tell of asstd's default reminder, which `asst settings`
         // can change without this window hearing of it.
         sender.oneshot_command(async {
@@ -5444,6 +5456,21 @@ fn target_after_midnight(
     }
 }
 
+/// Whether an empty add card at `adding` adds to another day once `today` is
+/// over, in a view that shows the day `viewed`.
+fn moves_at_midnight(
+    adding: &Target,
+    nav: &Nav,
+    inbox: Option<&str>,
+    today: NaiveDate,
+    viewed: NaiveDate,
+) -> bool {
+    let next = today + Days::days(1);
+    let old = add_target(nav, inbox, today, viewed);
+    let new = add_target(nav, inbox, next, day_after_midnight(viewed, today, next));
+    target_after_midnight(adding, today, next, &old, new) != *adding
+}
+
 /// The day a toast says a task was planned on: none for the one on view.
 fn on_day(day: NaiveDate, on_view: Option<NaiveDate>, today: NaiveDate) -> String {
     if on_view == Some(day) {
@@ -5707,6 +5734,29 @@ fn key_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #63: which cards a first letter just after midnight finds a day behind.
+    #[test]
+    fn only_a_day_said_from_today_moves_at_midnight() {
+        let today = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
+        let later = today + Days::days(3);
+        let moves = |adding: Target, nav: Nav, viewed| {
+            moves_at_midnight(&adding, &nav, Some("/inbox/"), today, viewed)
+        };
+        let tomorrow = today + Days::days(1);
+        assert!(moves(Target::Day(today), Nav::Today, today));
+        assert!(moves(Target::Day(tomorrow), Nav::Tomorrow, today));
+        assert!(moves(Target::Day(today), Nav::Day, today));
+        assert!(
+            !moves(Target::Day(tomorrow), Nav::Day, tomorrow),
+            "stepped to"
+        );
+        assert!(
+            !moves(Target::Day(later), Nav::Scheduled, today),
+            "opened for it"
+        );
+        assert!(!moves(Target::List("/inbox/".into()), Nav::Inbox, today));
+    }
 
     #[test]
     fn the_sidebar_and_buttons_keep_the_task_keys_to_themselves() {

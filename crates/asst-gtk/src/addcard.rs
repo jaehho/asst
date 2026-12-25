@@ -85,6 +85,11 @@ pub struct AddCard {
     /// `chosen` is all from a task `put_back` brought, and goes with it.
     returned: Cell<bool>,
     target: RefCell<Target>,
+    /// Today, as it was when the target was set, for one that moves with it:
+    /// Tomorrow's, or the day on view while that is today.
+    today: Cell<Option<NaiveDate>>,
+    /// Something was typed when the text last changed.
+    begun: Cell<bool>,
     lists: RefCell<Vec<ListView>>,
     /// Hrefs of the archived lists: known by name, but not offered.
     archived: RefCell<Vec<String>>,
@@ -261,6 +266,8 @@ impl AddCard {
             chosen: RefCell::default(),
             returned: Cell::default(),
             target: RefCell::new(Target::Anywhere),
+            today: Cell::default(),
+            begun: Cell::default(),
             lists: RefCell::default(),
             archived: RefCell::default(),
             sunday_first: Cell::new(false),
@@ -291,7 +298,8 @@ impl AddCard {
             let weak = Rc::downgrade(&card);
             entry.connect_changed(move |_| {
                 if let Some(c) = weak.upgrade() {
-                    c.parse();
+                    c.typed();
+                    c.refresh();
                     // Once the cursor has moved past what was typed.
                     let weak = weak.clone();
                     glib::idle_add_local_once(move || {
@@ -299,6 +307,14 @@ impl AddCard {
                             c.suggest_lists();
                         }
                     });
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&card);
+            card.notes.buffer().connect_changed(move |_| {
+                if let Some(c) = weak.upgrade() {
+                    c.typed();
                 }
             });
         }
@@ -582,6 +598,7 @@ impl AddCard {
     /// with the choices made for it.
     pub fn open(&self, target: Target) {
         *self.target.borrow_mut() = target;
+        self.today.set(None);
         if !self.holds_draft() {
             self.discard();
         }
@@ -608,6 +625,31 @@ impl AddCard {
             .to_string()
     }
 
+    /// Today, when the day the card adds to is said from it and moves on at
+    /// midnight. The window sees to that within a minute; a first letter that
+    /// comes sooner has the card do it.
+    pub fn moves_with(&self, today: Option<NaiveDate>) {
+        self.today.set(today);
+    }
+
+    /// The text or the notes changed: a task begun now is for the day as it
+    /// is now, and keeps it from here on.
+    fn typed(&self) {
+        let begun = self.holds_draft();
+        if self.begun.replace(begun) || !begun {
+            return;
+        }
+        let now = pickers::now().date_naive();
+        let Some(was) = self.today.get().filter(|was| *was != now) else {
+            return;
+        };
+        if let Target::Day(day) = &mut *self.target.borrow_mut() {
+            *day += now - was;
+        }
+        self.today.set(Some(now));
+        self.refresh();
+    }
+
     /// Say the card's day and the typed reminder as of now.
     pub fn redate(&self) {
         self.refresh();
@@ -616,6 +658,7 @@ impl AddCard {
     /// Where tasks go when nothing else says, keeping what was typed.
     pub fn set_target(&self, target: Target) {
         *self.target.borrow_mut() = target;
+        self.today.set(None);
         self.refresh();
     }
 
