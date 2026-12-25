@@ -7,9 +7,10 @@
 //! whether it is still the one linked, and whether its list follows a rename.
 //! `publishable` decides what a repo anyone can read may be given.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use http::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use http::{Method, Request, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ use crate::task::{priority_from_level, priority_level};
 /// An issue or a task as the sync sees it: `id` is the issue's number or the
 /// task's uid. A task's `body` is its description and its `labels` are empty;
 /// an issue's `priority` is read off its `P1`–`P3` labels.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item<Id> {
     pub id: Id,
     pub title: String,
@@ -29,6 +30,16 @@ pub struct Item<Id> {
     pub body: Option<String>,
     pub priority: u8,
     pub labels: Vec<String>,
+    /// `None` for a task.
+    pub opened: Option<Opened>,
+}
+
+/// When an issue was opened, on GitHub's clock, and by whom: an account that
+/// is gone has no name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opened {
+    pub at: DateTime<Utc>,
+    pub by: Option<String>,
 }
 
 pub type Issue = Item<u32>;
@@ -76,7 +87,7 @@ fn labels_for(labels: &[String], priority: u8) -> Vec<String> {
 }
 
 /// An issue and its task, with what the two last agreed on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pair {
     pub number: u32,
     pub uid: String,
@@ -84,6 +95,187 @@ pub struct Pair {
     pub open: bool,
     pub body: Option<String>,
     pub priority: u8,
+}
+
+/// What GitHub was asked for, kept until it answers. When the answer is
+/// lost, GitHub may have done it or not, and its issues have to tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    pub at: DateTime<Utc>,
+    pub asked: Asked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Asked {
+    /// Open an issue for this task, as it was then. GitHub numbers issues
+    /// upwards, so no issue up to `after`, the highest known then, is it.
+    Open { task: Ref, after: u32 },
+    /// Change a pair's issue: the pair as it was, and as it is when GitHub
+    /// has done it.
+    Change { from: Pair, to: Pair },
+}
+
+impl Sent {
+    /// The task it was about.
+    pub fn uid(&self) -> &str {
+        match &self.asked {
+            Asked::Open { task, .. } => &task.id,
+            Asked::Change { from, .. } => &from.uid,
+        }
+    }
+}
+
+/// A listing this soon after a request that was not answered can be from
+/// before GitHub was done with it.
+const SETTLES_WITHIN: chrono::Duration = chrono::Duration::minutes(1);
+
+/// An issue opened this long before or after a request to open one is not
+/// what came of it. A request is given up after 30 seconds, so the rest is
+/// for the two clocks to differ by, and is what Kerberos allows them. With a
+/// clock further off a lost issue is opened a second time, which can be seen
+/// and undone; a wider window would take more of what other people open.
+const OPENED_WITHIN: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Whether the issue was opened by `me` when `s` was sent. `me` is `None`
+/// when GitHub does not say whose the token is; the time decides then.
+fn opened_by(i: &Issue, s: &Sent, me: Option<&str>) -> bool {
+    i.opened.as_ref().is_some_and(|o| {
+        (o.at - s.at).abs() < OPENED_WITHIN && (me.is_none() || o.by.as_deref() == me)
+    })
+}
+
+/// What an issue listing says of requests whose answers were lost.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// Pairs as they would be had the answers come.
+    pub pairs: Vec<Pair>,
+    /// Tasks whose request cannot be told yet: leave them for a later pass.
+    pub waiting: HashSet<String>,
+}
+
+/// Read the listing for what became of each request in `sent`. All of them
+/// but the ones still `waiting` are to be forgotten after this: kept, one
+/// would make a change made on GitHub later look like asst's own.
+///
+/// A field is agreed on only where the issue says exactly what it was sent,
+/// so an issue changed by someone since still counts as moved. A new issue
+/// is known by the title and the notes it was sent with, both, by its author
+/// (`me`, whose token it is), by the time and by a number that was not in use
+/// yet: any other issue can be someone else's, or one that was closed with an
+/// earlier task of that title, and is paired by `plan` or not at all. The
+/// task may have been renamed, completed or deleted by then, which is what
+/// the merge with the pair made here is for. A pair that
+/// is not the one the request was made from has been through a merge since,
+/// by a build that keeps no requests, and stands.
+pub fn settle(
+    sent: &[Sent],
+    issues: &[Issue],
+    pairs: &[Pair],
+    now: DateTime<Utc>,
+    me: Option<&str>,
+) -> Settled {
+    let mut out = Settled::default();
+    for s in sent {
+        let early = (now - s.at).abs() < SETTLES_WITHIN;
+        match &s.asked {
+            Asked::Open { task: t, after } => {
+                if pairs.iter().any(|p| p.uid == t.id) {
+                    continue;
+                }
+                let came_of_it = |i: &&Issue| {
+                    let mut taken = pairs.iter().chain(&out.pairs);
+                    (i.id > *after && i.title == t.title && i.body == t.body)
+                        && opened_by(i, s, me)
+                        && !taken.any(|p| p.number == i.id)
+                };
+                // It can have been closed on GitHub since
+                let open = issues.iter().filter(|i| i.open).find(came_of_it);
+                match open.or_else(|| issues.iter().find(came_of_it)) {
+                    Some(i) => out.pairs.push(opened(t, i)),
+                    None if early => {
+                        out.waiting.insert(t.id.clone());
+                    }
+                    None => {}
+                }
+            }
+            Asked::Change { from, to } => {
+                if !pairs.contains(from) {
+                    continue;
+                }
+                let listed = issues.iter().find(|i| i.id == from.number);
+                match listed.map(|i| said(from, to, i)) {
+                    Some(settled) if settled == *to || !early => out.pairs.push(settled),
+                    _ if early => {
+                        out.waiting.insert(from.uid.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The pair of a task and the issue that was opened for it as it was then. A
+/// label can be missing, since GitHub drops those of someone who may not set
+/// them, so the priority is agreed on only when the issue has it.
+fn opened(task: &Ref, issue: &Issue) -> Pair {
+    Pair {
+        number: issue.id,
+        uid: task.id.clone(),
+        title: issue.title.clone(),
+        open: true,
+        body: issue.body.clone(),
+        priority: match label_of(issue.priority) == label_of(task.priority) {
+            true => task.priority,
+            false => 0,
+        },
+    }
+}
+
+/// `from`, with each field `to` has where the issue says so.
+fn said(from: &Pair, to: &Pair, i: &Issue) -> Pair {
+    fn either<T: Clone + PartialEq>(from: &T, to: &T, issue: &T) -> T {
+        if issue == to { to } else { from }.clone()
+    }
+    Pair {
+        number: from.number,
+        uid: from.uid.clone(),
+        title: either(&from.title, &to.title, &i.title),
+        open: either(&from.open, &to.open, &i.open),
+        body: either(&from.body, &to.body, &i.body),
+        priority: match label_of(i.priority) == label_of(to.priority) {
+            true => to.priority,
+            false => from.priority,
+        },
+    }
+}
+
+/// Whether an error is GitHub's answer that it did not do what was asked. A
+/// lost connection is no answer, and a failure on GitHub's side (a 5xx) can
+/// come after the change was made.
+pub fn refused(e: &RemoteError) -> bool {
+    match e {
+        RemoteError::Network(_) | RemoteError::Protocol(_) => false,
+        RemoteError::Status(n) => *n < 500,
+        _ => true,
+    }
+}
+
+impl Settled {
+    /// Take back what was found of requests to open an issue, for when it
+    /// could not be asked whose the issues are: their tasks wait. The issues
+    /// that may be theirs, which are to get no task of their own meanwhile.
+    pub fn leave_new(&mut self, sent: &[Sent]) -> HashSet<u32> {
+        let new: HashSet<&str> = sent
+            .iter()
+            .filter(|s| matches!(s.asked, Asked::Open { .. }))
+            .map(Sent::uid)
+            .collect();
+        self.waiting.extend(new.iter().map(|uid| uid.to_string()));
+        let found = |p: &mut Pair| new.contains(p.uid.as_str());
+        self.pairs.extract_if(.., found).map(|p| p.number).collect()
+    }
 }
 
 /// What to change on one side; `None` leaves that field. The issue's labels
@@ -154,7 +346,7 @@ pub enum Op {
     /// repeating one for good, and unpair.
     CompleteTask { number: u32, uid: String },
     /// Both sides are done with each other; nothing to change.
-    Unpair { number: u32 },
+    Unpair { number: u32, uid: String },
     /// An open issue with no task: make one, pair them.
     NewTask {
         number: u32,
@@ -178,8 +370,9 @@ impl Op {
             Op::Merge(m) => Some(&m.agreed.uid),
             Op::CloseIssue { uid, .. }
             | Op::CompleteTask { uid, .. }
+            | Op::Unpair { uid, .. }
             | Op::NewIssue { uid, .. } => Some(uid),
-            Op::Unpair { .. } | Op::NewTask { .. } => None,
+            Op::NewTask { .. } => None,
         }
     }
 }
@@ -200,23 +393,18 @@ pub fn publishable(private: bool, source: Option<&str>) -> bool {
 /// Everything one pass changes, from every issue of the repo (a full
 /// listing, pull requests left out), every task of the list, and the pairs.
 pub fn plan(issues: &[Issue], tasks: &[Ref], pairs: &[Pair]) -> Vec<Op> {
-    plan_holding(issues, tasks, pairs, &HashSet::new(), &HashMap::new())
+    plan_holding(issues, tasks, pairs, &HashSet::new())
 }
 
 /// `plan`, keeping the tasks in `held` off the repo: none of them opens an
 /// issue or is paired with one by title, so nothing of theirs is
 /// published, and each stays a task. A pair made before is kept and merged
 /// as before; holding a task back never closes or unpairs anything.
-///
-/// `sent` is each task that was sent to be opened as an issue and whose
-/// answer was lost, as it was then. An issue with that title and those notes
-/// is taken for the one that was opened, so what the task says now is newer.
 pub fn plan_holding(
     issues: &[Issue],
     tasks: &[Ref],
     pairs: &[Pair],
     held: &HashSet<&str>,
-    sent: &HashMap<String, Ref>,
 ) -> Vec<Op> {
     let mut ops = Vec::new();
     let paired_numbers: HashSet<u32> = pairs.iter().map(|p| p.number).collect();
@@ -244,7 +432,10 @@ pub fn plan_holding(
                 number: p.number,
                 uid: p.uid.clone(),
             }),
-            (Some(_), None) | (None, _) => Some(Op::Unpair { number: p.number }),
+            (Some(_), None) | (None, _) => Some(Op::Unpair {
+                number: p.number,
+                uid: p.uid.clone(),
+            }),
         };
         ops.extend(op);
     }
@@ -259,37 +450,32 @@ pub fn plan_holding(
     // Tasks can share a title. Every issue whose notes tell which of them it
     // is takes that one before any issue takes one by title alone, or the
     // tasks would get each other's notes.
-    let same_notes = |i: &Issue, t: &Ref| {
-        t.title == i.title
-            && (t.body == i.body || sent.get(&t.id).is_some_and(|s| s.body == i.body))
-    };
     let mut take = |fits: &dyn Fn(&Ref) -> bool| {
         let at = free.iter().position(|t| fits(t))?;
         Some(free.remove(at))
     };
     let by_notes: Vec<Option<&Ref>> = unpaired
         .iter()
-        .map(|i| take(&|t| same_notes(i, t)))
+        .map(|i| take(&|t| t.title == i.title && t.body == i.body))
         .collect();
+    // Notes that another task of the title has, done, held or paired as it may
+    // be, are not this one's: by title alone they would replace its own.
+    let anothers = |i: &Issue| {
+        (tasks.iter()).any(|t| t.title == i.title && t.body == i.body && t.body.is_some())
+    };
     for (i, by_notes) in unpaired.into_iter().zip(by_notes) {
-        match by_notes.or_else(|| take(&|t| t.title == i.title)) {
+        let by_title = || take(&|t| t.title == i.title && !anothers(i));
+        match by_notes.or_else(by_title) {
             Some(t) => {
-                let sent = sent.get(&t.id);
-                // Of the rest only what was sent is agreed on. Anything else
-                // would make the side without notes look like it cleared them.
+                // The title is all they agree on. Notes in the base would
+                // make the side without any look like it cleared them.
                 let base = Pair {
                     number: i.id,
                     uid: t.id.clone(),
                     title: i.title.clone(),
                     open: true,
-                    body: i.body.clone().filter(|b| {
-                        let sent = sent.and_then(|s| s.body.as_ref());
-                        sent == Some(b)
-                    }),
-                    priority: match sent {
-                        Some(s) if label_of(s.priority) == label_of(i.priority) => i.priority,
-                        _ => 0,
-                    },
+                    body: None,
+                    priority: 0,
                 };
                 ops.push(Op::Merge(Box::new(merge(&base, i, t))));
             }
@@ -646,6 +832,11 @@ struct RawLabel {
 }
 
 #[derive(Deserialize)]
+struct RawUser {
+    login: String,
+}
+
+#[derive(Deserialize)]
 struct RawIssue {
     number: u32,
     title: String,
@@ -654,6 +845,10 @@ struct RawIssue {
     body: Option<String>,
     #[serde(default)]
     labels: Vec<RawLabel>,
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    user: Option<RawUser>,
     #[serde(default)]
     pull_request: Option<serde_json::Value>,
 }
@@ -671,6 +866,10 @@ impl RawIssue {
                 .map(|b| plain_lines(&b)),
             priority: priority_of(&labels),
             labels,
+            opened: self.created_at.map(|at| Opened {
+                at,
+                by: self.user.map(|u| u.login),
+            }),
         }
     }
 }
@@ -772,10 +971,7 @@ impl GitHub {
             Target::Id(id) => format!("{}/repositories/{id}", self.base),
         };
         let (status, headers, body) = self.raw(Method::GET, &url, None, etag).await?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        observe(status, &headers, &body, now)
+        observe(status, &headers, &body, epoch_secs())
     }
 
     /// Where `repo` is called now, if it was renamed or moved to another
@@ -902,6 +1098,19 @@ impl GitHub {
         Ok(())
     }
 
+    /// Whose token this is; `None` when GitHub does not say, as it does not
+    /// for an app's. A rate limit is an error, a 403 too.
+    pub async fn login(&self) -> Result<Option<String>, RemoteError> {
+        let url = format!("{}/user", self.base);
+        let (status, headers, body) = self.raw(Method::GET, &url, None, None).await?;
+        match status.as_u16() {
+            200 => Ok(Some(parse::<RawUser>(&body)?.login)),
+            403 if retry_after(&headers, epoch_secs()).is_none() => Ok(None),
+            404 => Ok(None),
+            _ => Err(caldav::status_error(status)),
+        }
+    }
+
     /// Whether the issue is still in `repo`: a transferred one answers
     /// with a redirect, a deleted one 404 or 410.
     pub async fn exists(&self, repo: &str, number: u32) -> Result<bool, RemoteError> {
@@ -916,6 +1125,12 @@ impl GitHub {
 
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, RemoteError> {
     serde_json::from_slice(body).map_err(|e| RemoteError::Protocol(e.to_string()))
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The answer to a repository lookup, read. `now` is the time in epoch
@@ -1015,6 +1230,7 @@ mod tests {
             body: None,
             priority: 0,
             labels: vec![],
+            opened: None,
         }
     }
 
@@ -1026,6 +1242,7 @@ mod tests {
             body: None,
             priority: 0,
             labels: vec![],
+            opened: None,
         }
     }
 
@@ -1067,10 +1284,6 @@ mod tests {
             agreed,
             replaced: None,
         }))
-    }
-
-    fn plan_held(issues: &[Issue], tasks: &[Ref], pairs: &[Pair], held: &HashSet<&str>) -> Vec<Op> {
-        plan_holding(issues, tasks, pairs, held, &HashMap::new())
     }
 
     fn title(t: &str) -> Change {
@@ -1157,7 +1370,10 @@ mod tests {
                     number: 1,
                     uid: "a".into()
                 },
-                Op::Unpair { number: 2 }
+                Op::Unpair {
+                    number: 2,
+                    uid: "b".into()
+                }
             ]
         );
         // Issue gone: complete the open task; a completed one just unpairs
@@ -1172,10 +1388,19 @@ mod tests {
                     number: 1,
                     uid: "a".into()
                 },
-                Op::Unpair { number: 2 }
+                Op::Unpair {
+                    number: 2,
+                    uid: "b".into()
+                }
             ]
         );
-        assert_eq!(plan(&[], &[], &base[..1]), [Op::Unpair { number: 1 }]);
+        assert_eq!(
+            plan(&[], &[], &base[..1]),
+            [Op::Unpair {
+                number: 1,
+                uid: "a".into()
+            }]
+        );
     }
 
     #[test]
@@ -1311,39 +1536,31 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_made_by_title_agrees_on_nothing_but_what_was_sent() {
-        let with = |body: Option<&str>| Ref {
-            body: body.map(str::to_string),
-            ..task("a", "Fix it", true)
-        };
-        // (sent before, the issue's notes, the task's; which stand, and
-        // which of the task's are written down)
-        for (sent, there, here, stand, replaced) in [
-            (None, Some("I"), None, Some("I"), None),
-            (None, None, Some("T"), Some("T"), None),
-            (None, Some("I"), Some("T"), Some("I"), Some("T")),
-            (None, Some("S"), Some("S"), Some("S"), None),
-            // The issue is what was sent: the task has moved since
-            (Some("S"), Some("S"), Some("T"), Some("T"), None),
-            (Some("S"), Some("S"), None, None, None),
-            // It is not: another issue, or one edited there since
-            (Some("S"), Some("I"), Some("S"), Some("I"), Some("S")),
-            (Some("S"), None, Some("S"), Some("S"), None),
+    fn a_pair_made_by_title_agrees_on_nothing_else() {
+        // (the issue's notes, the task's; which stand, and which of the
+        // task's are written down)
+        for (there, here, stand, replaced) in [
+            (Some("I"), None, Some("I"), None),
+            (None, Some("T"), Some("T"), None),
+            (Some("I"), Some("T"), Some("I"), Some("T")),
+            (Some("S"), Some("S"), Some("S"), None),
         ] {
             let issue = Issue {
                 body: there.map(str::to_string),
                 ..issue(1, "Fix it", true)
             };
-            let sent = sent.map(|s| ("a".to_string(), with(Some(s))));
-            let sent: HashMap<String, Ref> = sent.into_iter().collect();
-            let ops = plan_holding(&[issue], &[with(here)], &[], &HashSet::new(), &sent);
+            let task = Ref {
+                body: here.map(str::to_string),
+                ..task("a", "Fix it", true)
+            };
+            let ops = plan(&[issue], &[task], &[]);
             let [Op::Merge(m)] = ops.as_slice() else {
                 panic!("one merge: {ops:?}");
             };
             assert_eq!(
                 (m.agreed.body.as_deref(), m.replaced.as_deref()),
                 (stand, replaced),
-                "{sent:?} {there:?} {here:?}"
+                "{there:?} {here:?}"
             );
         }
     }
@@ -1358,43 +1575,99 @@ mod tests {
             body: body.map(str::to_string),
             ..task(uid, "Call", true)
         };
-        let pairs = |issues: &[Issue], tasks: &[Ref], sent: &[Ref]| -> Vec<(u32, String)> {
-            let sent = sent.iter().map(|s| (s.id.clone(), s.clone())).collect();
-            let ops = plan_holding(issues, tasks, &[], &HashSet::new(), &sent);
-            ops.iter()
-                .map(|op| match op {
-                    Op::Merge(m) => (m.agreed.number, m.agreed.uid.clone()),
-                    op => panic!("only pairs: {op:?}"),
-                })
-                .collect()
+        // Only c and 3 are left to the title. Having no notes is the same
+        // notes too
+        let ops = plan(
+            &[issue(3, Some("Else")), issue(2, None), issue(1, Some("A"))],
+            &[task("a", Some("A")), task("b", None), task("c", Some("C"))],
+            &[],
+        );
+        let pairs: Vec<(u32, &str)> = ops
+            .iter()
+            .map(|op| match op {
+                Op::Merge(m) => (m.agreed.number, m.agreed.uid.as_str()),
+                op => panic!("only pairs: {op:?}"),
+            })
+            .collect();
+        assert_eq!(pairs, [(3, "c"), (2, "b"), (1, "a")]);
+    }
+
+    #[test]
+    fn a_new_issue_is_known_by_the_title_and_notes_it_was_sent_with() {
+        let at = DateTime::from_timestamp(1_792_000_000, 0).unwrap();
+        let call = |n: u32, body: &str, open: bool| Issue {
+            body: Some(body.into()),
+            opened: Some(Opened {
+                at,
+                by: Some("me".into()),
+            }),
+            ..issue(n, "Call", open)
         };
-        // b was sent with "B" and edited since; only c and 3 are left to
-        // the title
+        let sent = |uid: &str, body: &str, after: u32| Sent {
+            at,
+            asked: Asked::Open {
+                task: Ref {
+                    body: Some(body.into()),
+                    ..task(uid, "Call", true)
+                },
+                after,
+            },
+        };
+        let sent = [
+            sent("a", "Ann", 0),
+            sent("b", "Ben", 0),
+            sent("c", "Ben", 0),
+            sent("d", "Dan", 0),
+            sent("e", "Eve", 0),
+            sent("f", "Fay", 0),
+            // 9 was there before
+            sent("g", "Gil", 9),
+            sent("h", "Hal", 9),
+        ];
+        let issues = [
+            call(10, "Hal", false),
+            call(9, "Gil", false),
+            call(7, "Fay", true),
+            call(6, "Someone else", true),
+            call(5, "Eve", true),
+            // Closed long ago, or it would be his task that closes
+            Issue {
+                opened: Some(Opened {
+                    at: at - chrono::Duration::days(9),
+                    by: Some("me".into()),
+                }),
+                ..call(4, "Dan", false)
+            },
+            call(3, "Ben", true),
+            call(2, "Ben", true),
+            call(1, "Ann", true),
+        ];
+        // e has an issue by now, and so has 7 a task
+        let pairs = [pair(8, "e", "Call", true), pair(7, "x", "Call", true)];
+        let found = |now: DateTime<Utc>| {
+            let out = settle(&sent, &issues, &pairs, now, Some("me"));
+            let pairs: Vec<(u32, String)> =
+                out.pairs.into_iter().map(|p| (p.number, p.uid)).collect();
+            let mut waiting: Vec<String> = out.waiting.into_iter().collect();
+            waiting.sort();
+            (pairs, waiting)
+        };
+        let known = vec![
+            (1, "a".into()),
+            (3, "b".into()),
+            (2, "c".into()),
+            (10, "h".into()),
+        ];
         assert_eq!(
-            pairs(
-                &[
-                    issue(3, Some("Else")),
-                    issue(2, Some("B")),
-                    issue(1, Some("A"))
-                ],
-                &[
-                    task("a", Some("A")),
-                    task("b", Some("New")),
-                    task("c", Some("C"))
-                ],
-                &[task("b", Some("B"))],
-            ),
-            [(3, "c".into()), (2, "b".into()), (1, "a".into())]
+            found(at + chrono::Duration::seconds(59)),
+            (known.clone(), vec!["d".into(), "f".into(), "g".into()])
         );
-        // Having none is the same notes too
         assert_eq!(
-            pairs(
-                &[issue(2, None), issue(1, Some("A"))],
-                &[task("a", Some("A")), task("b", None)],
-                &[],
-            ),
-            [(2, "b".into()), (1, "a".into())]
+            found(at + chrono::Duration::seconds(60)),
+            (known.clone(), vec![])
         );
+        // A clock set back must not make it wait for the day to come again
+        assert_eq!(found(at - chrono::Duration::hours(1)), (known, vec![]));
     }
 
     #[test]
@@ -1423,7 +1696,7 @@ mod tests {
         let held = HashSet::from(["meeting"]);
         // Only the typed task opens an issue
         assert_eq!(
-            plan_held(&[], &tasks, &[], &held),
+            plan_holding(&[], &tasks, &[], &held),
             [Op::NewIssue {
                 uid: "typed".into(),
                 title: "Fix the plot".into(),
@@ -1435,7 +1708,7 @@ mod tests {
         // a pair would carry the task's notes to the issue next pass. The
         // issue gets a task of its own instead.
         assert_eq!(
-            plan_held(&[issue(4, "Send the draft", true)], &tasks[..1], &[], &held),
+            plan_holding(&[issue(4, "Send the draft", true)], &tasks[..1], &[], &held),
             [Op::NewTask {
                 number: 4,
                 title: "Send the draft".into(),
@@ -1444,7 +1717,7 @@ mod tests {
             }]
         );
         // Held back again on every pass: nothing is remembered
-        assert_eq!(plan_held(&[], &tasks[..1], &[], &held), []);
+        assert_eq!(plan_holding(&[], &tasks[..1], &[], &held), []);
         // Unheld, it is published as before
         assert_eq!(plan(&[], &tasks[..1], &[]).len(), 1);
     }
@@ -1457,10 +1730,10 @@ mod tests {
         let held = HashSet::from(["a"]);
         let issues = [issue(1, "Send the draft", true)];
         let open = [task("a", "Send the draft", true)];
-        assert_eq!(plan_held(&issues, &open, &base, &held), []);
+        assert_eq!(plan_holding(&issues, &open, &base, &held), []);
         let done = [task("a", "Send the draft", false)];
         assert_eq!(
-            plan_held(&issues, &done, &base, &held),
+            plan_holding(&issues, &done, &base, &held),
             [merged(
                 Change::default(),
                 state(false),

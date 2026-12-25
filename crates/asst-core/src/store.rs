@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::caldav::RemoteList;
 use crate::event::{Event, EventRing, EventView, Occurrence};
-use crate::github::{Pair, ReplacedNotes, plain_lines};
+use crate::github::{Pair, ReplacedNotes, Sent, plain_lines};
 use crate::ical::Ical;
 use crate::task::{self, Edit, EditError, Task};
 
@@ -365,6 +365,12 @@ CREATE TABLE IF NOT EXISTS gh_pairs (
   body TEXT,
   priority INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (repo, number)
+);
+CREATE TABLE IF NOT EXISTS gh_sent (
+  repo TEXT NOT NULL REFERENCES gh_links(repo) ON UPDATE CASCADE ON DELETE CASCADE,
+  uid TEXT NOT NULL,
+  request TEXT NOT NULL,
+  PRIMARY KEY (repo, uid)
 );
 CREATE TABLE IF NOT EXISTS blocks (
   id INTEGER PRIMARY KEY,
@@ -2102,6 +2108,41 @@ impl Store {
         Ok(())
     }
 
+    /// GitHub is about to be asked for this: remember it until
+    /// `gh_answered`, across a restart too. A task has one request at a time.
+    pub fn gh_send(&self, repo: &str, sent: &Sent) -> Result<()> {
+        let json = serde_json::to_string(sent).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO gh_sent(repo, uid, request) VALUES (?1, ?2, ?3)",
+            params![repo, sent.uid(), json],
+        )?;
+        Ok(())
+    }
+
+    /// What GitHub was asked for and has not answered. A request that cannot
+    /// be read is left out: a pass does without it, and must not stop at it.
+    pub fn gh_sent(&self, repo: &str) -> Result<Vec<Sent>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT request FROM gh_sent WHERE repo = ?1 ORDER BY uid")?;
+        let rows: Vec<String> = stmt
+            .query_map([repo], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .iter()
+            .filter_map(|json| serde_json::from_str(json).ok())
+            .collect())
+    }
+
+    /// What became of the request about this task is known: forget it.
+    pub fn gh_answered(&self, repo: &str, uid: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM gh_sent WHERE repo = ?1 AND uid = ?2",
+            [repo, uid],
+        )?;
+        Ok(())
+    }
+
     pub fn gh_unpair(&self, repo: &str, number: u32) -> Result<()> {
         self.conn.execute(
             "DELETE FROM gh_pairs WHERE repo = ?1 AND number = ?2",
@@ -2567,8 +2608,9 @@ fn not_shown(base: &str, edits: &[Edit], server: &Task, now: DateTime<Utc>, zone
         // the reminders too; so reminders set after one that stays, stay.
         let mut moves_reminders = false;
         left.retain(|e| {
-            let stays = !already_applied(&expected, server, e)
-                || (moves_reminders && matches!(e, Edit::Alarms(_)));
+            let sets_reminders = matches!(e, Edit::Alarms(_) | Edit::AcknowledgePast(_));
+            let stays =
+                !already_applied(&expected, server, e) || (moves_reminders && sets_reminders);
             moves_reminders |= stays && matches!(e, Edit::Due(_) | Edit::Complete(_));
             stays
         });
@@ -2597,6 +2639,7 @@ fn already_applied(expected: &Task, server: &Task, edit: &Edit) -> bool {
             };
             triggers(expected) == triggers(server)
         }
+        Edit::AcknowledgePast(_) => expected.alarms == server.alarms,
         Edit::LocationAlarms(_) => expected.location_alarms == server.location_alarms,
         Edit::Parent(_) => expected.parent == server.parent,
         Edit::Source(_) => expected.source == server.source,
@@ -2609,7 +2652,8 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::time::When;
+    use crate::github::Asked;
+    use crate::time::{Trigger, When};
 
     fn ny() -> Tz {
         "America/New_York".parse().unwrap()
@@ -2801,6 +2845,50 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
         assert_eq!(due_day(&row), 16);
         assert!(row.pending);
+    }
+
+    /// The answer was lost, and by the next pull the phone has acknowledged
+    /// the reminder, or the new date itself did.
+    #[test]
+    fn an_acknowledged_reminder_shows_that_the_edit_arrived() {
+        const HREF: &str = "/cal/inbox/a.ics";
+        let on = |day| When::Date {
+            date: NaiveDate::from_ymd_opt(2026, 9, day).unwrap(),
+        };
+        let nine = |day| Utc.with_ymd_and_hms(2026, 9, day, 13, 0, 0).unwrap();
+        let daily = SERVER.replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        // It is noon on the 14th, so nine o'clock that day has gone by.
+        for (day, set) in [
+            (
+                15,
+                vec![Edit::Alarms(vec![Trigger::Absolute { at: nine(15) }])],
+            ),
+            (
+                14,
+                vec![
+                    Edit::Due(Some(on(12))),
+                    Edit::Alarms(vec![Trigger::Absolute { at: nine(12) }]),
+                    Edit::Due(Some(on(14))),
+                ],
+            ),
+        ] {
+            let mut s = store();
+            s.put_server("/cal/inbox/", HREF, "\"e1\"", &daily, now())
+                .unwrap();
+            s.edit(HREF, &set, now()).unwrap();
+            let sent = s.pending().unwrap()[0].body.clone();
+            let shown = if sent.contains("ACKNOWLEDGED:") {
+                sent
+            } else {
+                sent.replace("END:VALARM", "ACKNOWLEDGED:20260915T130100Z\r\nEND:VALARM")
+            };
+            s.put_server("/cal/inbox/", HREF, "\"e2\"", &shown, now())
+                .unwrap();
+            let task = s.get(HREF).unwrap().unwrap().task;
+            assert!(s.pending().unwrap().is_empty(), "nothing is sent again");
+            assert_eq!(task.alarm_instants(ny()), [nine(day)]);
+            assert!(task.unacknowledged_alarms(ny()).is_empty());
+        }
     }
 
     #[test]
@@ -3684,6 +3772,57 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         // The new build learns what the old one left blank, and nothing else
         assert!(s.gh_learn_id("jaehho/new", 44).unwrap());
         assert!(!s.gh_learn_id("jaehho/lab2", 99).unwrap());
+    }
+
+    #[test]
+    fn what_was_sent_outlives_a_restart_and_ends_with_the_link() {
+        let dir = Scratch::new("sent");
+        let pair = |title: &str| Pair {
+            number: 1,
+            uid: "u1".into(),
+            title: title.into(),
+            open: true,
+            body: Some("notes".into()),
+            priority: 5,
+        };
+        let sent = Sent {
+            at: at(18),
+            asked: Asked::Change {
+                from: pair("One"),
+                to: pair("Uno"),
+            },
+        };
+        let s = Store::open(&dir.db(), ny()).unwrap();
+        for repo in ["jaehho/lab", "jaehho/asst"] {
+            s.gh_link(repo, &format!("/cal/{repo}/")).unwrap();
+            s.gh_send(repo, &sent).unwrap();
+        }
+        drop(s);
+
+        let s = Store::open(&dir.db(), ny()).unwrap();
+        assert_eq!(s.gh_sent("jaehho/lab").unwrap()[0], sent);
+        s.gh_rename("jaehho/lab", "jaehho/lab-x", None, None)
+            .unwrap();
+        // The build before this one renames and unlinks too, and knows
+        // nothing of the table
+        let old = Connection::open(dir.db()).unwrap();
+        old.pragma_update(None, "foreign_keys", "ON").unwrap();
+        old.execute(
+            "UPDATE gh_links SET repo = ?2 WHERE repo = ?1",
+            ["jaehho/lab-x", "jaehho/lab2"],
+        )
+        .unwrap();
+        old.execute("DELETE FROM gh_links WHERE repo = ?1", ["jaehho/asst"])
+            .unwrap();
+        assert_eq!(s.gh_sent("jaehho/lab2").unwrap(), [sent]);
+        assert!(s.gh_sent("jaehho/asst").unwrap().is_empty());
+
+        // A request of a later build that this one cannot read is none
+        old.execute("UPDATE gh_sent SET request = '{\"at\":1}'", [])
+            .unwrap();
+        assert!(s.gh_sent("jaehho/lab2").unwrap().is_empty());
+        s.gh_answered("jaehho/lab2", "u1").unwrap();
+        assert_eq!(count(&old, "gh_sent"), 0);
     }
 
     #[test]

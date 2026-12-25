@@ -175,7 +175,9 @@ mod seconds {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-        Ok(Duration::seconds(i64::deserialize(d)?))
+        let seconds = i64::deserialize(d)?;
+        Duration::try_seconds(seconds)
+            .ok_or_else(|| serde::de::Error::custom("a duration out of range"))
     }
 }
 
@@ -203,7 +205,12 @@ pub fn format_local(at: &NaiveDateTime) -> String {
     at.format("%Y%m%dT%H%M%S").to_string()
 }
 
-/// RFC 5545 DURATION: `[+-]P[nW][nD][T[nH][nM][nS]]`.
+/// Longer than any two dates of iCalendar's four-digit years are apart.
+const LONGEST: Duration = Duration::days(10_000 * 366);
+
+/// RFC 5545 DURATION: `[+-]P[nW][nD][T[nH][nM][nS]]`. One over `LONGEST` is
+/// not read, so that a date from a file can take a few of them added on and
+/// stay within what chrono holds.
 pub fn parse_duration(v: &str) -> Option<Duration> {
     let (sign, rest) = match v.as_bytes().first()? {
         b'-' => (-1, &v[1..]),
@@ -223,7 +230,7 @@ pub fn parse_duration(v: &str) -> Option<Duration> {
                 let n: i64 = num.parse().ok()?;
                 num.clear();
                 any = true;
-                total += n * match (unit, in_time) {
+                let seconds = match (unit, in_time) {
                     ('W', false) => 7 * 86400,
                     ('D', false) => 86400,
                     ('H', true) => 3600,
@@ -231,10 +238,12 @@ pub fn parse_duration(v: &str) -> Option<Duration> {
                     ('S', true) => 1,
                     _ => return None,
                 };
+                total = total.checked_add(n.checked_mul(seconds)?)?;
             }
         }
     }
-    (any && num.is_empty()).then(|| Duration::seconds(sign * total))
+    let read = Duration::try_seconds(sign * total).filter(|d| d.abs() <= LONGEST);
+    read.filter(|_| any && num.is_empty())
 }
 
 pub fn format_duration(d: Duration) -> String {
@@ -579,6 +588,16 @@ mod tests {
         assert_eq!(parse_duration("P2W"), Some(Duration::days(14)));
         assert_eq!(parse_duration("PT"), None);
         assert_eq!(parse_duration("P1H"), None);
+        assert_eq!(parse_duration("P3650000D"), Some(Duration::days(3_650_000)));
+        for absurd in [
+            "-P100000000D",
+            "-P99999999999W",
+            "PT9223372036854775807S",
+            "P9223372036854775807DT1S",
+            "P99999999999999999999D",
+        ] {
+            assert_eq!(parse_duration(absurd), None, "{absurd}");
+        }
         for d in [
             Duration::minutes(-15),
             Duration::hours(26),

@@ -600,7 +600,6 @@ pub struct Header<'a> {
     pub note: &'a str,
     /// The day on view, which Today steps back from.
     pub day: NaiveDate,
-    pub today: NaiveDate,
     pub step: DayStep,
     /// The view's own controls, ahead of the stepping buttons.
     pub actions: Vec<gtk::Widget>,
@@ -636,10 +635,13 @@ pub fn day_header(h: Header<'_>, tx: &Tx) -> gtk::Box {
     today_btn.add_css_class("pill");
     {
         let tx = tx.clone();
-        let delta = h.day.signed_duration_since(h.today).num_days() as i32;
+        let day = h.day;
         today_btn.connect_clicked(move |_| {
+            // Today as of the click: the header can be from before midnight.
+            let today = crate::pickers::now().date_naive();
+            let delta = today.signed_duration_since(day).num_days() as i32;
             if delta != 0 {
-                let _ = tx.send(Msg::DayStep(-delta));
+                let _ = tx.send(Msg::DayStep(delta));
             }
         });
     }

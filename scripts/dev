@@ -13,7 +13,8 @@
 #   scripts/dev window [ARGS...]   build, then the window in the private sway
 #   scripts/dev tray               a stand-in tray on the bus (scripts/sni-host.py), before window
 #   scripts/dev click ID ACTION    click a notification the stand-in server showed (notify.log)
-#   scripts/dev drive COMMAND      a scripted click or key (Window::drive)
+#   scripts/dev drive COMMAND      a scripted click or key (Window::drive); fails, after a few
+#                                  seconds, when what it names is not there
 #   scripts/dev keys [MOD+]KEY...  real key presses in the private sway (wtype), which go to its
 #                                  focused window: `keys Tab h I SHIFT+Return CTRL+Return`. A
 #                                  character is typed as given; a longer KEY is an xkb key name.
@@ -304,8 +305,10 @@ in_sway() {
 action() {
   on_bus
   has_name dev.jaeho.Asst.Devel || { echo "no window on this instance's bus; run scripts/dev window" >&2; exit 1; }
-  gdbus call --session --dest dev.jaeho.Asst.Devel --object-path /dev/jaeho/Asst/Devel \
-    --method org.gtk.Actions.Activate "$1" "[<'${2//\'/\\\'}'>]" "{}" > /dev/null
+  # The bus can start a window (see `up`), and a call to one that has just
+  # quit would.
+  busctl --address="$DBUS_SESSION_BUS_ADDRESS" --auto-start=no call dev.jaeho.Asst.Devel \
+    /dev/jaeho/Asst/Devel org.gtk.Actions Activate 'sava{sv}' "$1" 1 s "$2" 0 > /dev/null
 }
 
 # The pid behind a name on this instance's bus, or nothing. This is how the
@@ -578,7 +581,24 @@ CONF
     echo "the stand-in tray did not come up; see $DEV/tray.log" >&2
     exit 1
     ;;
-  drive) action drive "$2" ;;
+  drive)
+    # The window logs what it could not do (`drive: no task says ...`), then
+    # that it is through with the command. A task just added is there a moment
+    # later, so the command goes again for a while.
+    log="$DEV/window.log"
+    for _ in $(seq 40); do
+      from=$(($(stat -c %s "$log" 2> /dev/null || echo 0) + 1))
+      action drive "$2"
+      for _ in $(seq 20); do
+        said="$(tail -c "+$from" "$log" 2> /dev/null || true)"
+        case "$said" in *"drove: $2"*) break ;; esac
+        sleep 0.05
+      done
+      case "$said" in *"drive: "*) sleep 0.1 ;; *) exit 0 ;; esac
+    done
+    grep '^drive: ' <<< "$said" >&2
+    exit 1
+    ;;
   click)
     on_bus
     gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \

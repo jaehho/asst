@@ -115,7 +115,6 @@ pub fn build_column(
             date: &date,
             note: &note,
             day,
-            today,
             step: DayStep::Day,
             actions,
         },

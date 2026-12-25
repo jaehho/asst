@@ -6,8 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# A fake GitHub on the loopback interface (testing.rs): asst-core's own tests
-# and asstd's use it. Nothing that ships needs a listening socket.
+# A fake GitHub on the loopback interface (testing.rs) and files at the edges
+# of iCalendar (odd_files.rs): asst-core's own tests and those of asstd and
+# asst-gtk use them. Nothing that ships needs a listening socket.
 testing = ["tokio/net", "tokio/io-util"]
 
 [dependencies]
