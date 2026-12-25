@@ -630,7 +630,8 @@ fn set_due(todo: &mut Component, due: Option<&When>, now: DateTime<Utc>, local: 
 /// was "remind me when it's due" and goes to the new one. A repeating task's
 /// others belong to its day, as in `shift`, and go by whole days, to the same
 /// time on the clock. Two of them do not belong to it and stay: one set for
-/// after the old due day, and one still ahead that would never ring.
+/// after the old due day, and one set for before it that is still ahead and
+/// would never ring.
 fn move_alarms_with_due(
     todo: &mut Component,
     old: &When,
@@ -658,7 +659,7 @@ fn move_alarms_with_due(
             continue;
         }
         let moved = resolve(local, clock + days);
-        if at > now && moved <= now {
+        if clock.date() < old_day && at > now && moved <= now {
             continue;
         }
         alarm.set(Trigger::Absolute { at: moved }.to_property());
@@ -917,11 +918,17 @@ UID:6C2F3A0B\r\nX-WR-ALARMUID:6C2F3A0B\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALEND
             (11, at(9, 14, 13, 0), 14, "overdue, and set for later today"),
             (11, at(9, 15, 9, 0), 15, "overdue, and set for tomorrow"),
             (15, at(9, 14, 12, 1), 14, "ahead by a minute"),
-            (15, at(9, 15, 9, 0), 14, "ahead, and gone by on the new day"),
         ] {
             let src = task(date(9, due), daily, &[alarm]);
             assert_eq!(moved(&src, date(9, new)), (vec![alarm], 1), "{why}");
         }
+
+        let nine = task(date(9, 15), daily, &[at(9, 15, 9, 0)]);
+        assert_eq!(
+            moved(&nine, date(9, 14)),
+            (vec![at(9, 14, 9, 0)], 0),
+            "its own day's: gone by today, and right again from the next one on"
+        );
     }
 
     #[test]
