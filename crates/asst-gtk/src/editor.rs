@@ -1043,10 +1043,8 @@ impl Editor {
                 self.issue.set_visible(t.kept_off.is_some());
                 if let Some(repo) = &t.kept_off {
                     self.issue.set_text("not on GitHub");
-                    self.issue.set_tooltip_text(Some(&format!(
-                        "{repo} is public, so a task another app filed opens no issue \
-                         there. Publish it from the ⋮ menu."
-                    )));
+                    self.issue
+                        .set_tooltip_text(Some(&crate::row::why_kept_off(repo)));
                 }
             }
         }
