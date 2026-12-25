@@ -63,11 +63,49 @@ pub struct Editor {
     loading: Cell<bool>,
     title_timer: RefCell<Option<glib::SourceId>>,
     notes_timer: RefCell<Option<glib::SourceId>>,
+    /// Typed here and not in the task yet, so nothing may load over it.
+    title_typed: Cell<bool>,
+    notes_typed: Cell<bool>,
+    /// Typed edits asstd has not answered yet.
+    sending: Cell<usize>,
+    /// An input method is composing in the title or the notes.
+    composing: Cell<bool>,
 }
 
 fn text_of(view: &gtk::TextView) -> String {
     let b = view.buffer();
     b.text(&b.start_iter(), &b.end_iter(), false).to_string()
+}
+
+/// A title as it is saved: one line, with no space around it.
+fn title_words(text: &str) -> String {
+    text.replace('\n', " ").trim().to_string()
+}
+
+/// Notes as they are saved.
+fn notes_words(text: &str) -> String {
+    text.trim_end().to_string()
+}
+
+/// Where the character offset `at` in `old` is once the text is `new`: by the
+/// text around it that both have.
+fn offset_in(old: &str, new: &str, at: i32) -> i32 {
+    let old: Vec<char> = old.chars().collect();
+    let new: Vec<char> = new.chars().collect();
+    let before = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let after = (old[before..].iter().rev())
+        .zip(new[before..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let at = (at.max(0) as usize).min(old.len());
+    let moved = if at <= before {
+        at
+    } else if at >= old.len() - after {
+        at + new.len() - old.len()
+    } else {
+        at.min(new.len() - after)
+    };
+    moved as i32
 }
 
 /// A flat icon button with a dot for "this has a value".
@@ -232,6 +270,10 @@ impl Editor {
             loading: Cell::new(false),
             title_timer: RefCell::default(),
             notes_timer: RefCell::default(),
+            title_typed: Cell::default(),
+            notes_typed: Cell::default(),
+            sending: Cell::default(),
+            composing: Cell::default(),
         });
         e.connect(&collapse, &clear, &date_box);
         e
@@ -280,6 +322,7 @@ impl Editor {
         {
             let schedule = self.with(|e| {
                 if !e.loading.get() {
+                    e.title_typed.set(true);
                     e.schedule_title();
                 }
             });
@@ -355,6 +398,7 @@ impl Editor {
         {
             let schedule = self.with(|e| {
                 if !e.loading.get() {
+                    e.notes_typed.set(true);
                     e.schedule_notes();
                 }
             });
@@ -364,9 +408,28 @@ impl Editor {
         // one lets it catch up.
         for view in [&self.title, &self.notes] {
             let focus = gtk::EventControllerFocus::new();
-            let tx = self.tx.clone();
-            focus.connect_leave(move |_| tx.emit(Msg::Resume));
+            // A composition ends with the keyboard's stay in the field, which
+            // an input method need not say.
+            let leave = self.with(|e| {
+                e.composing.set(false);
+                e.tx.emit(Msg::Resume);
+            });
+            focus.connect_leave(move |_| leave());
             view.add_controller(focus);
+
+            // What arrived during a composition goes in once it is over,
+            // after the event that ended it: its text can still be on the
+            // way to the buffer.
+            let load = Rc::new(self.with(|e| e.load_text()));
+            let weak = Rc::downgrade(self);
+            view.connect_preedit_changed(move |_, composed| {
+                let Some(e) = weak.upgrade() else { return };
+                e.composing.set(!composed.is_empty());
+                if composed.is_empty() {
+                    let load = load.clone();
+                    glib::idle_add_local_once(move || load());
+                }
+            });
         }
 
         {
@@ -708,16 +771,23 @@ impl Editor {
         ));
     }
 
-    /// The title as typed, when it differs from the task's.
+    /// The title as typed, when something was typed and it differs from the
+    /// task's: a field that was merely focused doesn't undo a change that
+    /// came from another device meanwhile.
     fn title_edit(&self) -> Option<(String, Change)> {
         if let Some(id) = self.title_timer.take() {
             id.remove();
         }
         let t = self.task.borrow().clone()?;
-        let text = text_of(&self.title).replace('\n', " ").trim().to_string();
-        if text.is_empty() || text == t.task.summary {
+        let text = title_words(&text_of(&self.title));
+        if !self.title_typed.get() || text.is_empty() {
             return None;
         }
+        self.title_typed.set(false);
+        if text == t.task.summary {
+            return None;
+        }
+        self.sending.set(self.sending.get() + 1);
         self.remember(|t| t.task.summary = text.clone());
         let change = Change {
             summary: Some(text),
@@ -731,11 +801,14 @@ impl Editor {
             id.remove();
         }
         let t = self.task.borrow().clone()?;
-        let text = text_of(&self.notes);
-        let new = Some(text.trim_end().to_string()).filter(|s| !s.trim().is_empty());
+        if !self.notes_typed.replace(false) {
+            return None;
+        }
+        let new = Some(notes_words(&text_of(&self.notes))).filter(|s| !s.trim().is_empty());
         if new == t.task.description {
             return None;
         }
+        self.sending.set(self.sending.get() + 1);
         self.remember(|t| t.task.description = new.clone());
         let change = Change {
             description: Some(new),
@@ -746,13 +819,13 @@ impl Editor {
 
     fn save_title(&self) {
         if let Some((href, change)) = self.title_edit() {
-            self.tx.emit(Msg::Edit(href, Box::new(change)));
+            self.tx.emit(Msg::Typed(href, Box::new(change)));
         }
     }
 
     fn save_notes(&self) {
         if let Some((href, change)) = self.notes_edit() {
-            self.tx.emit(Msg::Edit(href, Box::new(change)));
+            self.tx.emit(Msg::Typed(href, Box::new(change)));
         }
     }
 
@@ -766,28 +839,40 @@ impl Editor {
 
     /// Typing not saved yet.
     pub fn has_pending(&self) -> bool {
-        self.title_timer.borrow().is_some() || self.notes_timer.borrow().is_some()
+        self.title_typed.get() || self.notes_typed.get() || self.sending()
+    }
+
+    /// Whether typed text is on its way: a copy of the tasks that arrives
+    /// now can be from before it.
+    pub fn sending(&self) -> bool {
+        self.sending.get() > 0
+    }
+
+    /// asstd's answer to a typed edit. Text it refused is still only here:
+    /// it stays in the field, and goes again with Enter or on closing.
+    pub fn answered(&self, href: &str, change: &Change, taken: bool) {
+        self.sending.set(self.sending.get().saturating_sub(1));
+        if !taken && self.href().as_deref() == Some(href) {
+            self.title_typed
+                .set(self.title_typed.get() || change.summary.is_some());
+            self.notes_typed
+                .set(self.notes_typed.get() || change.description.is_some());
+        }
     }
 
     /// Send what is still waiting on a pause in typing.
     pub fn flush(&self) {
         for (href, change) in self.pending_edits() {
-            self.tx.emit(Msg::Edit(href, Box::new(change)));
+            self.tx.emit(Msg::Typed(href, Box::new(change)));
         }
     }
 
-    /// What is still waiting on a pause in typing, as edits to send. Only
-    /// typed text: a field that was merely focused doesn't undo a change
-    /// that came from another device meanwhile.
+    /// What is still waiting on a pause in typing, as edits to send.
     fn pending_edits(&self) -> Vec<(String, Change)> {
-        let mut edits = Vec::new();
-        if self.title_timer.borrow().is_some() {
-            edits.extend(self.title_edit());
-        }
-        if self.notes_timer.borrow().is_some() {
-            edits.extend(self.notes_edit());
-        }
-        edits
+        self.title_edit()
+            .into_iter()
+            .chain(self.notes_edit())
+            .collect()
     }
 
     /// Let go of the task, handing back the typing not saved yet.
@@ -808,26 +893,19 @@ impl Editor {
         *self.task.borrow_mut() = Some(t.clone());
         let open = t.task.is_open();
 
-        self.loading.set(true);
-        // Leave text alone while it is being typed in.
-        let focus = self.root.root().and_then(|r| r.focus());
-        let typing_in = |v: &gtk::TextView| {
-            focus
-                .as_ref()
-                .is_some_and(|f| f == v.upcast_ref::<gtk::Widget>())
-        };
-        // Unchanged text isn't set again either, which would lose the cursor.
-        let notes = t.task.description.as_deref().unwrap_or("");
-        if !(same && (typing_in(&self.title) || self.title_timer.borrow().is_some()))
-            && text_of(&self.title) != t.task.summary
-        {
+        if same {
+            self.load_text();
+        } else {
+            self.title_typed.set(false);
+            self.notes_typed.set(false);
+            self.loading.set(true);
             self.title.buffer().set_text(&t.task.summary);
+            self.notes
+                .buffer()
+                .set_text(t.task.description.as_deref().unwrap_or(""));
+            self.loading.set(false);
         }
-        if !(same && (typing_in(&self.notes) || self.notes_timer.borrow().is_some()))
-            && text_of(&self.notes) != notes
-        {
-            self.notes.buffer().set_text(notes);
-        }
+        self.loading.set(true);
         self.check.set_active(!open);
         self.loading.set(false);
         match &t.issue {
@@ -930,6 +1008,62 @@ impl Editor {
         }
     }
 
+    /// The task's title and notes into the fields, as they are now, but not
+    /// over text typed here and not in the task yet.
+    fn load_text(&self) {
+        let Some(t) = self.task.borrow().clone() else {
+            return;
+        };
+        if self.sending() {
+            return;
+        }
+        let focus = self.root.root().and_then(|r| r.focus());
+        let typing_in = |v: &gtk::TextView| {
+            focus
+                .as_ref()
+                .is_some_and(|f| f == v.upcast_ref::<gtk::Widget>())
+        };
+        // An emptied title is never sent, so once left it is the task's again.
+        if !typing_in(&self.title) && title_words(&text_of(&self.title)).is_empty() {
+            self.title_typed.set(false);
+        }
+        let title = t.task.summary.as_str();
+        let notes = t.task.description.as_deref().unwrap_or("");
+        self.loading.set(true);
+        for (view, typed, words, saved) in [
+            (
+                &self.title,
+                &self.title_typed,
+                title,
+                title_words as fn(&str) -> String,
+            ),
+            (&self.notes, &self.notes_typed, notes, notes_words),
+        ] {
+            let typing = typing_in(view);
+            // Setting the text would end a composition and lose it.
+            if typed.get() || (typing && self.composing.get()) {
+                continue;
+            }
+            let shown = text_of(view);
+            if shown == words || (typing && saved(&shown) == saved(words)) {
+                continue;
+            }
+            // Space typed last is not saved, but the next word follows it.
+            let text = if typing {
+                format!("{}{}", words.trim_end(), &shown[shown.trim_end().len()..])
+            } else {
+                words.to_string()
+            };
+            let buffer = view.buffer();
+            let at = |mark: gtk::TextMark| buffer.iter_at_mark(&mark).offset();
+            let (cursor, anchor) = (at(buffer.get_insert()), at(buffer.selection_bound()));
+            buffer.set_text(&text);
+            let moved = |offset| buffer.iter_at_offset(offset_in(&shown, &text, offset));
+            buffer.select_range(&moved(cursor), &moved(anchor));
+        }
+        self.loading.set(false);
+    }
+
     /// Replace the title or the notes as if typed, for scripted checks.
     pub fn type_title(&self, text: &str) {
         self.title.buffer().set_text(text);
@@ -995,4 +1129,25 @@ fn history(t: &TaskView) -> String {
         lines.push(format!("From {s}"));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offset_in;
+
+    #[test]
+    fn the_cursor_keeps_its_place_in_text_changed_elsewhere() {
+        // Before the change, after it, and with nothing else in common.
+        assert_eq!(offset_in("Buy milk", "Buy milk and eggs", 3), 3);
+        assert_eq!(offset_in("Buy milk", "Buy milk and eggs", 8), 8);
+        assert_eq!(offset_in("milk", "Buy milk", 2), 6);
+        assert_eq!(offset_in("Buy milk today", "Buy eggs today", 11), 11);
+        assert_eq!(offset_in("Buy milk", "Call", 8), 4);
+        assert_eq!(offset_in("Buy milk", "", 8), 0);
+        // In characters, as the buffer counts.
+        assert_eq!(offset_in("우유 사기", "내일 우유 사기", 2), 5);
+        // A run both ends share counts once.
+        assert_eq!(offset_in("aa", "aaa", 2), 2);
+        assert_eq!(offset_in("aaa", "aa", 3), 2);
+    }
 }

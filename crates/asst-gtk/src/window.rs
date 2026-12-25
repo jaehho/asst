@@ -193,6 +193,8 @@ pub enum Msg {
     Complete(String),
     Reopen(String),
     Edit(String, Box<Change>),
+    /// The title or notes typed in the open task.
+    Typed(String, Box<Change>),
     EditMany(Vec<(String, Change)>),
     /// New custom-order numbers after a drag.
     Reorder(Vec<(String, i64)>),
@@ -461,6 +463,8 @@ pub enum Cmd {
     /// it has.
     Refused(String, Option<Settings>),
     Toast(client::Result<String>),
+    /// asstd's answer to `Msg::Typed`.
+    Typed(String, Box<Change>, client::Result<()>),
     /// A list was deleted on the server: its href, and what to say.
     ListDeleted(String, client::Result<String>),
     Completed(String, client::Result<TaskView>),
@@ -1500,8 +1504,14 @@ impl Component for Window {
                     );
                 }
             }
-            Msg::Edit(href, change) => {
+            Msg::Typed(href, change) => {
                 self.apply_typed(&href, &change);
+                sender.oneshot_command(async move {
+                    let r = client::edit(&href, &change).await.map(|_| ());
+                    Cmd::Typed(href, change, r)
+                });
+            }
+            Msg::Edit(href, change) => {
                 sender.oneshot_command(async move {
                     Cmd::Toast(client::edit(&href, &change).await.map(|_| String::new()))
                 });
@@ -2445,7 +2455,9 @@ impl Component for Window {
         let tx: Tx = sender.input_sender().clone();
         match cmd {
             Cmd::Loaded(generation, result) => {
-                if generation != self.load_generation {
+                // Read before a typed edit landed, it would put the old words
+                // back; the answer to that edit loads again.
+                if generation != self.load_generation || w.editor.sending() {
                     return;
                 }
                 match result {
@@ -2480,7 +2492,7 @@ impl Component for Window {
                 }
             }
             Cmd::CompletedLoaded(generation, result) => {
-                if generation != self.completed_generation {
+                if generation != self.completed_generation || w.editor.sending() {
                     return;
                 }
                 match result {
@@ -2615,6 +2627,13 @@ impl Component for Window {
                     self.reload(&sender);
                 }
             },
+            Cmd::Typed(href, change, result) => {
+                w.editor.answered(&href, &change, result.is_ok());
+                if let Err(e) = result {
+                    toast(w, &e);
+                }
+                self.reload(&sender);
+            }
             Cmd::ListDeleted(href, result) => match result {
                 // Only a delete that went through forgets the list's place,
                 // icon and archive entry: a refused one leaves them be.
@@ -3282,7 +3301,7 @@ impl Window {
         for (h, change) in w.editor.close() {
             // Into the row now, to the daemon next.
             self.apply_typed(&h, &change);
-            sender.input(Msg::Edit(h, Box::new(change)));
+            sender.input(Msg::Typed(h, Box::new(change)));
         }
         self.cursor = Some(href);
         self.shown = 0;
