@@ -10,13 +10,16 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, glib};
 
 /// A row opening or folding, and a task growing into its card.
 pub const ROW_MS: u32 = 220;
+
+/// How long a rebuilt column may take to find its layout.
+const SETTLE: Duration = Duration::from_millis(150);
 
 /// More rows than this arriving or leaving at once (a sync, a filter) just
 /// show up, instead of a crowd of them sliding.
@@ -62,6 +65,25 @@ pub fn after_frame(widget: &impl IsA<gtk::Widget>, f: impl FnOnce() + 'static) {
             f();
         }
         glib::ControlFlow::Break
+    });
+}
+
+/// Keep `card` in the column's view while its revealer opens and the rebuilt
+/// column settles: until then its place and height are not the final ones.
+pub fn follow(card: &impl IsA<gtk::Widget>) {
+    let until = Instant::now() + lasts(ROW_MS) + SETTLE;
+    card.add_tick_callback(move |card, _| {
+        if let Some(viewport) = card
+            .ancestor(gtk::Viewport::static_type())
+            .and_downcast::<gtk::Viewport>()
+        {
+            viewport.scroll_to(card, None);
+        }
+        if Instant::now() < until {
+            glib::ControlFlow::Continue
+        } else {
+            glib::ControlFlow::Break
+        }
     });
 }
 

@@ -3146,6 +3146,7 @@ impl Window {
         self.shown = 0;
         self.render(w, sender, false);
         w.add_card.focus();
+        motion::follow(&w.add_card.root);
     }
 
     /// `show_add` for a call from outside the window, which may find it in
