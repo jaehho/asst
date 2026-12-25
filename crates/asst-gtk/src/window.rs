@@ -4434,6 +4434,7 @@ impl Window {
                         f.grab_focus();
                     }
                 }
+                ui::lead_focus_to(&f, w.clamp.upcast_ref());
             }
         }
 

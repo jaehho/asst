@@ -174,6 +174,22 @@ pub fn detach(w: &impl IsA<gtk::Widget>) {
     }
 }
 
+/// Let Tab go on from `focus`, which has the keyboard and was moved into
+/// other parents under `top`. A parent remembers which child the focus is in,
+/// but GTK tells it so only when the focus changes, and a widget that is moved
+/// keeps it: without this Tab starts over at the first widget in `top`. Moving
+/// the focus out and back would do as well, but ends an input method's
+/// composition.
+pub fn lead_focus_to(focus: &gtk::Widget, top: &gtk::Widget) {
+    let mut child = focus.clone();
+    while child != *top
+        && let Some(parent) = child.parent()
+    {
+        parent.set_focus_child(Some(&child));
+        child = parent;
+    }
+}
+
 /// A wrapping text view without the view background, showing dim words
 /// while it is empty.
 pub fn text_view(placeholder: &str) -> gtk::TextView {
