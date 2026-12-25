@@ -4,16 +4,20 @@
 //! again while open to close it.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::rc::Rc;
+use std::time::Duration;
 
 use asst_core::api::{Added, ListView, Settings};
+use asst_core::config::APP_ID;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, gdk, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
+use zbus::Variant;
 
 use crate::addcard::{AddCard, Sent, Target};
 use crate::client;
@@ -34,10 +38,41 @@ fn last_list_path() -> PathBuf {
     asst_core::config::state_dir().join("quick-add-list")
 }
 
+/// Tell him of a task refused once the popup is closed. A notification, since
+/// the popup takes the keyboard from whatever he types in by then.
+async fn tell_refused(title: &str, why: &str) -> zbus::Result<()> {
+    let hints = HashMap::from([("desktop-entry", Variant::from(APP_ID))]);
+    let summary = format!("Not added: {title}");
+    let body = glib::markup_escape_text(why);
+    let no_actions: &[&str] = &[];
+    zbus::Connection::session()
+        .await?
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "asst",
+                0u32,
+                APP_ID,
+                summary,
+                body.as_str(),
+                no_actions,
+                hints,
+                -1i32,
+            ),
+        )
+        .await
+        .map(|_| ())
+}
+
 pub struct QuickAdd {
     /// The colors the lists wear, for the next one's.
     colors: Vec<String>,
     keep_open: Rc<Cell<bool>>,
+    /// The text of each task refused once the popup was closed, and why.
+    refused_late: Vec<(String, String)>,
 }
 
 pub struct Widgets {
@@ -58,7 +93,8 @@ pub enum Cmd {
     Settings(client::Result<Settings>),
     ListMade(client::Result<ListView>),
     Added(Box<Sent>, client::Result<Box<Added>>),
-    Closed,
+    /// Closed, and whether asstd answered all that was sent.
+    Closed(bool),
 }
 
 impl Component for QuickAdd {
@@ -183,6 +219,7 @@ impl Component for QuickAdd {
             model: QuickAdd {
                 colors: Vec::new(),
                 keep_open,
+                refused_late: Vec::new(),
             },
             widgets: Widgets { card, status },
         }
@@ -219,11 +256,12 @@ impl Component for QuickAdd {
                 let settled = client::settled();
                 sender.oneshot_command(async move {
                     let mut settled = pin!(settled);
-                    if timeout(QUIT_WAIT, &mut settled).await.is_err() {
+                    let answered = timeout(QUIT_WAIT, &mut settled).await.is_ok();
+                    if !answered {
                         client::leave();
                         let _ = timeout(LEAVE_WAIT, settled).await;
                     }
-                    Cmd::Closed
+                    Cmd::Closed(answered)
                 });
             }
             Msg::Close => relm4::main_application().quit(),
@@ -234,8 +272,8 @@ impl Component for QuickAdd {
         &mut self,
         widgets: &mut Widgets,
         cmd: Cmd,
-        _sender: ComponentSender<Self>,
-        _root: &gtk::Window,
+        sender: ComponentSender<Self>,
+        root: &gtk::Window,
     ) {
         let say = |text: &str, error: bool| {
             widgets.status.set_text(text);
@@ -276,7 +314,25 @@ impl Component for QuickAdd {
                     widgets.card.set_default_reminder(s.default_reminder());
                 }
             }
-            Cmd::Closed => relm4::main_application().quit(),
+            Cmd::Closed(true) if widgets.card.awaits_answer() => {
+                // The answer is there, and its message comes after this one.
+                sender.oneshot_command(async {
+                    sleep(Duration::from_millis(20)).await;
+                    Cmd::Closed(true)
+                });
+            }
+            Cmd::Closed(true) if !self.refused_late.is_empty() => {
+                let refused = std::mem::take(&mut self.refused_late);
+                sender.oneshot_command(async move {
+                    for (title, why) in refused {
+                        if let Err(e) = tell_refused(&title, &why).await {
+                            eprintln!("asst-gtk: not added: {title}: {why}; telling of it: {e}");
+                        }
+                    }
+                    Cmd::Closed(true)
+                });
+            }
+            Cmd::Closed(_) => relm4::main_application().quit(),
             Cmd::Added(sent, result) => {
                 if result.is_ok() {
                     widgets.card.taken(&sent);
@@ -306,6 +362,10 @@ impl Component for QuickAdd {
                         false,
                     ),
                     Err(e) => {
+                        if !root.is_visible() {
+                            let title = sent.spec.text.clone();
+                            self.refused_late.push((title, e.clone()));
+                        }
                         widgets.card.put_back(*sent);
                         say(&e, true);
                     }
