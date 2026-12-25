@@ -764,8 +764,7 @@ impl Store {
         let server = parsed(ical)?;
         let mut edits = Vec::new();
         for w in waiting {
-            let shown = already_shown(&w.base, &w.edits, &server, now, self.zone);
-            edits.extend_from_slice(&w.edits[shown..]);
+            edits.extend(not_shown(&w.base, &w.edits, &server, now, self.zone));
         }
         let mut rebased = ical.clone();
         if task::apply(&mut rebased, &edits, now, self.zone).is_err() {
@@ -2005,27 +2004,42 @@ fn write_derived(conn: &Connection, href: &str, t: &Task, zone: Tz) -> Result<()
     Ok(())
 }
 
-/// How many of `edits`, from the first, the server copy already shows: the
-/// longest run it does. A request holds the edits made before it was sent,
-/// so when its answer was lost, only the ones after it still have to go.
-fn already_shown(base: &str, edits: &[Edit], server: &Task, now: DateTime<Utc>, zone: Tz) -> usize {
+/// The `edits` that the server copy does not show yet. A request holds the
+/// edits made before it was sent, so when its answer was lost, only the ones
+/// after it still have to go. That is asked of each field by itself: another
+/// client may have changed one since, and a completion must not be done again
+/// because the title is another.
+fn not_shown(base: &str, edits: &[Edit], server: &Task, now: DateTime<Utc>, zone: Tz) -> Vec<Edit> {
     let mut expected = Ical::parse(base);
-    let mut shown = 0;
+    let mut left = Vec::new();
     for (i, edit) in edits.iter().enumerate() {
         if task::apply(&mut expected, std::slice::from_ref(edit), now, zone).is_err() {
+            left.extend_from_slice(&edits[i..]);
             break;
         }
-        let run = &edits[..=i];
-        if Task::from_ical(&expected).is_some_and(|exp| already_applied(&exp, server, run)) {
-            shown = run.len();
+        left.push(edit.clone());
+        if Task::from_ical(&expected).is_some_and(|exp| already_applied(&exp, server, edit)) {
+            left.retain(|e| !same_field(e, edit));
         }
     }
-    shown
+    left
 }
 
-/// Does the server copy already show what these edits would do?
-fn already_applied(expected: &Task, server: &Task, edits: &[Edit]) -> bool {
-    edits.iter().all(|e| match e {
+/// Whether two edits write the same thing. A completion moves the due date of
+/// a repeating task and can end its rule, so those go together.
+fn same_field(a: &Edit, b: &Edit) -> bool {
+    let schedule = |e: &Edit| {
+        matches!(
+            e,
+            Edit::Due(_) | Edit::Rrule(_) | Edit::Complete(_) | Edit::Reopen
+        )
+    };
+    std::mem::discriminant(a) == std::mem::discriminant(b) || (schedule(a) && schedule(b))
+}
+
+/// Does the server copy already show what this edit would do?
+fn already_applied(expected: &Task, server: &Task, edit: &Edit) -> bool {
+    match edit {
         Edit::Summary(_) => expected.summary == server.summary,
         Edit::Description(_) => expected.description == server.description,
         Edit::Due(_) => expected.due == server.due,
@@ -2049,7 +2063,7 @@ fn already_applied(expected: &Task, server: &Task, edits: &[Edit]) -> bool {
         Edit::Parent(_) => expected.parent == server.parent,
         Edit::Source(_) => expected.source == server.source,
         Edit::SortOrder(_) => expected.sort_order == server.sort_order,
-    })
+    }
 }
 
 #[cfg(test)]

@@ -1167,6 +1167,29 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
     }
 
     #[tokio::test]
+    async fn a_completion_that_arrived_unanswered_is_not_done_again() {
+        const A: &str = "/cal/inbox/A.ics";
+        let (store, server) = two_lists().await;
+        let daily = phone_task("A", "Daily").replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        server.put_external(A, &daily);
+        settle(&store, &server).await;
+        {
+            let mut s = store.lock().unwrap();
+            s.edit(A, &[Edit::Summary("Titled here".into())], Utc::now())
+                .unwrap();
+            s.complete(A, Utc::now()).unwrap();
+        }
+        *server.lose_next_response.lock().unwrap() = true;
+        assert!(sync(&store, &server).await.is_err());
+        let arrived = server.data(A).unwrap();
+        server.put_external(A, &arrived.replace("Titled here", "Titled on the phone"));
+        settle(&store, &server).await;
+        let next = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
+        let due = only_a(&store, &server).1.due;
+        assert_eq!(due, Some(When::Date { date: next }));
+    }
+
+    #[tokio::test]
     async fn a_move_wins_over_a_delete_on_the_phone() {
         let (store, server) = two_lists().await;
         {
