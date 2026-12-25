@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::rc::Rc;
 
 use asst_core::api::{Added, ListView, Settings};
@@ -12,10 +13,12 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, gdk, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp};
+use tokio::time::timeout;
 
 use crate::addcard::{AddCard, Sent, Target};
 use crate::client;
 use crate::prefs::Prefs;
+use crate::window::{LEAVE_WAIT, QUIT_WAIT};
 
 pub fn run() {
     let app = RelmApp::new("dev.jaeho.Asst.QuickAdd")
@@ -32,7 +35,6 @@ fn last_list_path() -> PathBuf {
 }
 
 pub struct QuickAdd {
-    busy: bool,
     /// The colors the lists wear, for the next one's.
     colors: Vec<String>,
     keep_open: Rc<Cell<bool>>,
@@ -56,6 +58,7 @@ pub enum Cmd {
     Settings(client::Result<Settings>),
     ListMade(client::Result<ListView>),
     Added(Box<Sent>, client::Result<Box<Added>>),
+    Closed,
 }
 
 impl Component for QuickAdd {
@@ -178,7 +181,6 @@ impl Component for QuickAdd {
 
         ComponentParts {
             model: QuickAdd {
-                busy: false,
                 colors: Vec::new(),
                 keep_open,
             },
@@ -188,17 +190,13 @@ impl Component for QuickAdd {
 
     fn update_with_view(
         &mut self,
-        _widgets: &mut Widgets,
+        widgets: &mut Widgets,
         msg: Msg,
         sender: ComponentSender<Self>,
-        _root: &gtk::Window,
+        root: &gtk::Window,
     ) {
         match msg {
             Msg::Add(sent) => {
-                if self.busy {
-                    return;
-                }
-                self.busy = true;
                 let added = client::add(&sent.spec);
                 sender.oneshot_command(async move { Cmd::Added(sent, added.await.map(Box::new)) });
             }
@@ -212,6 +210,20 @@ impl Component for QuickAdd {
                         })
                         .await,
                     )
+                });
+            }
+            Msg::Close if widgets.card.awaits_answer() => {
+                root.set_visible(false);
+                // What waits in line behind a slow answer still goes, as it
+                // does when the window quits.
+                let settled = client::settled();
+                sender.oneshot_command(async move {
+                    let mut settled = pin!(settled);
+                    if timeout(QUIT_WAIT, &mut settled).await.is_err() {
+                        client::leave();
+                        let _ = timeout(LEAVE_WAIT, settled).await;
+                    }
+                    Cmd::Closed
                 });
             }
             Msg::Close => relm4::main_application().quit(),
@@ -264,8 +276,9 @@ impl Component for QuickAdd {
                     widgets.card.set_default_reminder(s.default_reminder());
                 }
             }
+            Cmd::Closed => relm4::main_application().quit(),
             Cmd::Added(sent, result) => {
-                self.busy = false;
+                widgets.card.answered(&sent);
                 if let Ok(added) = &result
                     && Prefs::load().remember_list
                 {
@@ -276,7 +289,9 @@ impl Component for QuickAdd {
                     let _ = std::fs::write(&path, &added.task.list);
                 }
                 match result {
-                    Ok(_) if !self.keep_open.get() => relm4::main_application().quit(),
+                    Ok(_) if !self.keep_open.get() && widgets.card.finished() => {
+                        relm4::main_application().quit();
+                    }
                     Ok(added) if added.existed => say(
                         &format!("Already there: “{}”", added.task.task.summary),
                         false,
@@ -293,7 +308,9 @@ impl Component for QuickAdd {
                         say(&e, true);
                     }
                 }
-                self.keep_open.set(false);
+                if !widgets.card.awaits_answer() {
+                    self.keep_open.set(false);
+                }
             }
         }
     }

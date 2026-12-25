@@ -50,9 +50,9 @@ const GLIDE_MS: u32 = 260;
 const UNDO_SECS: u32 = 6;
 
 /// How long quitting waits for asstd to answer what was sent.
-const QUIT_WAIT: Duration = Duration::from_secs(5);
+pub const QUIT_WAIT: Duration = Duration::from_secs(5);
 /// How long it then takes to send what was still in line, no answers awaited.
-const LEAVE_WAIT: Duration = Duration::from_secs(1);
+pub const LEAVE_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -1085,6 +1085,7 @@ impl Component for Window {
             add_card.on_create_list(move |name| tx.emit(Msg::MakeList(name, Then::AddCard)));
         }
         add_card.set_defaults(prefs.default_priority, prefs.read_dates);
+        add_card.take_from_disk();
 
         // View options: sort, show completed, priorities.
         {
@@ -2545,6 +2546,9 @@ impl Component for Window {
         _root: &adw::ApplicationWindow,
     ) {
         let tx: Tx = sender.input_sender().clone();
+        if let Cmd::Added(_, sent, _) = &cmd {
+            w.add_card.answered(sent);
+        }
         match cmd {
             Cmd::Loaded(generation, result) => {
                 // Read before a typed edit landed, it would put the old words
@@ -2555,7 +2559,7 @@ impl Component for Window {
                 match result {
                     Ok(l) => {
                         self.error = None;
-                        self.loaded = true;
+                        let first = !std::mem::replace(&mut self.loaded, true);
                         self.lists = l.lists;
                         self.open = l.open;
                         if let Some(Settings { .. }) = &self.settings {}
@@ -2571,6 +2575,9 @@ impl Component for Window {
                             &self.prefs.archived,
                             self.prefs.sunday_first,
                         );
+                        if first {
+                            w.add_card.send_waiting();
+                        }
                         // The view saved on quitting may be the inbox list.
                         self.nav = model::canonical_nav(self.nav.clone(), &self.lists);
                         if let Nav::List(href) = &self.nav
@@ -2973,6 +2980,7 @@ impl Component for Window {
                 Err(e) => toast(w, &e),
             },
             Cmd::Closed => {
+                w.add_card.keep_on_disk();
                 self.hidden.clear();
                 w.quitting.set(true);
                 w.tray = None;
