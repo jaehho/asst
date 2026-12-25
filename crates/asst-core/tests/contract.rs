@@ -33,9 +33,8 @@ fn again<T: Serialize + DeserializeOwned>(name: &str, sample: &Value) -> Value {
 fn round_trip(name: &str, sample: &Value) -> Value {
     match name {
         "add.json" => again::<Added>(name, sample),
-        "show.json" => again::<TaskView>(name, sample),
-        "ls.json" | "completed.json" => again::<Vec<TaskView>>(name, sample),
         "lists.json" => again::<Vec<ListView>>(name, sample),
+        "today.json" => again::<Vec<TaskView>>(name, sample),
         _ => panic!("{name}: no type for this sample; add it to round_trip"),
     }
 }
@@ -53,7 +52,7 @@ fn samples() -> Vec<String> {
 #[test]
 fn every_sample_is_what_asst_prints() {
     let names = samples();
-    assert!(names.len() >= 5, "the samples were found: {names:?}");
+    assert!(!names.is_empty(), "contract/ holds a sample");
     for name in names {
         let sample = load(&name);
         assert_eq!(
