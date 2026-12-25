@@ -136,8 +136,8 @@ impl Parsed {
             return Reminder::FromNext(typed);
         }
         match spec {
-            // A time gone by means its next one.
-            AlarmSpec::At(t) => {
+            // With no time to be due at, only the clock time counts: its next.
+            AlarmSpec::At(t) if due.is_none_or(|d| !d.has_time()) => {
                 let today = on(now.date_naive(), t);
                 Reminder::Typed(if ahead(&today) {
                     today
@@ -1167,15 +1167,18 @@ mod tests {
             overdue      | !9am  | Tue 15 9:00                | ~Fri 11 9:00
             overdue      | !11am | Mon 14 11:00               | ~Fri 11 11:00
             overdue      | !30m  | none, Past                 | ~Fri 11 8:30
+            today 3pm    | !9am  | default Mon 14 15:00, Past | ~Mon 14 9:00
             today 3pm    | !11am | Mon 14 11:00               | Mon 14 11:00
             today 3pm    | !30m  | Mon 14 14:30               | Mon 14 14:30
             today 3pm    | !1d   | default Mon 14 15:00, Past | ~Sun 13 15:00
             today 3pm    | !     | Mon 14 15:00               | Mon 14 15:00
+            today 9:30am | !9am  | default Mon 14 9:30, Past  | ~Mon 14 9:00
             today 9:30am | !30m  | default Mon 14 9:30, Past  | ~Mon 14 9:00
             today 9:30am | !     | default Mon 14 9:30, Past  | ~Mon 14 9:30
             fri 3pm      | !9am  | Fri 18 9:00                | Fri 18 9:00
             fri 3pm      | !1d   | Thu 17 15:00               | Thu 17 15:00
-            fri 3pm      |       | default Fri 18 15:00       | default Fri 18 15:00";
+            fri 3pm      |       | default Fri 18 15:00       | default Fri 18 15:00
+            overdue 3pm  | !9am  | default Fri 11 15:00, Past | ~Fri 11 9:00";
         let mut wrong = Vec::new();
         for row in table.trim().lines() {
             let cells: Vec<&str> = row.split('|').map(str::trim).collect();

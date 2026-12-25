@@ -2277,7 +2277,12 @@ mod tests {
         };
         assert!(rings("Milk today !30m").is_empty(), "nothing to ring for");
         assert_eq!(rings("Call today 3pm !1d"), [at(0, 15)]);
+        assert_eq!(rings("Call today 3pm !9am"), [at(0, 15)]);
         assert_eq!(rings("Gym today !9am"), [at(1, 9)], "no time of its own");
+        daemon.config.write().unwrap().alarm_before = 60;
+        assert_eq!(rings("Call today 3pm !9am"), [at(0, 14)]);
+        daemon.config.write().unwrap().alarm_at_due = false;
+        assert!(rings("Call today 3pm !9am").is_empty());
     }
 
     /// What counts as today follows the zone. These two are 25 hours

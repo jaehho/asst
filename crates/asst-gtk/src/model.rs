@@ -2737,12 +2737,18 @@ mod tests {
             ("!30m", Some(on(14, 15, 0)), false, "30 min before"),
             ("!", Some(on(14, 15, 0)), false, "at the due time"),
             (
-                "!30m",
+                "!9am",
+                Some(on(14, 15, 0)),
+                false,
+                "already past, so at the due time",
+            ),
+            (
+                "!9am",
                 Some(on(14, 9, 30)),
                 false,
                 "already past, so it rings once added",
             ),
-            ("!30m", Some(on(11, 15, 0)), false, "already past, so none"),
+            ("!9am", Some(on(11, 15, 0)), false, "already past, so none"),
         ] {
             let parsed = asst_core::quickadd::parse(&format!("x {typed}"), now(), &[]);
             let r = parsed.reminder(due.as_ref(), repeats, default, now());
