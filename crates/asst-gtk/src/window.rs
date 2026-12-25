@@ -87,27 +87,22 @@ pub fn run(start: Start) {
     app.run::<Window>(());
 }
 
-/// `asst-gtk add`: ask the bus for the `add-task` action, which starts asst
-/// first when it isn't running. The compositor's activation token, when the
-/// command was given one, goes along so the window may take focus.
+/// `asst-gtk add`: activate `add-task` in the asst that is running, or in
+/// the one the bus starts. A launcher never becomes the app itself, and
+/// registering it fails when there is neither. GTK takes the compositor's
+/// activation token out of the environment and sends it along, so the window
+/// may take focus.
 pub fn show_add_card() -> Result<(), glib::Error> {
-    let app_id = crate::devel::app_id();
-    let mut platform: HashMap<&str, glib::Variant> = HashMap::new();
-    if let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN") {
-        platform.insert("activation-token", token.to_variant());
+    let app = gtk::Application::new(
+        Some(crate::devel::app_id()),
+        gio::ApplicationFlags::IS_LAUNCHER,
+    );
+    app.register(None::<&gio::Cancellable>)?;
+    app.activate_action("add-task", None);
+    // Sent from another thread, which ends with this process.
+    if let Some(bus) = app.dbus_connection() {
+        bus.flush_sync(None::<&gio::Cancellable>)?;
     }
-    let no_parameter: Vec<glib::Variant> = Vec::new();
-    gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)?.call_sync(
-        Some(app_id),
-        &format!("/{}", app_id.replace('.', "/")),
-        "org.freedesktop.Application",
-        "ActivateAction",
-        Some(&("add-task", no_parameter, platform).to_variant()),
-        None,
-        gio::DBusCallFlags::NONE,
-        -1,
-        None::<&gio::Cancellable>,
-    )?;
     Ok(())
 }
 
