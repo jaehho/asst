@@ -4292,7 +4292,21 @@ impl Window {
         if page == "signin" {
             self.render_sign_in(w);
         }
+        let turned = w.stack.visible_child_name().as_deref() != Some(page);
+        let was = w.stack.visible_child();
+        let focus = gtk::prelude::GtkWindowExt::focus(&w.window);
+        let on_page = focus.is_some() && focus == was;
         w.stack.set_visible_child_name(page);
+        // The stack takes the focus along from what is in a page, but not from
+        // the page itself, the list's empty area. It would go on to a toast's
+        // button, and a toast with the focus stays, with all later ones
+        // waiting behind it.
+        if turned
+            && on_page
+            && let Some(shown) = w.stack.visible_child()
+        {
+            shown.child_focus(gtk::DirectionType::TabForward);
+        }
         w.view_button.set_visible(page == "tasks");
         // The ⋮ menu is a list's: select, edit, delete.
         w.more_button
