@@ -1,5 +1,5 @@
-//! asst-gtk: the window (default; `--background` starts it in the tray) and
-//! `quick-add`, both clients of asstd.
+//! asst-gtk: the window (default; `--background` starts it in the tray, `add`
+//! shows it with the add card open) and `quick-add`, both clients of asstd.
 
 mod addcard;
 mod client;
@@ -39,7 +39,7 @@ pub fn load_icons() {
     }
 }
 
-const USAGE: &str = "usage: asst-gtk [--background | quick-add]";
+const USAGE: &str = "usage: asst-gtk [--background | add | quick-add]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,6 +48,7 @@ fn main() {
         Some("--background") => window::run(window::Start::Background),
         // What the D-Bus service file runs.
         Some("--gapplication-service") => window::run(window::Start::Service),
+        Some("add") => std::process::exit(window::show_add_card().into()),
         Some("quick-add") => quick_add::run(),
         Some("-h" | "--help") => println!("{USAGE}"),
         Some(other) => {

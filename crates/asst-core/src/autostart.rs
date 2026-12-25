@@ -1,4 +1,4 @@
-//! Starting at login, as something the user turns on, the way steno does it:
+//! Starting at login, as something the user turns on:
 //! one XDG autostart entry, written when "Start at login" (Preferences, or
 //! `asst autostart on`) is switched on and removed when it is switched off.
 //! Hyprland, sway and niri don't run those unless the session was started

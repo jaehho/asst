@@ -8,15 +8,18 @@
 //! the next rebuild until these have played. GTK's own setting (reduced
 //! motion) turns all of it off.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, glib};
 
 /// A row opening or folding, and a task growing into its card.
 pub const ROW_MS: u32 = 220;
+
+/// How long a rebuilt column may take to find its layout.
+const SETTLE: Duration = Duration::from_millis(150);
 
 /// More rows than this arriving or leaving at once (a sync, a filter) just
 /// show up, instead of a crowd of them sliding.
@@ -52,7 +55,7 @@ pub fn few(arriving: usize, leaving: usize) -> bool {
 /// from what was on screen.
 pub fn after_frame(widget: &impl IsA<gtk::Widget>, f: impl FnOnce() + 'static) {
     let f = RefCell::new(Some(f));
-    let ticks = std::cell::Cell::new(0);
+    let ticks = Cell::new(0);
     widget.add_tick_callback(move |_, _| {
         ticks.set(ticks.get() + 1);
         if ticks.get() < 2 {
@@ -62,6 +65,30 @@ pub fn after_frame(widget: &impl IsA<gtk::Widget>, f: impl FnOnce() + 'static) {
             f();
         }
         glib::ControlFlow::Break
+    });
+}
+
+/// Keep `card` in the column's view while its revealer opens and the rebuilt
+/// column settles: until then its place and height are not the final ones.
+/// The time runs from the first frame, which a window just shown draws late.
+pub fn follow(card: &impl IsA<gtk::Widget>) {
+    let until = Cell::new(None);
+    card.add_tick_callback(move |card, _| {
+        let end = until
+            .get()
+            .unwrap_or_else(|| Instant::now() + lasts(ROW_MS) + SETTLE);
+        until.set(Some(end));
+        if let Some(viewport) = card
+            .ancestor(gtk::Viewport::static_type())
+            .and_downcast::<gtk::Viewport>()
+        {
+            viewport.scroll_to(card, None);
+        }
+        if Instant::now() < end {
+            glib::ControlFlow::Continue
+        } else {
+            glib::ControlFlow::Break
+        }
     });
 }
 

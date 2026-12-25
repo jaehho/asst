@@ -253,6 +253,18 @@ pub fn popovers_open() -> bool {
     OPEN.with(|o| o.get() > 0)
 }
 
+/// Close the popover opened last, and any it was opened from.
+pub fn close_popovers() {
+    let mut open = last_popover();
+    while let Some(p) = open {
+        p.popdown();
+        open = p
+            .parent()
+            .and_then(|w| w.ancestor(gtk::Popover::static_type()))
+            .and_downcast();
+    }
+}
+
 pub fn when_popovers_close(f: impl Fn() + 'static) {
     WHEN_CLOSED.with(|w| *w.borrow_mut() = Some(Box::new(f)));
 }
