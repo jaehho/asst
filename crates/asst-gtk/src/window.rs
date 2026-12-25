@@ -755,7 +755,8 @@ fn toast(w: &Widgets, text: &str) {
 }
 
 /// A toast that is there until it is dismissed or its button is pressed.
-fn stay(w: &Widgets, text: &str, button: &str, act: impl Fn() + 'static) {
+/// Not over a held delete's toast, whose delete goes out only as it ends.
+fn stay(w: &Widgets, delete_held: bool, text: &str, button: &str, act: impl Fn() + 'static) {
     let toast = adw::Toast::builder()
         .title(glib::markup_escape_text(text))
         .button_label(button)
@@ -764,7 +765,11 @@ fn stay(w: &Widgets, text: &str, button: &str, act: impl Fn() + 'static) {
     toast.connect_button_clicked(move |_| act());
     let staying = w.staying.clone();
     toast.connect_dismissed(move |_| staying.set(staying.get() - 1));
-    add_toast(w, toast);
+    if delete_held {
+        w.toasts.add_toast(toast);
+    } else {
+        add_toast(w, toast);
+    }
     w.staying.set(w.staying.get() + 1);
 }
 
@@ -2711,7 +2716,7 @@ impl Component for Window {
                     Ok(()) => {
                         if let Some(back) = edit.back() {
                             let said = self.changed_too(&back);
-                            stay(w, &said, "Use the Other", move || {
+                            stay(w, self.delete_held(), &said, "Use the Other", move || {
                                 tx.emit(Msg::TakeBack(Box::new(back.clone())));
                             });
                         }
@@ -2720,7 +2725,7 @@ impl Component for Window {
                     Err(_) => {
                         let (window, text) = (w.window.downgrade(), edit.text());
                         let said = format!("Not saved: {}", quoted(&text));
-                        stay(w, &said, "Copy Text", move || {
+                        stay(w, self.delete_held(), &said, "Copy Text", move || {
                             if let Some(window) = window.upgrade() {
                                 window.clipboard().set_text(&text);
                             }
@@ -2956,6 +2961,11 @@ impl Component for Window {
 }
 
 impl Window {
+    /// Whether a delete waits for its toast to end.
+    fn delete_held(&self) -> bool {
+        self.hidden.values().any(Option::is_some)
+    }
+
     fn now(&self) -> DateTime<Tz> {
         Utc::now().with_timezone(&self.zone)
     }

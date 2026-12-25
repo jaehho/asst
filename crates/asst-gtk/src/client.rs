@@ -211,7 +211,11 @@ pub fn edit_moved(
             Ok(answer) => return read(&answer),
             Err(e) => e,
         };
-        if LEAVING.initialized() || get(&href).await.is_ok() {
+        let still_there = tokio::select! {
+            task = get(&href) => task.is_ok(),
+            _ = LEAVING.wait() => true,
+        };
+        if still_there {
             return Err(refused);
         }
         read(&send::<_, String>("Edit", (uid, raw)).await?)
