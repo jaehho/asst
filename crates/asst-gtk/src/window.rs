@@ -16,7 +16,7 @@ use asst_core::api::{
 };
 use asst_core::fmt;
 use asst_core::github::plain_lines;
-use asst_core::store::{Query, TextField, View};
+use asst_core::store::{Query, StoreError, TextField, View};
 use asst_core::time::When;
 use chrono::{DateTime, Duration as Days, NaiveDate, Timelike, Utc};
 use chrono_tz::Tz;
@@ -487,6 +487,8 @@ pub enum Cmd {
     ReplacedIn(ReplacedText, client::Result<Option<Box<TaskView>>>),
     /// asstd's answer to `Msg::Restore`, with what `times_sent` was then.
     Restored(ReplacedText, u32, client::Result<Box<RestoredNotes>>),
+    /// asstd's answer to a task's delete, with its href.
+    Deleted(String, client::Result<()>),
     /// A list was deleted on the server: its href, and what to say.
     ListDeleted(String, client::Result<String>),
     Completed(String, client::Result<TaskView>),
@@ -590,6 +592,8 @@ pub struct Window {
     /// The open task's card is folding; its row comes back after.
     folding: Option<String>,
     refocus: Refocus,
+    /// The focus was on the column itself when another page took its place.
+    left_column: bool,
     adding: Option<Target>,
     /// The add card is folding away.
     add_folding: bool,
@@ -1387,6 +1391,7 @@ impl Component for Window {
             expand: false,
             folding: None,
             refocus: Refocus::Keep,
+            left_column: false,
             adding: None,
             add_folding: false,
             add_once_loaded: false,
@@ -1771,14 +1776,7 @@ impl Component for Window {
                 self.hidden.insert(href, Some(toast.clone()));
                 add_toast(w, toast);
             }
-            Msg::Undelete(href) => {
-                self.hidden.remove(&href);
-                // asstd is asked again about each, so one whose task was
-                // deleted meanwhile is dropped then.
-                for old in self.under_delete.drain(..) {
-                    sender.command_sender().emit(Cmd::Replaced(old));
-                }
-            }
+            Msg::Undelete(href) => self.unhide(&sender, &href),
             Msg::DeleteNow(href) => {
                 if self.hidden.contains_key(&href)
                     && self
@@ -1788,9 +1786,7 @@ impl Component for Window {
                         .any(|t| t.href == href)
                 {
                     let deleted = client::delete(&href);
-                    sender.oneshot_command(async move {
-                        Cmd::Toast(deleted.await.map(|()| String::new()))
-                    });
+                    sender.oneshot_command(async move { Cmd::Deleted(href, deleted.await) });
                 }
             }
             Msg::Duplicate(href) => {
@@ -2118,9 +2114,7 @@ impl Component for Window {
             Msg::Unadd(href) => {
                 self.hidden.insert(href.clone(), None);
                 let deleted = client::delete(&href);
-                sender.oneshot_command(
-                    async move { Cmd::Toast(deleted.await.map(|()| String::new())) },
-                );
+                sender.oneshot_command(async move { Cmd::Deleted(href, deleted.await) });
             }
             Msg::OpenUrl(url) => {
                 gtk::UriLauncher::new(&url).launch(
@@ -2864,6 +2858,16 @@ impl Component for Window {
                     self.reload(&sender);
                 }
             },
+            Cmd::Deleted(href, result) => {
+                if let Err(e) = result {
+                    // Gone already is what he asked for.
+                    if e != StoreError::NotFound(href.clone()).to_string() {
+                        toast(w, &e);
+                    }
+                    self.unhide(&sender, &href);
+                    self.reload(&sender);
+                }
+            }
             Cmd::Typed(edit, result) => {
                 let here = w.editor.answered(&edit, result.is_ok());
                 match result {
@@ -3185,6 +3189,16 @@ impl Component for Window {
 }
 
 impl Window {
+    /// Show a task whose delete was undone or failed.
+    fn unhide(&mut self, sender: &ComponentSender<Self>, href: &str) {
+        self.hidden.remove(href);
+        // asstd is asked again about each, so one whose task was deleted
+        // meanwhile is dropped then.
+        for old in self.under_delete.drain(..) {
+            sender.command_sender().emit(Cmd::Replaced(old));
+        }
+    }
+
     /// Whether a delete waits for its toast to end.
     fn delete_held(&self) -> bool {
         self.hidden.values().any(Option::is_some)
@@ -4284,7 +4298,27 @@ impl Window {
         if page == "signin" {
             self.render_sign_in(w);
         }
+        let turned = w.stack.visible_child_name().as_deref() != Some(page);
+        let was = w.stack.visible_child();
+        let focus = gtk::prelude::GtkWindowExt::focus(&w.window);
+        let on_page = focus.is_some() && focus == was;
+        let in_page = focus.is_some_and(|f| f.is_ancestor(&w.stack));
         w.stack.set_visible_child_name(page);
+        // The stack takes the focus along from what is in a page, but not from
+        // the page itself, the list's empty area. It would go on to a toast's
+        // button, and a toast with the focus stays, with all later ones
+        // waiting behind it.
+        if turned && page == "tasks" {
+            if std::mem::take(&mut self.left_column) && in_page {
+                w.scroller.grab_focus();
+            }
+        } else if turned
+            && on_page
+            && let Some(shown) = w.stack.visible_child()
+        {
+            self.left_column = true;
+            shown.child_focus(gtk::DirectionType::TabForward);
+        }
         w.view_button.set_visible(page == "tasks");
         // The ⋮ menu is a list's: select, edit, delete.
         w.more_button
@@ -4708,6 +4742,13 @@ impl Window {
             }
         }
 
+        // From the bar's buttons too the focus would go on to a toast's.
+        if !self.select_mode
+            && gtk::prelude::GtkWindowExt::focus(&w.window)
+                .is_some_and(|f| f.is_ancestor(&w.select_revealer))
+        {
+            w.scroller.grab_focus();
+        }
         w.select_revealer.set_reveal_child(self.select_mode);
         w.select_label.set_text(&match self.selected.len() {
             0 => "Select tasks".to_string(),
