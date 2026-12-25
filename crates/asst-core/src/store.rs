@@ -618,8 +618,10 @@ impl Store {
     /// Store the server's copy of a resource. Unsent edits are re-applied on
     /// top of it, but for those the server copy already shows (a write whose
     /// response was lost). A row waiting to be deleted stays so, unless the
-    /// resource is another task by now. A new task of ours that wanted the
-    /// same file name gets another. Returns false when it is not a task.
+    /// resource is another task by now; when that delete is half of a move,
+    /// the row it moved to takes this copy as well. A new task of ours that
+    /// wanted the same file name gets another. Returns false when it is not a
+    /// task.
     pub fn put_server(
         &mut self,
         list: &str,
@@ -647,34 +649,19 @@ impl Store {
             .transpose()?;
         // The edits of a deleted or unsent task are not for the one that has
         // its file name.
-        let existing: Option<(String, String)> = self
-            .conn
-            .query_row(
-                "SELECT base, edits FROM tasks
-                 WHERE href = ?1 AND (uid = ?2 OR (deleted = 0 AND etag IS NOT NULL))",
-                [href, &server_task.uid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (edits, ics, task) = match existing {
-            Some((base, edits_json)) if edits_json != "[]" => {
-                let mut edits: Vec<Edit> = serde_json::from_str(&edits_json)
-                    .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-                let shown = already_shown(&base, &edits, &server_task, now, self.zone);
-                edits.drain(..shown);
-                let mut rebased = ical.clone();
-                match task::apply(&mut rebased, &edits, now, self.zone) {
-                    Ok(()) => {
-                        let t = Task::from_ical(&rebased).unwrap_or(server_task);
-                        (edits, rebased.to_string(), t)
-                    }
-                    // The edits no longer make sense on this copy: the server wins.
-                    Err(_) => (Vec::new(), data.to_string(), server_task),
-                }
-            }
-            _ => (Vec::new(), data.to_string(), server_task),
-        };
-        let edits_json = serde_json::to_string(&edits).expect("edits serialize");
+        let existing = self.waiting(
+            "href = ?1 AND (uid = ?2 OR (deleted = 0 AND etag IS NOT NULL))",
+            [href, &server_task.uid],
+        )?;
+        let (edits, ics, task) = self.rebased(&ical, existing.as_ref(), now)?;
+        let moved_to = self.waiting(
+            "uid = ?2 AND deleted = 0 AND etag IS NULL
+             AND EXISTS (SELECT 1 FROM tasks WHERE href = ?1 AND uid = ?2 AND deleted = 1)",
+            [href, &server_task.uid],
+        )?;
+        let moved = moved_to
+            .map(|to| Ok::<_, StoreError>((self.rebased(&ical, Some(&to), now)?, to.href)))
+            .transpose()?;
         let tx = self.conn.transaction()?;
         if let Some(other) = new_name {
             for table in ["tasks", "fired", "snoozed"] {
@@ -690,11 +677,62 @@ impl Store {
              ON CONFLICT(href) DO UPDATE SET list = excluded.list, uid = excluded.uid, etag = excluded.etag,
                base = excluded.base, edits = excluded.edits, ics = excluded.ics,
                deleted = tasks.deleted AND tasks.uid = excluded.uid",
-            params![href, list, task.uid, etag, data, edits_json, ics],
+            params![href, list, task.uid, etag, data, edits, ics],
         )?;
         write_derived(&tx, href, &task, self.zone)?;
+        if let Some(((edits, ics, task), to)) = moved {
+            tx.execute(
+                "UPDATE tasks SET base = ?2, edits = ?3, ics = ?4 WHERE href = ?1",
+                params![to, data, edits, ics],
+            )?;
+            write_derived(&tx, &to, &task, self.zone)?;
+        }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The edits waiting in the first row that fits.
+    fn waiting(&self, fits: &str, params: [&str; 2]) -> Result<Option<Waiting>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT href, base, edits FROM tasks WHERE {fits} ORDER BY rowid LIMIT 1"
+        ))?;
+        let row: Option<(String, String, String)> = stmt
+            .query_row(params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        row.map(|(href, base, edits)| {
+            let edits =
+                serde_json::from_str(&edits).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+            Ok(Waiting { href, base, edits })
+        })
+        .transpose()
+    }
+
+    /// A row's edits, object and task once the server has `ical`: the edits
+    /// it does not show yet, on top of it.
+    fn rebased(
+        &self,
+        ical: &Ical,
+        waiting: Option<&Waiting>,
+        now: DateTime<Utc>,
+    ) -> Result<(String, String, Task)> {
+        let parsed = |ical: &Ical| {
+            Task::from_ical(ical).ok_or_else(|| StoreError::Corrupt("not a task".into()))
+        };
+        let server = parsed(ical)?;
+        let mut edits = Vec::new();
+        if let Some(w) = waiting {
+            let shown = already_shown(&w.base, &w.edits, &server, now, self.zone);
+            edits.extend_from_slice(&w.edits[shown..]);
+        }
+        let mut rebased = ical.clone();
+        if task::apply(&mut rebased, &edits, now, self.zone).is_err() {
+            // The edits no longer make sense on this copy: the server wins.
+            edits.clear();
+            rebased = ical.clone();
+        }
+        let edits = serde_json::to_string(&edits).expect("edits serialize");
+        let task = parsed(&rebased)?;
+        Ok((edits, rebased.to_string(), task))
     }
 
     // -- events: read-only, the server's copy and nothing else ---------------
@@ -909,11 +947,20 @@ impl Store {
     }
 
     pub fn pending(&self) -> Result<Vec<Pending>> {
-        let mut stmt = self.conn.prepare_cached(
+        self.pending_where("TRUE", [])
+    }
+
+    /// What of one row has to go, if anything still does.
+    pub fn pending_at(&self, href: &str) -> Result<Option<Pending>> {
+        Ok(self.pending_where("href = ?1", [href])?.pop())
+    }
+
+    fn pending_where(&self, fits: &str, params: impl rusqlite::Params) -> Result<Vec<Pending>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT href, list, uid, etag, ics, edits, deleted FROM tasks
-             WHERE etag IS NULL OR edits != '[]' OR deleted = 1 ORDER BY rowid",
-        )?;
-        let rows = stmt.query_map([], |r| {
+             WHERE {fits} AND (etag IS NULL OR edits != '[]' OR deleted = 1) ORDER BY rowid"
+        ))?;
+        let rows = stmt.query_map(params, |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1115,8 +1162,18 @@ impl Store {
             href: free_name(list, &task.uid, |name| self.name_taken(name, &task.uid))?,
             list: list.to_string(),
             task,
+            base: ical.to_string(),
+            edits: "[]".into(),
             ics: ical.to_string(),
         })
+    }
+
+    /// Whether a list takes changes.
+    pub fn writable(&self, list: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM lists WHERE href = ?1 AND writable = 1")?;
+        Ok(stmt.exists([list])?)
     }
 
     fn has_row(&self, href: &str) -> Result<bool> {
@@ -1177,7 +1234,9 @@ impl Store {
     }
 
     /// Move to another list: a new resource there with the same UID, and a
-    /// delete here. CalDAV has MOVE, but not every client copes with it.
+    /// delete here. CalDAV has MOVE, but not every client copes with it. The
+    /// new row keeps apart what was edited here since the server's copy, so
+    /// that it can still take what another client changed on the old one.
     pub fn move_to(&mut self, href: &str, list: &str) -> Result<Row> {
         let target = self.find_list(list)?;
         let row = self
@@ -1189,12 +1248,16 @@ impl Store {
         if !target.writable {
             return Err(StoreError::ReadOnly(target.name));
         }
-        let ics: String =
-            self.conn
-                .query_row("SELECT ics FROM tasks WHERE href = ?1", [href], |r| {
-                    r.get(0)
-                })?;
-        let moved = self.unsent(&target.href, &Ical::parse(&ics))?;
+        let (base, edits, ics): (String, String, String) = self.conn.query_row(
+            "SELECT base, edits, ics FROM tasks WHERE href = ?1",
+            [href],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let moved = Unsent {
+            base,
+            edits,
+            ..self.unsent(&target.href, &Ical::parse(&ics))?
+        };
         let tx = self.conn.transaction()?;
         insert_unsent(&tx, &moved, self.zone)?;
         mark_deleted(&tx, href)?;
@@ -1790,6 +1853,14 @@ fn remove_list_rows(conn: &Connection, href: &str) -> Result<bool> {
     Ok(conn.execute("DELETE FROM lists WHERE href = ?1", [href])? > 0)
 }
 
+/// The edits of a row that the server may not have, and the copy they were
+/// made on.
+struct Waiting {
+    href: String,
+    base: String,
+    edits: Vec<Edit>,
+}
+
 /// A task as an edit leaves it: its row's list, and what the row will hold.
 struct Edited {
     list: String,
@@ -1811,14 +1882,16 @@ struct Unsent {
     href: String,
     list: String,
     task: Task,
+    base: String,
+    edits: String,
     ics: String,
 }
 
 fn insert_unsent(conn: &Connection, new: &Unsent, zone: Tz) -> Result<()> {
     conn.execute(
         "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
-         VALUES (?1, ?2, ?3, NULL, ?4, '[]', ?4, '', '', 0, '{}')",
-        params![new.href, new.list, new.task.uid, new.ics],
+         VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, '', '', 0, '{}')",
+        params![new.href, new.list, new.task.uid, new.base, new.edits, new.ics],
     )?;
     write_derived(conn, &new.href, &new.task, zone)
 }

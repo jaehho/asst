@@ -128,12 +128,30 @@ pub async fn push<R: Remote>(
     remote: &R,
     report: &mut Report,
 ) -> Result<(), SyncError> {
-    let pending = lock(store).pending()?;
-    for p in pending {
+    let queue = lock(store).pending()?;
+    let mut held = HashSet::new();
+    for Pending { href, .. } in queue {
+        // Read again: he may have edited it since, and sending another row
+        // may have changed this one.
+        let Some(p) = lock(store).pending_at(&href)? else {
+            continue;
+        };
+        if p.op == Op::Create && held.contains(&p.uid) {
+            continue;
+        }
         match push_one(store, remote, &p, true).await {
             Ok(()) => report.pushed += 1,
             Err(SyncError::Remote(e)) if e.is_fatal() => return Err(e.into()),
-            Err(e) => report.problems.push(format!("sending {}: {e}", p.href)),
+            Err(e) => {
+                report.problems.push(format!("sending {}: {e}", p.href));
+                // A moved task waits until its old file is gone, since what
+                // the phone changes there can only be taken along until it is
+                // sent. From a list that takes no deletes it would wait for
+                // ever.
+                if p.op == Op::Delete && lock(store).writable(&p.list)? {
+                    held.insert(p.uid);
+                }
+            }
         }
     }
     Ok(())
@@ -169,12 +187,14 @@ async fn push_one<R: Remote>(
             if matches!(sent, Err(RemoteError::Conflict)) {
                 sent = match fetch_one(remote, p).await {
                     Ok(None) => Ok(()),
-                    Ok(Some(f)) if !is_task(&f, &p.uid) => {
+                    Ok(Some(f)) => {
                         lock(store).put_server(&p.list, &f.href, &f.etag, &f.data, Utc::now())?;
-                        return Ok(());
+                        if !is_task(&f, &p.uid) {
+                            return Ok(());
+                        }
+                        // Changed elsewhere since it was read; the delete still stands.
+                        remote.delete(&p.href, &f.etag).await
                     }
-                    // Changed elsewhere since it was read; the delete still stands.
-                    Ok(Some(f)) => remote.delete(&p.href, &f.etag).await,
                     Err(e) => Err(e),
                 };
             }
@@ -201,10 +221,7 @@ async fn push_one<R: Remote>(
                         return Err(RemoteError::NotFound.into());
                     };
                     lock(store).put_server(&p.list, &f.href, &f.etag, &f.data, Utc::now())?;
-                    let again = lock(store)
-                        .pending()?
-                        .into_iter()
-                        .find(|q| q.href == p.href);
+                    let again = lock(store).pending_at(&p.href)?;
                     if let (true, Some(q)) = (retry, again) {
                         return Box::pin(push_one(store, remote, &q, false)).await;
                     }
@@ -471,6 +488,13 @@ pub(crate) mod fake {
                 .objects
                 .get(href)
                 .map(|(_, d)| d.clone())
+        }
+
+        /// Every file of every list: its href and what is in it.
+        pub fn files(&self) -> Vec<(String, String)> {
+            let lists = self.lists.lock().unwrap();
+            let objects = lists.values().flat_map(|c| &c.objects);
+            objects.map(|(h, (_, d))| (h.clone(), d.clone())).collect()
         }
 
         /// Whether the list has a task of the same UID under another name.
@@ -1000,6 +1024,70 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         assert!(server.data(&new.href).unwrap().contains("Not mine"));
         let mine = store.lock().unwrap().find(&new.task.uid).unwrap();
         assert!(server.data(&mine.href).unwrap().contains("Mine"));
+    }
+
+    /// The one file the server has of task A, and the one row here.
+    fn only_a(store: &Mutex<Store>, server: &Server) -> (String, Task) {
+        let of_a = |data: &str| {
+            let task = Task::from_ical(&Ical::parse(data)).unwrap();
+            (task.uid == "A").then_some(task)
+        };
+        let mut there = server
+            .files()
+            .into_iter()
+            .filter_map(|(href, data)| Some((href, of_a(&data)?)));
+        let (href, task) = there.next().unwrap();
+        assert_eq!(there.next(), None, "twice on the server");
+        let s = store.lock().unwrap();
+        let mut here = s.list_tasks(LIST).unwrap();
+        here.extend(s.list_tasks(WORK).unwrap());
+        here.retain(|r| r.task.uid == "A");
+        assert_eq!(here.len(), 1, "once here");
+        assert_eq!((&here[0].href, &here[0].task), (&href, &task));
+        (href, task)
+    }
+
+    #[tokio::test]
+    async fn a_move_takes_along_what_the_phone_changed() {
+        const A: &str = "/cal/inbox/A.ics";
+        let daily = |summary| {
+            phone_task("A", summary).replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO")
+        };
+        for route in [vec!["Work"], vec!["Work", "Inbox"]] {
+            let (store, server) = two_lists().await;
+            server.put_external(A, &daily("From the phone"));
+            settle(&store, &server).await;
+            {
+                let mut s = store.lock().unwrap();
+                s.complete(A, Utc::now()).unwrap();
+                let mut at = A.to_string();
+                for list in &route {
+                    at = s.move_to(&at, list).unwrap().href;
+                }
+                s.edit(&at, &[Edit::Priority(1)], Utc::now()).unwrap();
+            }
+            server.put_external(A, &daily("Renamed on the phone"));
+            settle(&store, &server).await;
+            let (href, task) = only_a(&store, &server);
+            assert_eq!(href.starts_with(WORK), route.len() == 1);
+            assert_eq!(task.summary, "Renamed on the phone");
+            // What was done here stays too, and is done once.
+            assert_eq!(task.priority, 1);
+            let next = NaiveDate::from_ymd_opt(2026, 9, 15).unwrap();
+            assert_eq!(task.due, Some(When::Date { date: next }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_wins_over_a_delete_on_the_phone() {
+        let (store, server) = two_lists().await;
+        {
+            let mut s = store.lock().unwrap();
+            s.move_to("/cal/inbox/A.ics", "Work").unwrap();
+        }
+        server.remove_external("/cal/inbox/A.ics");
+        settle(&store, &server).await;
+        assert!(only_a(&store, &server).0.starts_with(WORK));
     }
 
     #[tokio::test]
