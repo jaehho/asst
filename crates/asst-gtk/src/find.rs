@@ -29,7 +29,8 @@ enum Hit {
 fn bold(text: &str, q: &str) -> String {
     let lower = text.to_lowercase();
     // Lowercasing changed where characters are: no bold rather than wrong bold.
-    if q.is_empty() || lower.len() != text.len() {
+    let starts = |s: &str| s.char_indices().map(|(i, _)| i).collect::<Vec<_>>();
+    if q.is_empty() || lower.len() != text.len() || starts(&lower) != starts(text) {
         return glib::markup_escape_text(text).to_string();
     }
     let mut out = String::new();
@@ -561,6 +562,13 @@ mod tests {
         let mut prefs = Prefs::default();
         prefs.hide_view(&Nav::Inbox);
         prefs
+    }
+
+    #[test]
+    fn a_match_is_bold_only_where_lowercasing_moves_no_character() {
+        assert_eq!(bold("Call the 은행", "은행"), "Call the <b>은행</b>");
+        // İ grows by a byte and ẞ shrinks by one.
+        assert_eq!(bold("İẞ", "ß"), "İẞ");
     }
 
     #[test]

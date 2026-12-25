@@ -1839,8 +1839,9 @@ pub fn parse_time(text: &str) -> Option<NaiveTime> {
     let (h, m) = match body.split_once([':', '.']) {
         Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
         None if body.len() >= 3 => {
-            let split = body.len() - 2;
-            (body[..split].parse().ok()?, body[split..].parse().ok()?)
+            // `9시` has no character boundary two bytes from its end.
+            let (h, m) = body.split_at_checked(body.len() - 2)?;
+            (h.parse().ok()?, m.parse().ok()?)
         }
         None => (body.parse().ok()?, 0),
     };
@@ -2638,6 +2639,10 @@ mod tests {
         assert_eq!(parse_time("930"), t(9, 30));
         assert_eq!(parse_time("12am"), t(0, 0));
         assert_eq!(parse_time("noon"), None);
+        // What an input method in Hangul mode makes of `9` and `5pm`.
+        assert_eq!(parse_time("9시"), None);
+        assert_eq!(parse_time("5ㅔㅡ"), None);
+        assert_eq!(parse_time("내일 8am"), None);
     }
 
     #[test]
