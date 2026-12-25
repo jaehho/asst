@@ -13,6 +13,7 @@ use std::time::Duration;
 use asst_core::api::{Change, ListView, TaskView};
 use asst_core::fmt;
 use asst_core::nominatim::Place;
+use asst_core::store::TextField;
 use asst_core::task::{Task, priority_level};
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, gdk, glib, pango};
@@ -81,6 +82,13 @@ pub struct TypedEdit {
 impl TypedEdit {
     pub fn text(&self) -> String {
         words_in(&self.change)
+    }
+
+    pub fn field(&self) -> TextField {
+        match self.change.summary {
+            Some(_) => TextField::Title,
+            None => TextField::Notes,
+        }
     }
 
     /// The edit that puts back what this one replaced.

@@ -271,6 +271,9 @@ pub struct RestoredNotes {
     pub changed: bool,
     /// The log row that keeps the text the task had until now, if any.
     pub kept: Option<i64>,
+    /// The text the task had until now.
+    #[serde(default)]
+    pub was: String,
 }
 
 /// A GitHub repo whose issues are synced with a list.

@@ -1121,6 +1121,7 @@ Labels
                 field,
                 changed,
                 kept,
+                was: String::new(),
             };
             restored_text(&plain(), &done)
         };

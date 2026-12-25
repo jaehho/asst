@@ -1084,6 +1084,7 @@ impl Daemon {
                 field: old.field,
                 changed: false,
                 kept: None,
+                was: now,
             });
         }
         let list = store.find_list(&row.list)?;
@@ -1096,7 +1097,7 @@ impl Daemon {
             Some(notes) => {
                 let text = format!("replaced the notes of {title:?} with those kept in row {id}");
                 let lost = ReplacedNotes {
-                    notes: now,
+                    notes: now.clone(),
                     ..notes
                 };
                 let repo = &logged.repo;
@@ -1107,7 +1108,7 @@ impl Daemon {
             None => {
                 let text = format!("replaced the title {title:?} with the one kept in row {id}");
                 let lost = Replaced {
-                    text: now,
+                    text: now.clone(),
                     ..old.clone()
                 };
                 Some(store.log_replaced(&row.list, &lost, &text, "cli")?)
@@ -1122,6 +1123,7 @@ impl Daemon {
             field: old.field,
             changed: true,
             kept,
+            was: now,
         })
     }
 
@@ -2023,6 +2025,7 @@ mod tests {
             assert_eq!(done.kept, Some(end));
             let kept = Replaced::of(&daemon.link_log("", 1).unwrap()[0]).unwrap();
             assert_eq!((kept.field, kept.text.as_str()), (old.field, his));
+            assert_eq!(done.was, his);
         }
         let task = daemon.store().get(HREF).unwrap().unwrap().task;
         assert_eq!(task.summary, "Phone");

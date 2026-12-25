@@ -206,8 +206,8 @@ pub enum Msg {
     Typed(Box<TypedEdit>),
     /// Put back the words elsewhere that a typed edit replaced.
     TakeBack(Box<TypedEdit>),
-    /// Put back the words that a row of asstd's log keeps.
-    Restore(i64),
+    /// Put back words that asstd's log keeps.
+    Restore(ReplacedText),
     EditMany(Vec<(String, Change)>),
     /// New custom-order numbers after a drag.
     Reorder(Vec<(String, i64)>),
@@ -483,10 +483,10 @@ pub enum Cmd {
     Typed(Box<TypedEdit>, client::Result<()>),
     /// A sync replaced a text that was changed elsewhere.
     Replaced(ReplacedText),
-    /// The task it is in, if there still is one.
-    ReplacedIn(ReplacedText, Option<Box<TaskView>>),
-    /// asstd's answer to `Msg::Restore`.
-    Restored(client::Result<Box<RestoredNotes>>),
+    /// The task it is in, `None` when there is none any more.
+    ReplacedIn(ReplacedText, client::Result<Option<Box<TaskView>>>),
+    /// asstd's answer to `Msg::Restore`, with what `times_sent` was then.
+    Restored(ReplacedText, u32, client::Result<Box<RestoredNotes>>),
     /// A list was deleted on the server: its href, and what to say.
     ListDeleted(String, client::Result<String>),
     Completed(String, client::Result<TaskView>),
@@ -610,6 +610,10 @@ pub struct Window {
     serial: u64,
     /// Deleted tasks, each with the Undo toast its delete waits for, if any.
     hidden: HashMap<String, Option<adw::Toast>>,
+    /// Lost texts of tasks in `hidden`, offered once the delete is undone.
+    under_delete: Vec<ReplacedText>,
+    /// How often a typed text was sent, by the task's UID and the field.
+    sent: HashMap<(String, TextField), u32>,
     load_generation: u64,
     completed_generation: u64,
     blocks_generation: u64,
@@ -1394,6 +1398,8 @@ impl Component for Window {
             settle_until: None,
             serial: 0,
             hidden: HashMap::new(),
+            under_delete: Vec::new(),
+            sent: HashMap::new(),
             load_generation: 0,
             completed_generation: 0,
             blocks_generation: 0,
@@ -1693,14 +1699,17 @@ impl Component for Window {
                 }
                 self.send_typed(&sender, edit);
             }
-            Msg::Restore(row) => {
+            Msg::Restore(old) => {
                 // First, so that asstd keeps it too when it puts the others
                 // back.
                 for edit in w.editor.pending_edits() {
                     self.send_typed(&sender, Box::new(edit));
                 }
-                let restored = client::restore_notes(row);
-                sender.oneshot_command(async move { Cmd::Restored(restored.await.map(Box::new)) });
+                let sent = self.times_sent(&old);
+                let restored = client::restore_notes(old.row);
+                sender.oneshot_command(async move {
+                    Cmd::Restored(old, sent, restored.await.map(Box::new))
+                });
             }
             Msg::Edit(href, change) => {
                 let edited = client::edit(&href, &change);
@@ -1764,6 +1773,11 @@ impl Component for Window {
             }
             Msg::Undelete(href) => {
                 self.hidden.remove(&href);
+                // asstd is asked again about each, so one whose task was
+                // deleted meanwhile is dropped then.
+                for old in self.under_delete.drain(..) {
+                    sender.command_sender().emit(Cmd::Replaced(old));
+                }
             }
             Msg::DeleteNow(href) => {
                 if self.hidden.contains_key(&href)
@@ -2855,11 +2869,7 @@ impl Component for Window {
                 match result {
                     Ok(()) => {
                         if let Some(back) = edit.back() {
-                            let field = match back.change.summary {
-                                Some(_) => TextField::Title,
-                                None => TextField::Notes,
-                            };
-                            let lost = Lost::new(&back.uid, field, &back.text());
+                            let lost = Lost::new(&back.uid, back.field(), &back.text());
                             let task = self.find_uid(&back.uid).map(|t| &*t.task.summary);
                             offer(w, self.delete_held(), lost, task, move || {
                                 tx.emit(Msg::TakeBack(Box::new(back.clone())));
@@ -2882,34 +2892,48 @@ impl Component for Window {
             Cmd::Replaced(old) => {
                 sender.oneshot_command(async move {
                     let task = client::known(&old.uid).await;
-                    Cmd::ReplacedIn(old, task.map(Box::new))
+                    Cmd::ReplacedIn(old, task.map(|t| t.map(Box::new)))
                 });
                 return;
             }
             Cmd::ReplacedIn(old, task) => {
-                if let Some(t) = task.filter(|t| !self.hidden.contains_key(&t.href)) {
+                let task = match &task {
+                    Ok(None) => return,
+                    Ok(Some(t)) => Some(&**t),
+                    Err(_) => self.find_uid(&old.uid),
+                };
+                if task.is_some_and(|t| self.hidden.contains_key(&t.href)) {
+                    self.under_delete.push(old);
+                } else {
                     let lost = Lost::new(&old.uid, old.field, &old.text);
-                    offer(
-                        w,
-                        self.delete_held(),
-                        lost,
-                        Some(&t.task.summary),
-                        move || {
-                            tx.emit(Msg::Restore(old.row));
-                        },
-                    );
+                    let task = task.map(|t| &*t.task.summary);
+                    offer(w, self.delete_held(), lost, task, move || {
+                        tx.emit(Msg::Restore(old.clone()));
+                    });
                 }
             }
-            Cmd::Restored(result) => {
+            Cmd::Restored(old, sent, result) => {
                 match result {
+                    // What was typed since the press has replaced them again.
+                    Ok(_) if self.times_sent(&old) != sent => {
+                        sender.command_sender().emit(Cmd::Replaced(old));
+                    }
                     Ok(done) => {
                         if let Some(row) = done.kept {
                             let title = &*done.task.task.summary;
                             let title = (done.field == TextField::Title).then_some(title);
-                            taken(w, title, move || tx.emit(Msg::Restore(row)));
+                            let his = ReplacedText {
+                                row,
+                                text: done.was,
+                                ..old
+                            };
+                            taken(w, title, move || tx.emit(Msg::Restore(his.clone())));
                         }
                     }
-                    Err(e) => toast(w, &e),
+                    Err(e) => {
+                        toast(w, &e);
+                        sender.command_sender().emit(Cmd::Replaced(old));
+                    }
                 }
                 self.reload(&sender);
             }
@@ -3685,8 +3709,16 @@ impl Window {
         }
     }
 
+    /// How often a typed text was sent for the field that `old` was in.
+    fn times_sent(&self, old: &ReplacedText) -> u32 {
+        let field = (old.uid.clone(), old.field);
+        self.sent.get(&field).copied().unwrap_or_default()
+    }
+
     fn send_typed(&mut self, sender: &ComponentSender<Self>, edit: Box<TypedEdit>) {
         self.apply_typed(&edit);
+        let field = (edit.uid.clone(), edit.field());
+        *self.sent.entry(field).or_default() += 1;
         let edited = client::edit_moved(&edit.href, &edit.uid, &edit.change);
         sender.oneshot_command(async move {
             let r = edited.await.map(|_| ());
