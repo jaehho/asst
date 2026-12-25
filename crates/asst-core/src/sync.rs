@@ -338,7 +338,11 @@ pub async fn pull<R: Remote>(
                 // was read before, or was not due to be read.
                 !read.whole || (read.token.is_some() && read.token.as_ref() != listed)
             }
-            Err(SyncError::Remote(e)) if e.is_fatal() => return Err(e.into()),
+            // The server listed this one, so once that has been so for an hour
+            // of answers, the trouble is its own.
+            Err(SyncError::Remote(e)) if e.is_fatal() && !lock(store).unread(&list.href)? => {
+                return Err(e.into());
+            }
             Err(e) => {
                 report.problems.push(format!("reading {}: {e}", list.name));
                 as_listed.remove(list.href.as_str());
@@ -564,6 +568,9 @@ pub(crate) mod fake {
     type During = Box<dyn FnOnce(&str) + Send>;
     type Happens = Box<dyn FnOnce() + Send>;
 
+    /// In place of a status: no answer at all.
+    pub const TIMES_OUT: u16 = 0;
+
     #[derive(Default)]
     pub struct Server {
         lists: Mutex<BTreeMap<String, Collection>>,
@@ -576,7 +583,8 @@ pub(crate) mod fake {
         pub during_next_write: Mutex<Option<During>>,
         /// The status that answers a delete, in place of doing it.
         pub refuse_deletes: Mutex<Option<u16>>,
-        /// The list that cannot be read for now, and the status that says so.
+        /// The list that cannot be read for now, and the status that says so,
+        /// or `TIMES_OUT`.
         pub unreadable: Mutex<Option<(String, u16)>>,
         /// What happens on this side while the answer to a request, named as
         /// in `requests`, is on its way.
@@ -733,6 +741,7 @@ pub(crate) mod fake {
         fn readable(&self, list: &str) -> Result<(), RemoteError> {
             match &*self.unreadable.lock().unwrap() {
                 Some((l, 404)) if l == list => Err(RemoteError::NotFound),
+                Some((l, TIMES_OUT)) if l == list => Err(RemoteError::Network("timed out".into())),
                 Some((l, status)) if l == list => Err(RemoteError::Status(*status)),
                 _ => Ok(()),
             }
@@ -920,7 +929,7 @@ mod tests {
     use chrono::NaiveDate;
     use chrono_tz::Tz;
 
-    use super::fake::Server;
+    use super::fake::{Server, TIMES_OUT};
     use super::*;
     use crate::caldav::RemoteList;
     use crate::store::{SERVER_TIME, TextField};
@@ -1873,13 +1882,13 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         server.add_list("/cal/errands/", "Errands");
         server.add_list(BAD, "Bad");
         *server.unreadable.lock().unwrap() = Some((BAD.into(), status));
-        sync(&store, &server).await.unwrap();
+        assert_eq!(sync(&store, &server).await.is_err(), status == TIMES_OUT);
         (store, server)
     }
 
     #[tokio::test]
     async fn what_waits_goes_on_when_a_list_could_not_be_read_for_an_hour() {
-        for status in [503, 404] {
+        for status in [503, 404, TIMES_OUT] {
             let (store, server) = a_bad_list(status).await;
             // Moved here, deleted on the phone; and an upload that was lost.
             store.lock().unwrap().move_to(A, "Work").unwrap();
@@ -1889,7 +1898,8 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
             assert!(sync(&store, &server).await.is_err());
             server.remove_external(&new.href);
             for _ in 0..3 {
-                sync(&store, &server).await.unwrap();
+                let round = sync(&store, &server).await;
+                assert_eq!(round.is_err(), status == TIMES_OUT);
             }
             assert_eq!(
                 store.lock().unwrap().pending().unwrap().len(),
