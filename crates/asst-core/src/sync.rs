@@ -8,7 +8,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::caldav::{CalDav, Changes, Fetched, Home, RemoteError};
+use crate::ical::Ical;
 use crate::store::{ListRow, Op, Pending, Store, StoreError};
+use crate::task::Task;
 
 /// The server operations sync needs; `CalDav` in the app, a fake in tests.
 pub trait Remote: Send + Sync {
@@ -145,6 +147,11 @@ async fn fetch_one<R: Remote>(remote: &R, p: &Pending) -> Result<Option<Fetched>
         .next())
 }
 
+/// Whether a file holds the task `uid`, not another one under its name.
+fn is_task(f: &Fetched, uid: &str) -> bool {
+    Task::from_ical(&Ical::parse(&f.data)).is_some_and(|t| t.uid == uid)
+}
+
 async fn push_one<R: Remote>(
     store: &Mutex<Store>,
     remote: &R,
@@ -153,22 +160,28 @@ async fn push_one<R: Remote>(
 ) -> Result<(), SyncError> {
     match p.op {
         Op::Delete => {
-            if let Some(etag) = &p.etag {
-                match remote.delete(&p.href, etag).await {
-                    Ok(()) | Err(RemoteError::NotFound) => {}
-                    // Changed elsewhere since it was read; the delete still stands.
-                    Err(RemoteError::Conflict) => {
-                        if let Some(current) = fetch_one(remote, p).await? {
-                            match remote.delete(&p.href, &current.etag).await {
-                                Ok(()) | Err(RemoteError::NotFound) => {}
-                                Err(e) => return Err(e.into()),
-                            }
-                        }
+            let mut sent = match &p.etag {
+                Some(etag) => remote.delete(&p.href, etag).await,
+                // Nobody knows whether its upload arrived: look, as for one
+                // that changed.
+                None => Err(RemoteError::Conflict),
+            };
+            if matches!(sent, Err(RemoteError::Conflict)) {
+                sent = match fetch_one(remote, p).await {
+                    Ok(None) => Ok(()),
+                    Ok(Some(f)) if !is_task(&f, &p.uid) => {
+                        lock(store).put_server(&p.list, &f.href, &f.etag, &f.data, Utc::now())?;
+                        return Ok(());
                     }
-                    Err(e) => return Err(e.into()),
-                }
+                    // Changed elsewhere since it was read; the delete still stands.
+                    Ok(Some(f)) => remote.delete(&p.href, &f.etag).await,
+                    Err(e) => Err(e),
+                };
             }
-            lock(store).forget(&p.href)?;
+            match sent {
+                Ok(()) | Err(RemoteError::NotFound) => lock(store).forget(&p.href)?,
+                Err(e) => return Err(e.into()),
+            }
         }
         Op::Create | Op::Update => {
             let sent = match (&p.op, &p.etag) {
@@ -383,6 +396,8 @@ pub(crate) mod fake {
         log: Vec<(u64, String)>,
     }
 
+    type During = Box<dyn FnOnce(&str) + Send>;
+
     #[derive(Default)]
     pub struct Server {
         lists: Mutex<BTreeMap<String, Collection>>,
@@ -391,25 +406,20 @@ pub(crate) mod fake {
         etag_counter: Mutex<u64>,
         /// Apply the next write but report a network failure.
         pub lose_next_response: Mutex<bool>,
+        /// What happens on this side once the next new file is stored and
+        /// before its answer arrives. It is given the file's href.
+        pub during_next_create: Mutex<Option<During>>,
         pub requests: Mutex<Vec<String>>,
     }
 
     impl Server {
         pub fn with_list(href: &str, name: &str) -> Server {
             let s = Server::default();
-            s.lists.lock().unwrap().insert(
-                href.into(),
-                Collection {
-                    name: name.into(),
-                    token: 1,
-                    ..Default::default()
-                },
-            );
+            s.add_list(href, name);
             s
         }
 
-        /// A calendar beside the lists: it holds events, so no list shows it.
-        pub fn add_calendar(&self, href: &str, name: &str) {
+        pub fn add_list(&self, href: &str, name: &str) {
             self.lists.lock().unwrap().insert(
                 href.into(),
                 Collection {
@@ -418,6 +428,11 @@ pub(crate) mod fake {
                     ..Default::default()
                 },
             );
+        }
+
+        /// A calendar beside the lists: it holds events, so no list shows it.
+        pub fn add_calendar(&self, href: &str, name: &str) {
+            self.add_list(href, name);
             self.calendars.lock().unwrap().push(href.into());
         }
 
@@ -456,6 +471,16 @@ pub(crate) mod fake {
                 .objects
                 .get(href)
                 .map(|(_, d)| d.clone())
+        }
+
+        /// Whether the list has a task of the same UID under another name.
+        fn holds_uid_of(&self, href: &str, ics: &str) -> bool {
+            let uid = |data: &str| Task::from_ical(&Ical::parse(data)).map(|t| t.uid);
+            let wanted = uid(ics);
+            self.lists.lock().unwrap()[&Server::list_of(href)]
+                .objects
+                .iter()
+                .any(|(name, (_, data))| name != href && uid(data) == wanted)
         }
 
         fn next_etag(&self) -> String {
@@ -575,11 +600,17 @@ pub(crate) mod fake {
             let exists = self.data(href).is_some();
             let result = if exists {
                 Err(RemoteError::Conflict)
+            } else if self.holds_uid_of(href, ics) {
+                // RFC 4791's no-uid-conflict, which Nextcloud enforces.
+                Err(RemoteError::Status(409))
             } else {
                 self.put_external(href, ics);
                 let etag = self.lists.lock().unwrap()[&Server::list_of(href)].objects[href]
                     .0
                     .clone();
+                if let Some(happens) = self.during_next_create.lock().unwrap().take() {
+                    happens(href);
+                }
                 if self.lose() {
                     Err(RemoteError::Network("connection reset".into()))
                 } else {
@@ -643,13 +674,14 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use chrono::NaiveDate;
     use chrono_tz::Tz;
 
     use super::fake::Server;
     use super::*;
-    use crate::ical::Ical;
-    use crate::task::{Edit, Task};
+    use crate::task::Edit;
     use crate::time::When;
 
     const LIST: &str = "/cal/inbox/";
@@ -837,6 +869,153 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
                 .unwrap()
                 .is_some()
         );
+    }
+
+    const WORK: &str = "/cal/work/";
+
+    /// `setup` with a second list, synced once, and a store that what
+    /// happens during an upload can hold too.
+    async fn two_lists() -> (Arc<Mutex<Store>>, Server) {
+        let (store, server) = setup();
+        server.add_list(WORK, "Work");
+        sync(&store, &server).await.unwrap();
+        (Arc::new(store), server)
+    }
+
+    /// Sync twice: once for what is waiting, once for what the first round
+    /// left to do.
+    async fn settle(store: &Mutex<Store>, server: &Server) {
+        for _ in 0..2 {
+            let r = sync(store, server).await.unwrap();
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+        }
+        assert!(store.lock().unwrap().pending().unwrap().is_empty());
+    }
+
+    fn add(store: &Mutex<Store>, edits: &[Edit]) -> crate::store::Row {
+        let mut s = store.lock().unwrap();
+        s.create("Inbox", edits, Utc::now()).unwrap()
+    }
+
+    fn known(store: &Mutex<Store>, uid: &str) -> bool {
+        store.lock().unwrap().find(uid).is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_task_deleted_during_its_first_upload_stays_deleted() {
+        let summary = Edit::Summary("Never mind".into());
+        type Deletes = fn(&mut Store, &str);
+        let ways: [(&str, Vec<Edit>, Deletes); 2] = [
+            ("delete", vec![summary.clone()], |s, href| {
+                s.delete(href).unwrap()
+            }),
+            (
+                "delete_completed",
+                vec![summary, Edit::Complete(Utc::now())],
+                |s, _| assert_eq!(s.delete_completed(None).unwrap(), 1),
+            ),
+        ];
+        for (way, edits, deletes) in ways {
+            let (store, server) = two_lists().await;
+            let new = add(&store, &edits);
+            let here = store.clone();
+            *server.during_next_create.lock().unwrap() = Some(Box::new(move |href| {
+                deletes(&mut here.lock().unwrap(), href)
+            }));
+            settle(&store, &server).await;
+            assert!(server.data(&new.href).is_none(), "{way}");
+            assert!(!known(&store, &new.task.uid), "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_moved_during_its_first_upload_is_in_one_list() {
+        let (store, server) = two_lists().await;
+        let new = add(&store, &[Edit::Summary("Over there".into())]);
+        let here = store.clone();
+        *server.during_next_create.lock().unwrap() = Some(Box::new(move |href| {
+            here.lock().unwrap().move_to(href, "Work").unwrap();
+        }));
+        settle(&store, &server).await;
+        assert!(server.data(&new.href).is_none());
+        let moved = store.lock().unwrap().find(&new.task.uid).unwrap();
+        assert_eq!(moved.list, WORK);
+        assert!(server.data(&moved.href).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_delete_after_an_unanswered_upload_stands() {
+        for edited_on_the_phone in [false, true] {
+            let (store, server) = two_lists().await;
+            let new = add(&store, &[Edit::Summary("Never mind".into())]);
+            *server.lose_next_response.lock().unwrap() = true;
+            assert!(sync(&store, &server).await.is_err());
+            if edited_on_the_phone {
+                let data = server.data(&new.href).unwrap();
+                server.put_external(&new.href, &data.replace("Never mind", "Do mind"));
+            }
+            store.lock().unwrap().delete(&new.href).unwrap();
+            settle(&store, &server).await;
+            assert!(server.data(&new.href).is_none());
+            assert!(!known(&store, &new.task.uid));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_deleted_before_it_was_sent_changes_nothing_on_the_server() {
+        let (store, server) = two_lists().await;
+        let new = add(&store, &[Edit::Summary("Never mind".into())]);
+        store.lock().unwrap().delete(&new.href).unwrap();
+        assert!(!known(&store, &new.task.uid));
+        server.requests.lock().unwrap().clear();
+        settle(&store, &server).await;
+        let requests = server.requests.lock().unwrap();
+        let writes = |r: &&String| r.starts_with("PUT") || r.starts_with("DELETE");
+        assert_eq!(requests.iter().find(writes), None);
+    }
+
+    #[tokio::test]
+    async fn a_delete_leaves_a_file_that_is_another_task_by_now() {
+        for on_the_server in [true, false] {
+            let (store, server) = two_lists().await;
+            let href = match on_the_server {
+                true => "/cal/inbox/A.ics".to_string(),
+                false => add(&store, &[Edit::Summary("Mine".into())]).href,
+            };
+            server.put_external(&href, &phone_task("OTHER", "Not mine"));
+            store.lock().unwrap().delete(&href).unwrap();
+            settle(&store, &server).await;
+            assert!(server.data(&href).unwrap().contains("Not mine"));
+            assert_eq!(row(&store, &href).task.uid, "OTHER");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_is_taken_back_before_it_was_sent() {
+        for on_the_server in [true, false] {
+            let (store, server) = two_lists().await;
+            let href = match on_the_server {
+                true => "/cal/inbox/A.ics".to_string(),
+                false => add(&store, &[Edit::Summary("Made here".into())]).href,
+            };
+            let task = row(&store, &href).task;
+            let mut at = href.clone();
+            for list in ["Work", "Inbox", "Work", "Inbox"] {
+                let mut s = store.lock().unwrap();
+                at = s.move_to(&at, list).unwrap().href;
+            }
+            assert_eq!(row(&store, &at).task, task);
+            settle(&store, &server).await;
+            assert_eq!(row(&store, &at).list, LIST);
+            assert!(server.data(&at).is_some());
+            let copies = |list: &str| {
+                let s = store.lock().unwrap();
+                let rows = s.list_tasks(list).unwrap();
+                rows.iter().filter(|r| r.task.uid == task.uid).count()
+            };
+            assert_eq!((copies(LIST), copies(WORK)), (1, 0));
+            assert!(server.data(&href).is_none(), "the first file went");
+        }
     }
 
     const CALENDAR: &str = "/cal/personal/";
