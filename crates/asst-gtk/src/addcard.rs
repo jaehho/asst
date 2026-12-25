@@ -13,7 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use asst_core::api::{AddSpec, ListView};
+use asst_core::api::{AddSpec, ListView, local_source};
 use asst_core::config::{Config, DefaultReminder};
 use asst_core::fmt;
 use asst_core::quickadd::{self, Kind};
@@ -1153,6 +1153,10 @@ impl AddCard {
             .list
             .clone()
             .or_else(|| parsed.list.is_none().then(|| self.list_href()).flatten());
+        spec.source = Some(source_for(
+            &spec,
+            self.returned.borrow().as_ref().map(|sent| &sent.spec),
+        ));
         let sent = Sent {
             spec,
             chosen,
@@ -1173,6 +1177,23 @@ impl AddCard {
         self.entry.grab_focus();
         true
     }
+}
+
+/// The source to send `spec` with. asstd may have stored a task that came back
+/// and ended before it said so: sent again as it was, it keeps its source, and
+/// asstd adds no second one. A changed one gets its own, since asstd would
+/// find the first by the source and drop the change.
+fn source_for(spec: &AddSpec, returned: Option<&AddSpec>) -> String {
+    returned
+        .filter(|r| {
+            let as_sent = AddSpec {
+                source: r.source.clone(),
+                ..spec.clone()
+            };
+            as_sent == **r
+        })
+        .and_then(|r| r.source.clone())
+        .unwrap_or_else(local_source)
 }
 
 /// What a task would be stored with, for the chips.
@@ -1287,5 +1308,31 @@ mod tests {
         assert_eq!(said, want);
         let p = quickadd::parse("x tomorrow", now, &[]);
         assert_eq!(chips(&p, &task, now), [("Fri".to_string(), "due")]);
+    }
+
+    /// #86: asstd keeps one task for a source.
+    #[test]
+    fn a_task_sent_again_keeps_its_source_unless_it_was_changed() {
+        let milk = AddSpec {
+            text: "Milk".into(),
+            ..AddSpec::default()
+        };
+        let sent = AddSpec {
+            source: Some(source_for(&milk, None)),
+            ..milk.clone()
+        };
+        assert_eq!(Some(source_for(&milk, Some(&sent))), sent.source);
+        let oat = AddSpec {
+            text: "Oat milk".into(),
+            ..milk.clone()
+        };
+        let noted = AddSpec {
+            description: Some("two".into()),
+            ..milk.clone()
+        };
+        for changed in [oat, noted] {
+            assert_ne!(Some(source_for(&changed, Some(&sent))), sent.source);
+        }
+        assert_ne!(source_for(&milk, None), source_for(&milk, None));
     }
 }
