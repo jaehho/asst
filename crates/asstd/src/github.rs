@@ -2927,6 +2927,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_issue_with_another_tasks_notes_is_not_paired_by_title_alone() {
+        let noted = |text: &str| [Edit::Description(Some(text.into()))];
+        // Whose notes the issue has: a task done while the list was not
+        // linked, one kept off the public repo, one with an issue already
+        for other in ["done", "held", "paired"] {
+            let mut rig = Rig::new(&["jaehho/demo"]).await;
+            rig.publish(9, "jaehho/demo", false);
+            let mut there = vec![issue(1, "Call", Some("Ann."), &[])];
+            if other == "paired" {
+                there.push(issue(2, "Call", Some("Ann."), &[]));
+            }
+            let issues = rig.serve_issues("jaehho/demo", &there);
+            let ann = rig.typed("jaehho/demo", "Call", &noted("Ann."));
+            match other {
+                "done" => drop(rig.daemon.complete(&ann).unwrap()),
+                "held" => {
+                    let stamp = [Edit::Source(Some("steno:dev/1".into()))];
+                    let mut store = rig.daemon.store();
+                    let href = store.find(&ann).unwrap().href;
+                    store.edit(&href, &stamp, rig.now).unwrap();
+                }
+                _ => {}
+            }
+            let ben = rig.typed("jaehho/demo", "Call", &noted("Ben."));
+            for _ in 0..2 {
+                assert_eq!(rig.go().await, Round::Done);
+            }
+            assert_eq!(notes_of(&rig, &ben), "Ben.", "{other}");
+            assert_eq!(notes_of(&rig, &ann), "Ann.", "{other}");
+            assert!(rig.log().is_empty(), "{other}");
+            // The issue is left as it is, and has a task as any open one does
+            assert_eq!(issues.lock().unwrap()[..], there, "{other}");
+            let pairs = rig.daemon.store().gh_pairs("jaehho/demo").unwrap();
+            assert_eq!(pairs.len(), there.len(), "{other}");
+            assert!(pairs.iter().all(|p| p.uid != ben), "{other}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_second_round_asks_by_id_with_the_etag_and_writes_nothing() {
         let mut rig = Rig::new(&["jaehho/a", "jaehho/b", "jaehho/c"]).await;
         for (i, repo) in ["jaehho/a", "jaehho/b", "jaehho/c"].iter().enumerate() {

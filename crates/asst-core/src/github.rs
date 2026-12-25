@@ -402,8 +402,14 @@ pub fn plan_holding(
         .iter()
         .map(|i| take(&|t| t.title == i.title && t.body == i.body))
         .collect();
+    // Notes that another task of the title has, done, held or paired as it may
+    // be, are not this one's: by title alone they would replace its own.
+    let anothers = |i: &Issue| {
+        (tasks.iter()).any(|t| t.title == i.title && t.body == i.body && t.body.is_some())
+    };
     for (i, by_notes) in unpaired.into_iter().zip(by_notes) {
-        match by_notes.or_else(|| take(&|t| t.title == i.title)) {
+        let by_title = || take(&|t| t.title == i.title && !anothers(i));
+        match by_notes.or_else(by_title) {
             Some(t) => {
                 // The title is all they agree on. Notes in the base would
                 // make the side without any look like it cleared them.
