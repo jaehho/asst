@@ -176,10 +176,11 @@ pub struct Fault {
 
 impl StatusView {
     /// The last fault, for the day after it: long enough to be seen, and
-    /// asstd has run well since when it was one of a kind.
+    /// asstd has run well since when it was one of a kind. One dated ahead, by
+    /// a clock that was wrong, would stay until then and counts as none.
     pub fn recent_fault(&self, now: DateTime<Utc>) -> Option<&Fault> {
-        let day = chrono::Duration::days(1);
-        self.fault.as_ref().filter(|f| now - f.at < day)
+        let day = chrono::Duration::zero()..chrono::Duration::days(1);
+        self.fault.as_ref().filter(|f| day.contains(&(now - f.at)))
     }
 }
 

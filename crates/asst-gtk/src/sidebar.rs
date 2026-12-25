@@ -1471,6 +1471,7 @@ mod tests {
         };
         assert!(ended(2).contains("asstd ended by a fault"), "{}", ended(2));
         assert!(!ended(25).contains("fault"), "{}", ended(25));
+        assert!(!ended(-2).contains("fault"), "{}", ended(-2));
     }
 
     fn hidden_list(href: &str, why: Why) -> (ListView, Why) {
