@@ -637,9 +637,10 @@ fn item(task: &Task) -> Ref {
 }
 
 /// One repo against its list: whether it got to the end. It stops when the
-/// repo is unlinked, or linked to another list. An op that fails is logged
-/// and left for the next pass, its pair as it was; a lost connection stops
-/// the pass. On a repo that is not `private`, a task another app filed opens no issue
+/// repo is unlinked, or linked to another list. An op that fails is left
+/// for the next pass, its pair as it was, and the rest go on; the pass then
+/// ends in an error that says how many failed. A lost connection stops it.
+/// On a repo that is not `private`, a task another app filed opens no issue
 /// (`github::publishable`).
 async fn pass(
     daemon: &Daemon,
@@ -718,6 +719,7 @@ async fn pass(
     memory.issues.remove(repo);
     let mut changed = false;
     let mut out = Ok(true);
+    let mut failed = 0;
     for op in ops {
         match apply(daemon, gh, repo, list, &tasks, op, &mut changed).await {
             Ok(true) => {}
@@ -730,7 +732,21 @@ async fn pass(
                 out = Err(e.into());
                 break;
             }
-            Err(e) => log::warn!("syncing {repo}: {e}"),
+            Err(e) => {
+                log::warn!("syncing {repo}: {e}");
+                failed += 1;
+                let changes = match failed {
+                    1 => "1 change".to_string(),
+                    n => format!("{n} changes"),
+                };
+                let why = match e {
+                    Error::Remote(RemoteError::Status(n)) => format!("GitHub answered {n}"),
+                    e => e.to_string(),
+                };
+                out = Err(Error::Invalid(format!(
+                    "{changes} did not go through ({why})"
+                )));
+            }
         }
     }
     if changed {
@@ -1941,6 +1957,60 @@ mod tests {
         assert_eq!(last["body"], "What anyone may read.");
         assert_eq!(rig.go().await, Round::Done);
         assert_eq!(rig.opened("jaehho/demo").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_change_github_refuses_is_said_until_it_goes_through() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", true);
+        rig.pair_up("jaehho/demo", 7, "One");
+        rig.serve_issues("jaehho/demo", &[issue(7, "One", None, &[])]);
+        let one = Rig::all_but(&rig.daemon, "jaehho/demo", "").remove(0);
+        rig.daemon.complete(&one).unwrap();
+        rig.file("jaehho/demo", "Two", None);
+        let issue_7 = "/repos/jaehho/demo/issues/7";
+        let refused = Reply::json(403, r#"{"message":"Repository was archived"}"#);
+        rig.fake.reply("PATCH", issue_7, refused);
+        rig.fake.reply(
+            "POST",
+            "/repos/jaehho/demo/issues",
+            Reply::json(422, r#"{"message":"Validation Failed"}"#),
+        );
+        rig.drain_wake().await;
+
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(
+            rig.opened("jaehho/demo"),
+            ["Two"],
+            "one refusal stops no other"
+        );
+        assert_eq!(
+            rig.link("jaehho/demo").error.as_deref(),
+            Some("2 changes did not go through (GitHub answered 422)")
+        );
+        assert!(rig.notices().is_empty());
+        assert!(!rig.woken().await, "the next try is the next round's");
+
+        rig.fake.reply(
+            "POST",
+            "/repos/jaehho/demo/issues",
+            Reply::json(201, &issue(8, "Two", None, &[]).to_string()),
+        );
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(
+            rig.link("jaehho/demo").error.as_deref(),
+            Some("1 change did not go through (GitHub answered 403)")
+        );
+        assert_eq!(rig.fake.count(issue_7), 2, "tried once a round");
+
+        rig.serve_issues(
+            "jaehho/demo",
+            &[issue(7, "One", None, &[]), issue(8, "Two", None, &[])],
+        );
+        assert_eq!(rig.go().await, Round::Done);
+        let link = rig.link("jaehho/demo");
+        assert_eq!(link.error, None, "cleared by the pass that worked");
+        assert!(link.synced.is_some());
     }
 
     #[tokio::test]
