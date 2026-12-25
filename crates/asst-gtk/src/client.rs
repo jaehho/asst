@@ -21,6 +21,11 @@ use tokio::sync::{OnceCell, RwLock, SetOnce};
 /// each of its own task, wait for the others but not for one another.
 static TURN: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Arc::default);
 
+/// Lists being made for a task, each held until the task is in it. Beside the
+/// line, since asstd asks the server for the list, which can take half a
+/// minute.
+static MAKING: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Arc::default);
+
 /// Set once quitting has waited long enough. A change whose turn comes after
 /// that is sent and not waited for.
 static LEAVING: SetOnce<()> = SetOnce::const_new();
@@ -293,11 +298,14 @@ pub fn delete(id: &str) -> impl Future<Output = Result<()>> + Send + use<> {
     }
 }
 
-/// The changes sent before this are all answered.
+/// The changes sent before this are all answered, and the tasks that lists were
+/// being made for are in them.
 pub fn settled() -> impl Future<Output = ()> + Send {
-    let turn = alone();
+    let (turn, made) = (alone(), in_line(MAKING.clone().write_owned()));
     async move {
-        turn.await;
+        // Given up at once: the moves into those lists need turns too.
+        drop(turn.await);
+        made.await;
     }
 }
 
@@ -331,22 +339,23 @@ pub async fn create_list(spec: &ListSpec) -> Result<ListView> {
     )
 }
 
-/// Make a list and move the task at `href` into it. One turn, so quitting
-/// waits for the move too. The list, and how the move went.
+/// Make a list and move the task at `href` into it. Only the move takes a turn;
+/// `settled` waits for both. The list, and how the move went.
 pub fn create_list_for(
     spec: &ListSpec,
     href: &str,
 ) -> impl Future<Output = Result<(ListView, Result<TaskView>)>> + Send + use<> {
-    let turn = alone();
+    let making = in_line(MAKING.clone().read_owned());
     let spec = serde_json::to_string(spec).expect("spec serializes");
     let href = href.to_string();
     async move {
-        let _turn = turn.await;
+        let _making = making.await;
         let list: ListView = read(&send::<_, String>("CreateList", spec).await?)?;
         let into = raw(&Change {
             list: Some(list.href.clone()),
             ..Change::default()
         });
+        let _turn = alone().await;
         let moved = send::<_, String>("Edit", (href, into)).await;
         Ok((list, moved.and_then(|t| read(&t))))
     }
