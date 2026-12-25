@@ -354,6 +354,8 @@ pub enum Edit {
     /// Complete it; a recurring task moves to its next occurrence instead.
     Complete(DateTime<Utc>),
     Reopen,
+    /// The repeat rule. A bare date as its end is written in the form the
+    /// due date needs (`recur::fit_until`).
     Rrule(Option<String>),
     /// Exactly these alarms: matching VALARMs are kept as they are.
     Alarms(Vec<Trigger>),
@@ -407,13 +409,16 @@ pub fn duplicate(src: &Ical, now: DateTime<Utc>) -> Option<Ical> {
 }
 
 /// What iOS leaves behind when a repeating reminder is completed: this
-/// occurrence, done, as its own task with a new UID and no RRULE. `before` is
-/// the task as it was before completing.
+/// occurrence, done, as its own task with a new UID and no RRULE, stamped as
+/// a copy is (`api::copy_source`), since it can be reopened. `before` is the
+/// task as it was before completing.
 pub fn completed_copy(before: &Ical, at: DateTime<Utc>) -> Option<Ical> {
     let mut copy = before.clone();
     let todo = copy.todo_mut()?;
     todo.property("RRULE")?;
-    for name in ["RRULE", "RDATE", "EXDATE", SOURCE, "PERCENT-COMPLETE"] {
+    let stamp = crate::api::copy_source(todo.property(SOURCE).map(|p| p.text_value()).as_deref());
+    set_text(todo, SOURCE, stamp.as_deref());
+    for name in ["RRULE", "RDATE", "EXDATE", "PERCENT-COMPLETE"] {
         todo.remove(name);
     }
     todo.retain_components(|c| !c.is("VALARM"));
@@ -477,7 +482,12 @@ fn apply_one(ical: &mut Ical, edit: &Edit, local: Tz) -> Result<(), EditError> {
         Edit::Rrule(rule) => match rule {
             Some(r) => {
                 recur::validate(r).map_err(EditError::BadRrule)?;
-                todo.set(Property::new("RRULE", r.trim()));
+                let due = todo.property("DUE").and_then(When::from_property);
+                let rule = match &due {
+                    Some(due) => recur::fit_until(r, due, local),
+                    None => r.trim().to_string(),
+                };
+                todo.set(Property::new("RRULE", rule));
             }
             None => {
                 todo.remove("RRULE");
@@ -581,6 +591,13 @@ fn set_due(todo: &mut Component, due: Option<&When>, local: Tz) {
         }
         Some(new) => {
             todo.set(new.to_property("DUE"));
+            // The form of the rule's end depends on the due date beside it.
+            let rule = todo.property("RRULE").map(|p| p.value().to_string());
+            if let Some(rule) =
+                rule.and_then(|r| recur::refit_until(&r, old_due.as_ref(), new, local))
+            {
+                todo.set(Property::new("RRULE", rule));
+            }
             if !new.has_time() {
                 // "Remind me when it's due" has no time to go off at any more.
                 retain_alarms(todo, |t| !at_old_due(&t, &old_due));
@@ -971,6 +988,191 @@ DUE;VALUE=DATE:20260910\r\nRRULE:FREQ=DAILY;INTERVAL=2\r\nEND:VTODO\r\nEND:VCALE
     }
 
     #[test]
+    fn a_repeat_with_an_end_date_completes_up_to_its_last_day() {
+        let all_day = |day: u32, until: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:d\r\nSUMMARY:Water plants\r\n\
+DUE;VALUE=DATE:202609{day}\r\nRRULE:FREQ=DAILY;UNTIL={until}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let evening = |day: u32| {
+            IOS.replace("20260915T090000", &format!("202609{day}T203000"))
+                .replace(
+                    "SEQUENCE:0\r\n",
+                    "SEQUENCE:0\r\nRRULE:FREQ=DAILY;UNTIL=20260921T035959Z\r\n",
+                )
+        };
+        let day = |t: &Task| {
+            t.due
+                .as_ref()
+                .unwrap()
+                .local_date(ny())
+                .format("%d")
+                .to_string()
+        };
+        for (src, next, rule) in [
+            (all_day(14, "20260920"), "15", "UNTIL=20260920\r\n"),
+            (
+                all_day(14, "20260920T035959Z"),
+                "15",
+                "UNTIL=20260920T035959Z\r\n",
+            ),
+            (evening(19), "20", "UNTIL=20260921T035959Z\r\n"),
+        ] {
+            let (ical, t) = edited(&src, &[Edit::Complete(now())]);
+            assert_eq!((t.status, day(&t).as_str()), (Status::NeedsAction, next));
+            assert!(ical.to_string().contains(rule), "the rule stays as it was");
+        }
+        // The last one, and one moved past the end.
+        for src in [
+            all_day(20, "20260920"),
+            all_day(22, "20260920"),
+            evening(20),
+            evening(22),
+        ] {
+            let (_, t) = edited(&src, &[Edit::Complete(now())]);
+            assert_eq!(t.status, Status::Completed, "{src}");
+        }
+    }
+
+    #[test]
+    fn an_end_date_set_here_reaches_the_server_as_that_evening() {
+        let rule = Edit::Rrule(Some("FREQ=DAILY;UNTIL=20260920".into()));
+        let (ical, _) = edited(IOS, std::slice::from_ref(&rule));
+        let out = ical.to_string();
+        assert!(
+            out.contains("RRULE:FREQ=DAILY;UNTIL=20260921T035959Z\r\n"),
+            "{out}"
+        );
+        let all_day = Edit::Due(Some(When::Date {
+            date: NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
+        }));
+        let (ical, _) = edited(IOS, &[all_day, rule]);
+        let out = ical.to_string();
+        assert!(out.contains("RRULE:FREQ=DAILY;UNTIL=20260920\r\n"), "{out}");
+    }
+
+    fn at_clock(tzid: &str, hour: u32, minute: u32) -> When {
+        let day = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
+        When::Zoned {
+            at: day.and_hms_opt(hour, minute, 0).unwrap(),
+            tzid: tzid.into(),
+        }
+    }
+
+    #[test]
+    fn the_last_day_stays_when_the_due_date_changes_kind_or_zone() {
+        // The end of 20 September in each.
+        const NY_20: &str = "20260921T035959Z";
+        const LISBON_20: &str = "20260920T225959Z";
+        const SEOUL_20: &str = "20260920T145959Z";
+        const NY: &str = "America/New_York";
+        const LISBON: &str = "Europe/Lisbon";
+        const SEOUL: &str = "Asia/Seoul";
+        let all_day = When::Date {
+            date: NaiveDate::from_ymd_opt(2026, 9, 14).unwrap(),
+        };
+        let evening = |tzid| at_clock(tzid, 20, 30);
+        let morning = |tzid| at_clock(tzid, 9, 0);
+        let floating = When::Floating {
+            at: NaiveDate::from_ymd_opt(2026, 9, 14)
+                .unwrap()
+                .and_hms_opt(20, 30, 0)
+                .unwrap(),
+        };
+        let picked = "20260920";
+        let old = "20260920T235959Z";
+        // Due before, its end, due after, the machine's zone, the end after.
+        for (before, until, after, zone, end) in [
+            (&all_day, picked, &evening(NY), NY, NY_20),
+            (&evening(NY), picked, &all_day, NY, "20260920"),
+            (&evening(NY), picked, &all_day, LISBON, "20260920"),
+            (&evening(NY), picked, &all_day, SEOUL, "20260920"),
+            (&evening(NY), picked, &morning(SEOUL), SEOUL, SEOUL_20),
+            (&evening(NY), picked, &morning(LISBON), LISBON, LISBON_20),
+            (&evening(LISBON), picked, &evening(NY), NY, NY_20),
+            (&evening(SEOUL), picked, &evening(NY), NY, NY_20),
+            (&evening(NY), picked, &floating, NY, "20260920T235959"),
+            (&floating, picked, &evening(NY), NY, NY_20),
+            (&floating, picked, &all_day, NY, "20260920"),
+            (&evening(NY), old, &morning(SEOUL), SEOUL, SEOUL_20),
+            // Only the time of day changes: the rule is not touched.
+            (&evening(NY), old, &morning(NY), LISBON, old),
+        ] {
+            let case = format!("{before:?} until {until}, then {after:?}");
+            let zone: Tz = zone.parse().unwrap();
+            let mut ical = Ical::parse(IOS);
+            let edits = [
+                Edit::Due(Some(before.clone())),
+                Edit::Rrule(Some(format!("FREQ=DAILY;UNTIL={until}"))),
+                Edit::Due(Some(after.clone())),
+            ];
+            apply(&mut ical, &edits, now(), zone).unwrap();
+            let rule = Some(format!("FREQ=DAILY;UNTIL={end}"));
+            for day in 14..=20 {
+                let t = Task::from_ical(&ical).unwrap();
+                assert_eq!((t.status, &t.rrule), (Status::NeedsAction, &rule), "{case}");
+                let days_on = chrono::Duration::days(day - 14);
+                let due = after.with_instant(after.instant(zone) + days_on, zone);
+                assert_eq!(t.due, Some(due), "{case}");
+                apply(&mut ical, &[Edit::Complete(now())], now(), zone).unwrap();
+            }
+            let t = Task::from_ical(&ical).unwrap();
+            assert_eq!(t.status, Status::Completed, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_due_edit_that_changes_the_rule_is_replayed_and_recognized() {
+        use crate::caldav::RemoteList;
+        use crate::store::{Row, Store};
+
+        const LIST: &str = "/cal/inbox/";
+        const HREF: &str = "/cal/inbox/a.ics";
+        let evening = Edit::Due(Some(at_clock("America/New_York", 20, 30)));
+        let rule = Edit::Rrule(Some("FREQ=DAILY;UNTIL=20260920".into()));
+        let (ical, _) = edited(IOS, &[evening, rule]);
+        let server = ical.to_string();
+        let moved = "FREQ=DAILY;UNTIL=20260920T225959Z";
+        let lisbon = Edit::Due(Some(at_clock("Europe/Lisbon", 9, 0)));
+
+        for edits in [
+            vec![lisbon.clone()],
+            vec![lisbon.clone(), Edit::Complete(now())],
+        ] {
+            let mut s = Store::in_memory(ny()).unwrap();
+            s.apply_lists(&[RemoteList {
+                href: LIST.into(),
+                name: "Inbox".into(),
+                color: None,
+                order: None,
+                sync_token: None,
+                ctag: None,
+                writable: true,
+            }])
+            .unwrap();
+            s.put_server(LIST, HREF, "\"e1\"", &server, now()).unwrap();
+            let here = s.edit(HREF, &edits, now()).unwrap();
+            let result = |row: &Row| (row.task.rrule.clone(), row.task.due.clone());
+            assert_eq!(here.task.rrule.as_deref(), Some(moved));
+            let sent = s.pending().unwrap()[0].body.clone();
+
+            // The phone changed something else first: both changes stay.
+            let renamed = server.replace("SUMMARY:", "SUMMARY:Now ");
+            s.put_server(LIST, HREF, "\"e2\"", &renamed, now()).unwrap();
+            let row = s.get(HREF).unwrap().unwrap();
+            assert!(row.pending && row.task.summary.starts_with("Now "));
+            assert_eq!(result(&row), result(&here));
+
+            // The edit had arrived, and only its answer was lost.
+            s.put_server(LIST, HREF, "\"e3\"", &sent, now()).unwrap();
+            let row = s.get(HREF).unwrap().unwrap();
+            assert!(!row.pending);
+            assert_eq!(result(&row), result(&here));
+        }
+    }
+
+    #[test]
     fn completed_copy_of_a_repeating_task() {
         let src = IOS.replace(
             "SEQUENCE:0\r\n",
@@ -980,7 +1182,12 @@ DUE;VALUE=DATE:20260910\r\nRRULE:FREQ=DAILY;INTERVAL=2\r\nEND:VTODO\r\nEND:VCALE
         let t = Task::from_ical(&copy).unwrap();
         assert_ne!(t.uid, "0F276A13-FBF3-49A1-8369-65EEA9C6F891");
         assert_eq!(t.status, Status::Completed);
-        assert_eq!((t.rrule, t.source, t.alarms.len()), (None, None, 0));
+        assert_eq!((t.rrule, t.alarms.len()), (None, 0));
+        let stamp = t.source.expect("kept off a public repo as the task was");
+        assert!(stamp.starts_with("copy:"), "{stamp}");
+        let typed = Ical::parse(&src.replace("steno:a/b", "asst:abc123"));
+        let copy = completed_copy(&typed, now()).unwrap();
+        assert_eq!(Task::from_ical(&copy).unwrap().source, None);
         assert_eq!(
             t.due,
             Task::from_ical(&Ical::parse(&src)).unwrap().due,
