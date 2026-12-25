@@ -66,8 +66,7 @@ impl Schedule {
         let refit = self
             .rrule
             .as_deref()
-            .zip(due.as_ref())
-            .and_then(|(rule, new)| recur::refit_until(rule, self.due.as_ref(), new, zone));
+            .and_then(|r| recur::refit_until(r, self.due.as_ref(), due.as_ref(), zone));
         Schedule {
             rrule: refit.or_else(|| self.rrule.clone()),
             due,

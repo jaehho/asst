@@ -580,6 +580,11 @@ fn set_due(todo: &mut Component, due: Option<&When>, local: Tz) {
         (Some(Trigger::Absolute { at }), Some(old)) => *at == old.instant(local),
         _ => false,
     };
+    // The form of the rule's end depends on the due date beside it.
+    let rule = todo.property("RRULE").map(|p| p.value().to_string());
+    if let Some(rule) = rule.and_then(|r| recur::refit_until(&r, old_due.as_ref(), due, local)) {
+        todo.set(Property::new("RRULE", rule));
+    }
     match due {
         None => {
             todo.remove("DUE");
@@ -587,13 +592,6 @@ fn set_due(todo: &mut Component, due: Option<&When>, local: Tz) {
         }
         Some(new) => {
             todo.set(new.to_property("DUE"));
-            // The form of the rule's end depends on the due date beside it.
-            let rule = todo.property("RRULE").map(|p| p.value().to_string());
-            if let Some(rule) =
-                rule.and_then(|r| recur::refit_until(&r, old_due.as_ref(), new, local))
-            {
-                todo.set(Property::new("RRULE", rule));
-            }
             if !new.has_time() {
                 // "Remind me when it's due" has no time to go off at any more.
                 retain_alarms(todo, |t| !at_old_due(&t, &old_due));
@@ -1115,6 +1113,31 @@ DUE;VALUE=DATE:202609{day}\r\nRRULE:FREQ=DAILY;UNTIL={until}\r\nEND:VTODO\r\nEND
             }
             let t = Task::from_ical(&ical).unwrap();
             assert_eq!(t.status, Status::Completed, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_last_day_stays_when_the_due_date_goes_and_another_is_set() {
+        let ny_20 = "FREQ=DAILY;UNTIL=20260921T035959Z";
+        let evening = at_clock("America/New_York", 20, 30);
+        for (tzid, end) in [
+            ("America/New_York", "20260921T035959Z"),
+            ("Europe/Lisbon", "20260920T225959Z"),
+            ("Asia/Seoul", "20260920T145959Z"),
+        ] {
+            let zone: Tz = tzid.parse().unwrap();
+            let mut ical = Ical::parse(IOS);
+            let edits = [
+                Edit::Due(Some(evening.clone())),
+                Edit::Rrule(Some(ny_20.into())),
+                Edit::Due(None),
+            ];
+            apply(&mut ical, &edits, now(), zone).unwrap();
+            let rule = |ical: &Ical| Task::from_ical(ical).unwrap().rrule.unwrap();
+            assert_eq!(rule(&ical), "FREQ=DAILY;UNTIL=20260920", "{tzid}");
+            let morning = Edit::Due(Some(at_clock(tzid, 9, 0)));
+            apply(&mut ical, &[morning], now(), zone).unwrap();
+            assert_eq!(rule(&ical), format!("FREQ=DAILY;UNTIL={end}"), "{tzid}");
         }
     }
 

@@ -125,17 +125,27 @@ pub fn fit_until(rule: &str, due: &When, local: Tz) -> String {
 }
 
 /// The rule of a task whose due date changes from `old` to `new`, with the
-/// same last day. None when its end can stay as it is written.
-pub fn refit_until(rule: &str, old: Option<&When>, new: &When, local: Tz) -> Option<String> {
+/// same last day. With no due date left the end is that day alone, so the
+/// zone it was meant in need not be known when a due date is set again. None
+/// when its end can stay as it is written.
+pub fn refit_until(
+    rule: &str,
+    old: Option<&When>,
+    new: Option<&When>,
+    local: Tz,
+) -> Option<String> {
     let form = |due: &When| {
         let floating = matches!(due, When::Floating { .. });
         (due.has_time(), floating, own_zone(Some(due), local))
     };
-    if old.map(form) == Some(form(new)) {
+    if old.map(form) == new.map(form) {
         return None;
     }
     let by_day = map_until(rule, |v| until_day(v, old, local).map(bare_date));
-    Some(fit_until(&by_day, new, local))
+    Some(match new {
+        Some(due) => fit_until(&by_day, due, local),
+        None => by_day,
+    })
 }
 
 /// The last day an UNTIL allows a task due `due`, as a person would say it.
