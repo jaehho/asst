@@ -19,6 +19,7 @@ use asst_core::time::When;
 use chrono::{DateTime, Duration as Days, NaiveDate, Timelike, Utc};
 use chrono_tz::Tz;
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use relm4::adw::prelude::*;
 use relm4::gtk::{self, gdk, gio, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp, adw};
@@ -45,6 +46,9 @@ const GLIDE_MS: u32 = 260;
 /// Seconds an Undo for a change to the sidebar stays on screen: long enough
 /// to read where the view can be added back.
 const UNDO_SECS: u32 = 6;
+
+/// How long quitting waits for asstd to answer what was sent.
+const QUIT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -342,6 +346,8 @@ pub enum Msg {
     /// Send what is waiting (typing, checks and deletes held for undo), then
     /// quit.
     Quit,
+    /// The typing is on its way: send the rest and go.
+    QuitSent,
     ShowWindow,
     /// A click on the tray icon: show the window, or put it away.
     TrayClick,
@@ -597,6 +603,8 @@ pub struct Window {
     /// The toast for the last change to the window's own state (plan,
     /// sidebar, archive), on screen or waiting, which the next one replaces.
     edit_toast: Option<adw::Toast>,
+    /// Quitting, once what was sent is answered.
+    leaving: bool,
     last_focus_sync: Option<Instant>,
     signing_in: Option<String>,
     sign_in_error: Option<String>,
@@ -1257,6 +1265,7 @@ impl Component for Window {
             rebuilt_for: String::new(),
             pending_d: None,
             edit_toast: None,
+            leaving: false,
             last_focus_sync: None,
             signing_in: None,
             sign_in_error: None,
@@ -2423,35 +2432,31 @@ impl Component for Window {
                 }
             }
             Msg::Quit => {
+                if std::mem::replace(&mut self.leaving, true) {
+                    return;
+                }
                 self.remember_size(w);
-                let sent = |c: &Completing| matches!(c, Completing::Sent(_));
-                let waiting = w.add_card.save_draft()
-                    || w.editor.has_pending()
-                    || self.completing.values().any(sent);
+                let _ = w.add_card.save_draft();
                 self.close_editor(w, &sender);
-                // Marked as sent first: their timers may still fire before
-                // the window goes, and would complete a repeating task twice.
-                let checked: Vec<String> = self
-                    .completing
-                    .iter()
-                    .filter(|(_, c)| !sent(c))
+                sender.input(Msg::QuitSent);
+                return;
+            }
+            Msg::QuitSent => {
+                let waiting = |c: &Completing| matches!(c, Completing::Waiting(_));
+                let checked: Vec<String> = (self.completing.iter())
+                    .filter(|(_, c)| waiting(c))
                     .map(|(href, _)| href.clone())
                     .collect();
-                for href in &checked {
-                    self.mark_sent(href);
+                for href in checked {
+                    self.send_complete(&sender, href);
                 }
                 let deletes: Vec<String> = self.hidden.iter().cloned().collect();
                 sender.oneshot_command(async move {
-                    for href in &checked {
-                        let _ = client::complete(href).await;
-                    }
-                    for href in &deletes {
-                        let _ = client::delete(href).await;
-                    }
-                    if waiting || !deletes.is_empty() {
-                        // Let edits sent a moment ago land before the loop goes.
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
+                    let answered = async {
+                        join_all(deletes.iter().map(|href| client::delete(href))).await;
+                        client::settled().await;
+                    };
+                    let _ = tokio::time::timeout(QUIT_WAIT, answered).await;
                     Cmd::Closed
                 });
                 return;

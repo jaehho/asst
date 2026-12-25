@@ -792,11 +792,6 @@ impl Editor {
         }
     }
 
-    /// Typing not saved yet.
-    pub fn has_pending(&self) -> bool {
-        self.title_typed.get() || self.notes_typed.get() || self.sending()
-    }
-
     /// Whether typed text is on its way: a copy of the tasks that arrives
     /// now can be from before it.
     pub fn sending(&self) -> bool {
