@@ -46,12 +46,21 @@ pub enum Target {
     Anywhere,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct Chosen {
     schedule: Option<Schedule>,
     priority: Option<u8>,
     list: Option<String>,
     alarms: Option<Vec<Trigger>>,
+}
+
+/// A task on its way to asstd, and what `put_back` needs should it not get
+/// there: which parts of it were chosen, and where the card added to.
+#[derive(Debug, Clone)]
+pub struct Sent {
+    pub spec: AddSpec,
+    chosen: Chosen,
+    target: Target,
 }
 
 pub struct AddCard {
@@ -84,8 +93,8 @@ pub struct AddCard {
     making: RefCell<Option<String>>,
     add_when_made: Cell<bool>,
     chosen: RefCell<Chosen>,
-    /// `chosen` is all from a task `put_back` brought, and goes with it.
-    returned: Cell<bool>,
+    /// The task `put_back` brought. `chosen` is all from it and goes with it.
+    returned: RefCell<Option<Sent>>,
     target: RefCell<Target>,
     /// Today, as it was when the target was set, for one that moves with it:
     /// Tomorrow's, or the day on view while that is today.
@@ -102,7 +111,7 @@ pub struct AddCard {
     /// What asstd falls back to for a task with a due time.
     default_reminder: Cell<DefaultReminder>,
     /// The task, and whether it was added by leaving the card.
-    on_add: Box<dyn Fn(AddSpec, bool)>,
+    on_add: Box<dyn Fn(Sent, bool)>,
     leaving: Cell<bool>,
     on_cancel: Rc<dyn Fn()>,
     /// Leaving the card with a title typed adds the task (the window's
@@ -115,18 +124,18 @@ impl AddCard {
     pub fn for_window(tx: Tx) -> Rc<AddCard> {
         let cancel = tx.clone();
         AddCard::build(
-            move |spec, implicit| tx.emit(Msg::Add(Box::new(spec), implicit)),
+            move |sent, implicit| tx.emit(Msg::Add(Box::new(sent), implicit)),
             move || cancel.emit(Msg::HideAdd),
             true,
         )
     }
 
-    pub fn new(on_add: impl Fn(AddSpec) + 'static, on_cancel: impl Fn() + 'static) -> Rc<AddCard> {
-        AddCard::build(move |spec, _| on_add(spec), on_cancel, false)
+    pub fn new(on_add: impl Fn(Sent) + 'static, on_cancel: impl Fn() + 'static) -> Rc<AddCard> {
+        AddCard::build(move |sent, _| on_add(sent), on_cancel, false)
     }
 
     fn build(
-        on_add: impl Fn(AddSpec, bool) + 'static,
+        on_add: impl Fn(Sent, bool) + 'static,
         on_cancel: impl Fn() + 'static,
         save_on_leave: bool,
     ) -> Rc<AddCard> {
@@ -267,7 +276,7 @@ impl AddCard {
             making: RefCell::default(),
             add_when_made: Cell::new(false),
             chosen: RefCell::default(),
-            returned: Cell::default(),
+            returned: RefCell::default(),
             target: RefCell::new(Target::Anywhere),
             today: Cell::default(),
             begun: Cell::default(),
@@ -546,26 +555,16 @@ impl AddCard {
     /// Put back a task that asstd did not add, with all it was sent with, and
     /// so with the date and list it had, wherever the card adds to now.
     /// `false` when something new is typed, which stays instead.
-    pub fn put_back(&self, spec: &AddSpec) -> bool {
+    pub fn put_back(&self, sent: Sent) -> bool {
         if self.holds_draft() {
             return false;
         }
         self.notes
             .buffer()
-            .set_text(spec.description.as_deref().unwrap_or_default());
-        self.set_text(&spec.text);
-        let schedule = Schedule {
-            due: spec.due.clone(),
-            rrule: spec.rrule.clone(),
-        };
-        let dated_by_its_text = schedule == Schedule::default() && self.parsed().due.is_some();
-        *self.chosen.borrow_mut() = Chosen {
-            schedule: (!dated_by_its_text).then_some(schedule),
-            priority: spec.priority,
-            list: spec.list.clone(),
-            alarms: spec.alarms.clone(),
-        };
-        self.returned.set(true);
+            .set_text(sent.spec.description.as_deref().unwrap_or_default());
+        self.set_text(&sent.spec.text);
+        *self.chosen.borrow_mut() = sent.chosen.clone();
+        *self.returned.borrow_mut() = Some(sent);
         self.refresh();
         true
     }
@@ -619,7 +618,7 @@ impl AddCard {
     /// Throw away what is typed and chosen.
     fn discard(&self) {
         *self.chosen.borrow_mut() = Chosen::default();
-        self.returned.set(false);
+        self.returned.take();
         self.entry.set_text("");
         self.notes.buffer().set_text("");
     }
@@ -671,6 +670,15 @@ impl AddCard {
         *self.target.borrow_mut() = target;
         self.today.set(None);
         self.refresh();
+    }
+
+    /// Where the task in the card goes when nothing else says: one that came
+    /// back, to where it was first sent.
+    fn target(&self) -> Target {
+        match &*self.returned.borrow() {
+            Some(sent) => sent.target.clone(),
+            None => self.target.borrow().clone(),
+        }
     }
 
     /// The keyboard is in the title.
@@ -762,8 +770,8 @@ impl AddCard {
             .borrow()
             .list
             .clone()
-            .or_else(|| match &*self.target.borrow() {
-                Target::List(h) => Some(h.clone()),
+            .or_else(|| match self.target() {
+                Target::List(h) => Some(h),
                 _ => None,
             })
             .or_else(|| model::inbox(&lists).map(|l| l.href.clone()))
@@ -801,9 +809,9 @@ impl AddCard {
     /// The date the task would get, as asstd settles it: a button's, else the
     /// text's, else the day the card adds to.
     fn due(&self, parsed: &quickadd::Parsed) -> Option<When> {
-        match (&self.chosen.borrow().schedule, &*self.target.borrow()) {
+        match (&self.chosen.borrow().schedule, self.target()) {
             (Some(s), _) => s.due.clone().or_else(|| parsed.due.clone()),
-            (None, Target::Day(d)) => parsed.due.clone().or(Some(When::Date { date: *d })),
+            (None, Target::Day(d)) => parsed.due.clone().or(Some(When::Date { date: d })),
             (None, _) => parsed.due.clone(),
         }
     }
@@ -1049,7 +1057,7 @@ impl AddCard {
     fn refresh(&self) {
         let now = pickers::now();
         let chosen = self.chosen.borrow();
-        let date = match (&chosen.schedule, &*self.target.borrow()) {
+        let date = match (&chosen.schedule, self.target()) {
             (
                 Some(Schedule {
                     due: Some(d),
@@ -1064,7 +1072,7 @@ impl AddCard {
                 s
             }
             (Some(_), _) => "No date".into(),
-            (None, Target::Day(d)) => capitalize(&fmt::due_label(&When::Date { date: *d }, now)),
+            (None, Target::Day(d)) => capitalize(&fmt::due_label(&When::Date { date: d }, now)),
             (None, _) => "Date".into(),
         };
         self.date_label.set_text(&date);
@@ -1112,7 +1120,8 @@ impl AddCard {
         }
         self.suggest.popdown();
         let text = self.entry.text().trim().to_string();
-        let chosen = self.chosen.borrow();
+        let chosen = self.chosen.borrow().clone();
+        let target = self.target();
         let notes = self.notes_text().trim_end().to_string();
         let mut spec = AddSpec {
             text,
@@ -1128,7 +1137,7 @@ impl AddCard {
                 spec.rrule = s.rrule.clone();
             }
             None => {
-                if let (None, Target::Day(d)) = (&parsed.due, &*self.target.borrow()) {
+                if let (None, Target::Day(d)) = (&parsed.due, &target) {
                     spec.due = Some(When::Date { date: *d });
                 }
             }
@@ -1144,15 +1153,19 @@ impl AddCard {
             .list
             .clone()
             .or_else(|| parsed.list.is_none().then(|| self.list_href()).flatten());
-        drop(chosen);
-        (self.on_add)(spec, self.leaving.get());
+        let sent = Sent {
+            spec,
+            chosen,
+            target,
+        };
+        (self.on_add)(sent, self.leaving.get());
         self.entry.set_text("");
         self.notes.buffer().set_text("");
         {
             let mut chosen = self.chosen.borrow_mut();
             chosen.schedule = None;
             chosen.alarms = None;
-            if self.returned.take() {
+            if self.returned.take().is_some() {
                 *chosen = Chosen::default();
             }
         }

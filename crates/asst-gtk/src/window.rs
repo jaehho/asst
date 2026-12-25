@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use asst_core::api::{
-    AddSpec, Added, Change, LinkView, ListChange, ListSpec, ListView, Settings, SettingsChange,
-    StatusView, SyncState, TaskView, query,
+    Added, Change, LinkView, ListChange, ListSpec, ListView, Settings, SettingsChange, StatusView,
+    SyncState, TaskView, query,
 };
 use asst_core::fmt;
 use asst_core::store::{Query, View};
@@ -26,7 +26,7 @@ use relm4::gtk::{self, gdk, gio, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp, adw};
 use tokio::time::timeout;
 
-use crate::addcard::{AddCard, Target};
+use crate::addcard::{AddCard, Sent, Target};
 use crate::content::{self, Opts};
 use crate::editor::{Editor, TypedEdit, put_typed};
 use crate::model::{self, Counts, Data, LinkEdit, Nav, Quadrant, Sort, ViewOpts};
@@ -250,7 +250,7 @@ pub enum Msg {
     /// Take a carry back.
     PlanUncarry(model::Carried),
     /// A new task, and whether the add card was left with it typed.
-    Add(Box<AddSpec>, bool),
+    Add(Box<Sent>, bool),
     ShowAdd(Option<Target>),
     HideAdd,
     /// The add card has folded away.
@@ -482,7 +482,7 @@ pub enum Cmd {
     ListDeleted(String, client::Result<String>),
     Completed(String, client::Result<TaskView>),
     /// Whether it was added by leaving the add card, which says so.
-    Added(bool, Box<AddSpec>, client::Result<Added>),
+    Added(bool, Box<Sent>, client::Result<Added>),
     Opened(client::Result<TaskView>),
     /// The icon a list just made is to have, and the list.
     /// A task the snooze chooser is for, as the daemon has it, and the
@@ -1903,9 +1903,9 @@ impl Component for Window {
                     self.shown = 0;
                 }
             }
-            Msg::Add(spec, implicit) => {
-                let added = client::add(&spec);
-                sender.oneshot_command(async move { Cmd::Added(implicit, spec, added.await) });
+            Msg::Add(sent, implicit) => {
+                let added = client::add(&sent.spec);
+                sender.oneshot_command(async move { Cmd::Added(implicit, sent, added.await) });
             }
             Msg::ShowAdd(target) => {
                 self.show_add(w, &sender, target);
@@ -2790,7 +2790,7 @@ impl Component for Window {
                     toast(w, &e);
                 }
             },
-            Cmd::Added(implicit, spec, result) => match result {
+            Cmd::Added(implicit, sent, result) => match result {
                 Ok(a) if a.existed => toast(
                     w,
                     &format!("Already there: {}", quoted(&a.task.task.summary)),
@@ -2839,13 +2839,17 @@ impl Component for Window {
                         toast(w, &format!("Added to {where_}"));
                     }
                 }
-                Err(e) if !w.add_card.put_back(&spec) => {
-                    toast(w, &format!("{} was not added: {e}", quoted(&spec.text)));
+                Err(e) => {
+                    let title = quoted(&sent.spec.text);
+                    let said = if !w.add_card.put_back(*sent) {
+                        format!("{title} was not added: {e}")
+                    } else if self.adding.is_none() {
+                        format!("Not added, but kept in the add card: {e}")
+                    } else {
+                        e
+                    };
+                    toast(w, &said);
                 }
-                Err(e) if self.adding.is_none() => {
-                    toast(w, &format!("Not added, but kept in the add card: {e}"));
-                }
-                Err(e) => toast(w, &e),
             },
             Cmd::Opened(result) => match result {
                 Ok(t) => {
