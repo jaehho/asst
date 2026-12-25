@@ -682,12 +682,7 @@ impl Store {
         }
         if let Some(twin) = absorbed {
             tx.execute("DELETE FROM tasks WHERE href = ?1", [&twin])?;
-            for table in ["fired", "snoozed"] {
-                tx.execute(
-                    &format!("UPDATE OR REPLACE {table} SET href = ?2 WHERE href = ?1"),
-                    [&twin, href],
-                )?;
-            }
+            hand_over_reminders(&tx, &twin, href)?;
         }
         tx.execute(
             "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
@@ -1277,6 +1272,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         insert_unsent(&tx, &moved, self.zone)?;
         mark_deleted(&tx, href)?;
+        hand_over_reminders(&tx, href, &moved.href)?;
         tx.commit()?;
         self.get(&moved.href)?
             .ok_or(StoreError::NotFound(moved.href))
@@ -1917,6 +1913,18 @@ fn mark_deleted(conn: &Connection, href: &str) -> Result<()> {
         0 => Err(StoreError::NotFound(href.to_string())),
         _ => Ok(()),
     }
+}
+
+/// Which reminders of a task rang and until when it is snoozed, from the row
+/// it was in to the one it is in now.
+fn hand_over_reminders(conn: &Connection, from: &str, to: &str) -> Result<()> {
+    for table in ["fired", "snoozed"] {
+        conn.execute(
+            &format!("UPDATE OR REPLACE {table} SET href = ?2 WHERE href = ?1"),
+            [from, to],
+        )?;
+    }
+    Ok(())
 }
 
 /// The first name for a new file that is not taken: `<uid>.ics`, then
@@ -2684,6 +2692,21 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
             (&*task.summary, task.description.as_deref(), task.priority),
             ("Buy bread", Some("Rye"), 1)
         );
+    }
+
+    #[test]
+    fn a_moved_task_keeps_its_snooze_and_the_reminders_that_rang() {
+        let mut s = store();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", SERVER, now())
+            .unwrap();
+        s.snooze("/cal/inbox/a.ics", now()).unwrap();
+        s.mark_fired("/cal/inbox/a.ics", now()).unwrap();
+        let moved = s.move_to("/cal/inbox/a.ics", "Work").unwrap().href;
+        assert_eq!(s.snoozed().unwrap(), [(moved.clone(), now())]);
+        assert!(s.fired(&moved, now()).unwrap());
+        // The old file's delete goes through.
+        s.forget("/cal/inbox/a.ics").unwrap();
+        assert_eq!(s.snoozed().unwrap(), [(moved, now())]);
     }
 
     #[test]
