@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use asst_core::api::{AddSpec, ListView};
+use asst_core::config::{Config, DefaultReminder};
 use asst_core::fmt;
 use asst_core::quickadd::{self, Kind};
 use asst_core::task::{Status, Task};
@@ -88,6 +89,8 @@ pub struct AddCard {
     /// 1 to 4: what a task gets when neither the text nor a button says.
     default_priority: Cell<u8>,
     read_dates: Cell<bool>,
+    /// What asstd falls back to for a task with a due time.
+    default_reminder: Cell<DefaultReminder>,
     /// The task, and whether it was added by leaving the card.
     on_add: Box<dyn Fn(AddSpec, bool)>,
     leaving: Cell<bool>,
@@ -259,6 +262,7 @@ impl AddCard {
             sunday_first: Cell::new(false),
             default_priority: Cell::new(4),
             read_dates: Cell::new(true),
+            default_reminder: Cell::new(Config::default().default_reminder()),
             on_add: Box::new(on_add),
             leaving: Cell::new(false),
             on_cancel: Rc::new(on_cancel),
@@ -527,6 +531,12 @@ impl AddCard {
         self.refresh();
     }
 
+    /// asstd's setting, for the chip of a typed reminder that has gone by.
+    pub fn set_default_reminder(&self, default: DefaultReminder) {
+        self.default_reminder.set(default);
+        self.refresh();
+    }
+
     /// Quick add's "Keep adding" button.
     pub fn show_keep(&self) {
         self.keep.set_visible(true);
@@ -564,6 +574,11 @@ impl AddCard {
         buffer
             .text(&buffer.start_iter(), &buffer.end_iter(), false)
             .to_string()
+    }
+
+    /// Say what a typed reminder means as of now.
+    pub fn redate(&self) {
+        self.refresh();
     }
 
     /// Where tasks go when nothing else says, keeping what was typed.
@@ -707,6 +722,15 @@ impl AddCard {
         }
     }
 
+    /// What the chip of a typed reminder says, for a task due `due`.
+    fn typed_reminder(&self, parsed: &quickadd::Parsed, due: Option<&When>) -> String {
+        let picked = self.chosen.borrow().schedule.clone().unwrap_or_default();
+        let repeats = picked.rrule.is_some() || parsed.rrule.is_some();
+        let (default, now) = (self.default_reminder.get(), pickers::now());
+        let reminder = parsed.reminder(due, repeats, default, now);
+        model::typed_reminder_words(&reminder, due, now)
+    }
+
     /// The task as it would be added, for the reminder picker to work from.
     fn draft(&self) -> Task {
         let due = self.due(&self.parsed());
@@ -752,7 +776,8 @@ impl AddCard {
             .set_label(if titled { ADD } else { ADD_NEEDS_TITLE });
         self.chips.remove_all();
         let text = self.entry.text();
-        for (label, class) in chips(&p, self.due(&p).as_ref()) {
+        let reminder = self.typed_reminder(&p, self.due(&p).as_ref());
+        for (label, class) in chips(&p, &reminder) {
             let chip = gtk::Label::new(Some(&label));
             chip.add_css_class("chip");
             chip.add_css_class(class);
@@ -1011,9 +1036,9 @@ impl AddCard {
     }
 }
 
-/// What the parser understood, as small labels, for a task that will be due
-/// `due`.
-fn chips(p: &quickadd::Parsed, due: Option<&When>) -> Vec<(String, &'static str)> {
+/// What the parser understood, as small labels; `reminder` is what a typed one
+/// comes to.
+fn chips(p: &quickadd::Parsed, reminder: &str) -> Vec<(String, &'static str)> {
     let now = pickers::now();
     let mut out = Vec::new();
     for (_, kind) in &p.spans {
@@ -1042,21 +1067,7 @@ fn chips(p: &quickadd::Parsed, due: Option<&When>) -> Vec<(String, &'static str)
                     out.push((format!("from {}", fmt::due_label(d, now)), "due"));
                 }
             }
-            Kind::Alarm => match p.alarm_on(due, now) {
-                Some(Trigger::Relative { offset, .. }) => {
-                    let text = match offset.num_minutes() {
-                        0 => "at the due time".to_string(),
-                        _ => format!("{} before", model::span(offset)),
-                    };
-                    out.push((format!("⏰ {text}"), "alarm"))
-                }
-                Some(Trigger::Absolute { at }) => out.push((
-                    format!("⏰ {}", fmt::due_label(&When::Utc { at }, now)),
-                    "alarm",
-                )),
-                None if due.is_some() => out.push(("⏰ needs a due time".into(), "alarm")),
-                None => out.push(("⏰ needs a due date".into(), "alarm")),
-            },
+            Kind::Alarm => out.push((format!("⏰ {}", reminder), "alarm")),
         }
     }
     out

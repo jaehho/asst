@@ -5,6 +5,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::config::DefaultReminder;
 use crate::github::FollowRename;
 use crate::store::{Block, Query, Row};
 use crate::task::Task;
@@ -451,6 +452,15 @@ pub struct Settings {
     /// Whether a list named for a repo is renamed when the repo is.
     #[serde(default)]
     pub follow_rename: FollowRename,
+}
+
+impl Settings {
+    pub fn default_reminder(&self) -> DefaultReminder {
+        DefaultReminder {
+            at_due: self.alarm_at_due,
+            before: self.alarm_before,
+        }
+    }
 }
 
 /// Absent means unchanged; `inbox: null` goes back to the default.

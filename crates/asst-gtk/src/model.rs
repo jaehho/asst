@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use asst_core::api::{Change, LinkView, ListView, StatusView, SyncState, TaskView};
 use asst_core::fmt;
+use asst_core::quickadd::{Reminder, Unusable};
 use asst_core::task::{Task, priority_level};
 use asst_core::time::{Trigger, When, resolve, weekday_code};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc, Weekday};
@@ -2008,23 +2009,47 @@ fn plural(n: i64, unit: &str) -> String {
 }
 
 pub fn reminder_label(trigger: &Trigger, task: &Task, now: DateTime<Tz>) -> String {
+    capitalize(&reminder_words(trigger, task.due.as_ref(), now))
+}
+
+/// `reminder_label` as it reads within a line.
+pub fn reminder_words(trigger: &Trigger, due: Option<&When>, now: DateTime<Tz>) -> String {
     let zone = now.timezone();
     match trigger {
         // What iOS and asst write for "when it's due".
-        Trigger::Absolute { at }
-            if task
-                .due
-                .as_ref()
-                .is_some_and(|d| d.has_time() && d.instant(zone) == *at) =>
-        {
-            "At the due time".into()
+        Trigger::Absolute { at } if due.is_some_and(|d| d.has_time() && d.instant(zone) == *at) => {
+            "at the due time".into()
         }
-        Trigger::Absolute { at } => capitalize(&fmt::due_label(&When::Utc { at: *at }, now)),
+        Trigger::Absolute { at } => fmt::due_label(&When::Utc { at: *at }, now),
         Trigger::Relative { offset, .. } => match offset.num_seconds() {
-            0 => "At the due time".to_string(),
+            0 => "at the due time".to_string(),
             s if s < 0 => format!("{} before", span(*offset)),
             _ => format!("{} after", span(*offset)),
         },
+    }
+}
+
+/// What will happen to a typed reminder once the task is added, for one due
+/// `due`; none was typed for a `Default` without a reason.
+pub fn typed_reminder_words(r: &Reminder, due: Option<&When>, now: DateTime<Tz>) -> String {
+    let zone = now.timezone();
+    match r {
+        Reminder::Typed(t) => reminder_words(t, due, now),
+        Reminder::FromNext(t) => {
+            let words = match t {
+                // Its clock time stays, but not the day that has gone by.
+                Trigger::Absolute { at } if due.is_none_or(|d| d.instant(zone) != *at) => {
+                    fmt::time_label(at.with_timezone(&zone).time())
+                }
+                _ => reminder_words(t, due, now),
+            };
+            format!("{words}, starting next time")
+        }
+        Reminder::Default(_, Some(Unusable::NoDate)) => "needs a due date".into(),
+        Reminder::Default(_, Some(Unusable::NoTime)) => "needs a due time".into(),
+        Reminder::Default(t, None) => t
+            .as_ref()
+            .map_or_else(String::new, |t| reminder_words(t, due, now)),
     }
 }
 
@@ -2670,6 +2695,43 @@ mod tests {
         assert_eq!(reminder_label(&absolute, &t, now()), "Tomorrow 5pm");
         t.due = Some(due);
         assert_eq!(reminder_label(&absolute, &t, now()), "At the due time");
+    }
+
+    #[test]
+    fn a_typed_reminder_says_what_the_task_will_get() {
+        let on = |d, h, m| When::local(date(9, d).and_hms_opt(h, m, 0).unwrap(), ny());
+        let day = |d| When::Date { date: date(9, d) };
+        let default = asst_core::config::Config::default().default_reminder();
+        // Now is Monday the 14th, 10:00.
+        for (typed, due, repeats, words) in [
+            ("!9am", None, false, "tomorrow 9am"),
+            ("!30m", None, false, "needs a due date"),
+            ("!", Some(day(14)), false, "needs a due time"),
+            ("!9am", Some(day(14)), false, "tomorrow 9am"),
+            ("!9am", Some(day(14)), true, "9am, starting next time"),
+            (
+                "!30m",
+                Some(day(14)),
+                true,
+                "30 min before, starting next time",
+            ),
+            (
+                "!",
+                Some(on(14, 9, 0)),
+                true,
+                "at the due time, starting next time",
+            ),
+            ("!30m", Some(on(14, 15, 0)), false, "30 min before"),
+            ("!", Some(on(14, 15, 0)), false, "at the due time"),
+        ] {
+            let parsed = asst_core::quickadd::parse(&format!("x {typed}"), now(), &[]);
+            let r = parsed.reminder(due.as_ref(), repeats, default, now());
+            assert_eq!(
+                typed_reminder_words(&r, due.as_ref(), now()),
+                words,
+                "{typed} {due:?}"
+            );
+        }
     }
 
     #[test]

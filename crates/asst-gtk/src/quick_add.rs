@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use asst_core::api::{AddSpec, Added, ListView};
+use asst_core::api::{AddSpec, Added, ListView, Settings};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, gdk, glib};
@@ -53,6 +53,7 @@ pub enum Msg {
 #[derive(Debug)]
 pub enum Cmd {
     Lists(client::Result<Vec<ListView>>),
+    Settings(client::Result<Settings>),
     ListMade(client::Result<ListView>),
     Added(client::Result<Box<Added>>),
 }
@@ -173,6 +174,7 @@ impl Component for QuickAdd {
         root.present();
         card.focus();
         sender.oneshot_command(async { Cmd::Lists(client::lists().await) });
+        sender.oneshot_command(async { Cmd::Settings(client::settings().await) });
 
         ComponentParts {
             model: QuickAdd {
@@ -257,6 +259,12 @@ impl Component for QuickAdd {
                 }
             }
             Cmd::Lists(Err(e)) => say(&e, true),
+            // An asstd that doesn't answer is said by the lists.
+            Cmd::Settings(settings) => {
+                if let Ok(s) = settings {
+                    widgets.card.set_default_reminder(s.default_reminder());
+                }
+            }
             Cmd::Added(result) => {
                 self.busy = false;
                 if let Ok(added) = &result

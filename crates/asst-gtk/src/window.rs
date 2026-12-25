@@ -1422,6 +1422,9 @@ impl Component for Window {
             // Rebuild only when the clock or the blocks actually moved:
             // tearing the Day column down every minute is the flash.
             Msg::Tick => {
+                if self.adding.is_some() {
+                    w.add_card.redate();
+                }
                 if self.nav == Nav::Day {
                     let day = self.day_day;
                     self.reload_blocks(&sender, day);
@@ -2595,7 +2598,7 @@ impl Component for Window {
                 }
             },
             Cmd::Settings(result) => match result {
-                Ok(s) => self.take_settings(s, &sender),
+                Ok(s) => self.take_settings(w, s, &sender),
                 Err(e) => {
                     if self.settings.is_some() {
                         toast(w, &e);
@@ -2609,7 +2612,7 @@ impl Component for Window {
                 }
                 // Unanswered, the dialog opens on the last copy.
                 if let Ok(s) = result {
-                    self.take_settings(s, &sender);
+                    self.take_settings(w, s, &sender);
                 }
                 w.preferences = Some(settings::open(
                     &w.window,
@@ -2626,7 +2629,7 @@ impl Component for Window {
                 eprintln!("asst-gtk: asstd refused a setting: {raw}");
                 let why = settings::plain_refusal(&raw);
                 if let Some(s) = daemon {
-                    self.take_settings(s, &sender);
+                    self.take_settings(w, s, &sender);
                 }
                 let said = w
                     .preferences
@@ -2980,7 +2983,8 @@ impl Window {
     }
 
     /// The daemon's settings as it has them now.
-    fn take_settings(&mut self, s: Settings, sender: &ComponentSender<Self>) {
+    fn take_settings(&mut self, w: &Widgets, s: Settings, sender: &ComponentSender<Self>) {
+        w.add_card.set_default_reminder(s.default_reminder());
         // Another list is the inbox: the Inbox view, its tile's list and
         // the add card's chip are all of the old one until the lists are
         // read again.
@@ -3204,6 +3208,14 @@ impl Window {
             w.add_card.open(target.clone());
         }
         self.adding = Some(target);
+        // Its chips tell of asstd's default reminder, which `asst settings`
+        // can change without this window hearing of it.
+        sender.oneshot_command(async {
+            match client::settings().await {
+                Ok(s) => Cmd::Settings(Ok(s)),
+                Err(_) => Cmd::Toast(Ok(String::new())),
+            }
+        });
         self.add_folding = false;
         self.shown = 0;
         self.render(w, sender, false);
