@@ -4873,10 +4873,11 @@ impl Window {
                     }
                     text
                 };
-                // `pick remove <words>`: the Remove button on the line that
-                // says them.
+                // `pick remove <words>`: the ⊗ on the line that says them.
                 let removes = |w: &gtk::Widget| {
-                    w.tooltip_text().is_some_and(|t| t == "Remove")
+                    w.downcast_ref::<gtk::Button>()
+                        .and_then(|b| b.icon_name())
+                        .is_some_and(|i| i == "cross-large-circle-filled-symbolic")
                         && want.strip_prefix("remove ").is_some_and(|line| {
                             w.parent().is_some_and(|p| words(&p).contains(line))
                         })

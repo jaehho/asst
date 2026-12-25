@@ -10,6 +10,7 @@ use asst_core::api::ListView;
 use asst_core::fmt;
 use asst_core::nominatim::Place;
 use asst_core::quickadd;
+use asst_core::recur;
 use asst_core::task::{LocationAlarm, Task};
 use asst_core::time::{Trigger, When};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
@@ -56,6 +57,20 @@ impl Schedule {
         Schedule {
             due: task.due.clone(),
             rrule: task.rrule.clone(),
+        }
+    }
+
+    /// The same with another due date. The end of the repeat is rewritten as
+    /// asstd rewrites it then, so it still reads as the day that was chosen.
+    pub fn with_due(&self, due: Option<When>, zone: Tz) -> Schedule {
+        let refit = self
+            .rrule
+            .as_deref()
+            .zip(due.as_ref())
+            .and_then(|(rule, new)| recur::refit_until(rule, self.due.as_ref(), new, zone));
+        Schedule {
+            rrule: refit.or_else(|| self.rrule.clone()),
+            due,
         }
     }
 }
@@ -240,8 +255,8 @@ pub fn date_popover(
         let on_change = on_change.clone();
         let popover = popover.clone();
         Rc::new(move |d| {
-            let mut s = state.borrow().clone();
-            s.due = Some(model::on_date(s.due.as_ref(), d, zone));
+            let s = state.borrow().clone();
+            let s = s.with_due(Some(model::on_date(s.due.as_ref(), d, zone)), zone);
             *state.borrow_mut() = s.clone();
             on_change(s);
             popover.popdown();
@@ -377,10 +392,10 @@ pub fn date_popover(
                 chips.append(&ui::label("Not a date I know", &["dim-label", "caption"]));
                 return;
             };
-            let s = Schedule {
-                due: Some(due.clone()),
-                rrule: p.rrule.clone().or_else(|| state.borrow().rrule.clone()),
-            };
+            let mut s = state.borrow().with_due(Some(due.clone()), zone);
+            if p.rrule.is_some() {
+                s.rrule = p.rrule.clone();
+            }
             let mut text = capitalize(&fmt::due_label(&due, now));
             if let Some(r) = &p.rrule {
                 text = format!(
@@ -477,9 +492,9 @@ pub fn date_popover(
             let apply = apply.clone();
             let stack = stack.clone();
             Rc::new(move |t| {
-                let mut s = state.borrow().clone();
-                s.due = Some(model::at_time(s.due.as_ref(), t, today, zone));
-                apply(s);
+                let s = state.borrow().clone();
+                let due = model::at_time(s.due.as_ref(), t, today, zone);
+                apply(s.with_due(Some(due), zone));
                 stack.set_visible_child_name("main");
             })
         };
@@ -543,11 +558,11 @@ pub fn date_popover(
             let state = state.clone();
             let apply = apply.clone();
             time_row.clear.connect_clicked(move |_| {
-                let mut s = state.borrow().clone();
-                s.due = s.due.map(|d| When::Date {
+                let s = state.borrow().clone();
+                let due = s.due.as_ref().map(|d| When::Date {
                     date: d.local_date(zone),
                 });
-                apply(s);
+                apply(s.with_due(due, zone));
             });
         }
 
@@ -725,26 +740,35 @@ fn repeat_pages(
             .arrow()
             .build(move || {
                 let s = state.borrow().clone();
-                let initial = s
+                let shown = s
                     .rrule
                     .as_deref()
-                    .and_then(|r| Repeat::parse(r, s.due.as_ref(), zone))
-                    .unwrap_or_else(|| Repeat {
-                        freq: Freq::Weekly,
-                        days: vec![
-                            s.due
-                                .as_ref()
-                                .map_or(today, |d| d.local_date(zone))
-                                .weekday(),
-                        ],
-                        ..Repeat::default()
-                    });
+                    .and_then(|r| Repeat::parse(r, s.due.as_ref(), zone));
+                let unchanged = shown.as_ref().map(Repeat::to_rule);
+                let initial = shown.unwrap_or_else(|| Repeat {
+                    freq: Freq::Weekly,
+                    days: vec![
+                        s.due
+                            .as_ref()
+                            .map_or(today, |d| d.local_date(zone))
+                            .weekday(),
+                    ],
+                    ..Repeat::default()
+                });
                 ui::clear(&editor_slot);
                 let set_rule = set_rule.clone();
                 editor_slot.append(&repeat_editor(
                     initial,
                     opts.sunday_first,
-                    Rc::new(move |rule| set_rule(Some(rule))),
+                    Rc::new(move |rule| {
+                        // The rule can say more than `to_rule` writes, such as
+                        // WKST or an end another client wrote as an instant.
+                        set_rule(if unchanged.as_ref() == Some(&rule) {
+                            s.rrule.clone()
+                        } else {
+                            Some(rule)
+                        })
+                    }),
                 ));
                 stack.set_visible_child_name("custom");
             });
