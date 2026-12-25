@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use asst_core::api::{
-    AddSpec, Added, Change, LinkView, ListChange, ListSpec, ListView, Settings, SettingsChange,
-    StatusView, SyncState, TaskView, query,
+    AddSpec, Added, Change, LinkView, ListChange, ListSpec, ListView, RESTART_GRACE, Settings,
+    SettingsChange, StatusView, SyncState, TaskView, query,
 };
 use asst_core::fmt;
 use asst_core::store::{Query, View};
@@ -1228,7 +1228,13 @@ impl Component for Window {
                                             out.emit(Cmd::LoginDone(a.ok, a.message.to_string()));
                                         }
                                     }
-                                    Some(_) = owner.next() => { out.emit(Cmd::Changed); }
+                                    Some(new) = owner.next() => {
+                                        if new.is_none() {
+                                            // One restarted on purpose is back at once.
+                                            let _ = tokio::time::timeout(RESTART_GRACE, owner.next()).await;
+                                        }
+                                        out.emit(Cmd::Changed);
+                                    }
                                     else => break,
                                 }
                             }
@@ -1481,7 +1487,11 @@ impl Component for Window {
                 w.scroller.grab_focus();
             }
             Msg::ToggleSidebar => w.outer.set_show_sidebar(!w.outer.shows_sidebar()),
-            Msg::Refresh => self.reload(&sender),
+            // Try Again.
+            Msg::Refresh => {
+                client::reads_start(true);
+                self.reload(&sender);
+            }
             // The now-line and the tracked lane both follow the clock.
             // Rebuild only when the clock or the blocks actually moved:
             // tearing the Day column down every minute is the flash.
@@ -2561,6 +2571,7 @@ impl Component for Window {
         let tx: Tx = sender.input_sender().clone();
         match cmd {
             Cmd::Loaded(generation, result) => {
+                client::reads_start(false);
                 // Read before a typed edit landed, it would put the old words
                 // back; the answer to that edit loads again.
                 if generation != self.load_generation || w.editor.sending() {

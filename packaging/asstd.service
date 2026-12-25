@@ -1,6 +1,10 @@
 [Unit]
 Description=asst: task sync and reminders
 Documentation=https://github.com/jaehho/asst
+# A change made in the window starts asstd too. With a limit, a few of them
+# while a fault comes back at every start would end the restarts below, and no
+# reminder would ring again.
+StartLimitIntervalSec=0
 
 [Service]
 # Ready once it owns its bus name, so clients never race its start.

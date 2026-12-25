@@ -2,6 +2,7 @@
 //! serves `dev.jaeho.Asst1` to the CLI, the window and quick add.
 
 mod daemon;
+mod fault;
 mod follow;
 mod github;
 mod location;
@@ -13,7 +14,6 @@ use anyhow::Context;
 use asst_core::api::{BUS_NAME, OBJECT_PATH};
 use asst_core::config::{self, Config};
 use asst_core::store::Store;
-use tokio::task::{JoinError, JoinSet};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,6 +27,7 @@ async fn main() -> anyhow::Result<()> {
         log.format_timestamp(None);
     }
     log.init();
+    fault::end_on_panic();
 
     let config = Config::load()?;
     let zone = asst_core::time::local_zone();
@@ -50,65 +51,25 @@ async fn main() -> anyhow::Result<()> {
         })?;
     log::info!("serving {BUS_NAME} in {}", zone.name());
 
-    let mut loops = JoinSet::new();
-    loops.spawn(service::pump(conn.clone(), events));
-    loops.spawn(daemon.clone().sync_loop());
-    loops.spawn(reminders::run(daemon.clone(), conn.clone()));
-    loops.spawn(location::run(daemon.clone(), conn.clone()));
-    loops.spawn(system::run(daemon.clone()));
-    loops.spawn(github::run(daemon.clone()));
+    tokio::spawn(service::pump(conn.clone(), events));
+    tokio::spawn(daemon.clone().sync_loop());
+    tokio::spawn(reminders::run(daemon.clone(), conn.clone()));
+    tokio::spawn(location::run(daemon.clone(), conn.clone()));
+    tokio::spawn(system::run(daemon.clone()));
+    tokio::spawn(github::run(daemon.clone()));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
-        // Without `flush`, which could meet what the loop did. The edits it
-        // would push are in the cache for the next start.
-        e = first_panic(&mut loops) => anyhow::bail!("a background loop failed: {e}"),
     }
     log::info!("stopping");
     daemon.flush().await;
     Ok(())
 }
 
-/// Waits for a loop to panic. asstd ends then, and systemd starts it again:
-/// without the loop it would answer on the bus as if well, and not sync or
-/// not ring. A loop that returns has logged why it has nothing to do here.
-async fn first_panic(loops: &mut JoinSet<()>) -> JoinError {
-    while let Some(ended) = loops.join_next().await {
-        if let Err(e) = ended {
-            return e;
-        }
-    }
-    std::future::pending().await
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use tokio::task::JoinSet;
-    use tokio::time::timeout;
-
-    /// #84: the others kept asstd up with no reminders.
-    #[tokio::test]
-    async fn a_loop_that_panics_ends_asstd_and_one_that_returns_does_not() {
-        let wait = Duration::from_millis(50);
-        let mut loops = JoinSet::new();
-        loops.spawn(async {});
-        loops.spawn(std::future::pending());
-        let ended = timeout(wait, super::first_panic(&mut loops)).await;
-        assert!(ended.is_err(), "one returned, one runs");
-        loops.spawn(async { panic!("made up") });
-        let ended = timeout(wait, super::first_panic(&mut loops)).await;
-        assert!(ended.unwrap().is_panic());
-
-        let mut returned = JoinSet::new();
-        returned.spawn(async {});
-        let ended = timeout(wait, super::first_panic(&mut returned)).await;
-        assert!(ended.is_err(), "none is left to panic");
-    }
-
     /// `window.toml` is the window's: it writes the file whole and keeps
     /// the archive, the order and the icons in it. The daemon names neither
     /// the file nor the helpers that read it, so what it learns about a

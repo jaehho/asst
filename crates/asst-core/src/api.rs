@@ -2,14 +2,43 @@
 //! results are JSON strings of the types below: easy to evolve, and readable
 //! with `busctl --user call dev.jaeho.Asst.Daemon /dev/jaeho/Asst dev.jaeho.Asst1 Status`.
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
+use zbus::proxy::MethodFlags;
 
 use crate::config::DefaultReminder;
 use crate::github::FollowRename;
 use crate::store::{Block, Query, Row};
 use crate::task::Task;
 use crate::time::{Trigger, When};
+
+/// How long asstd may be off the bus before a client says so: an update
+/// restarts it in less.
+pub const RESTART_GRACE: Duration = Duration::from_secs(1);
+
+/// Ask asstd something for a client that follows it. Without `start` the bus
+/// does not start an asstd that is gone. systemd starts it again after a
+/// fault, later each time, and a start asked for in between comes before that
+/// delay is over (#93).
+pub async fn ask<B>(
+    proxy: &AsstProxy<'_>,
+    method: &'static str,
+    body: &B,
+    start: bool,
+) -> zbus::Result<String>
+where
+    B: Serialize + zbus::DynamicType,
+{
+    let flags = if start {
+        MethodFlags::empty()
+    } else {
+        MethodFlags::NO_AUTO_START
+    };
+    let answer = proxy.inner().call_with_flags(method, flags, body).await?;
+    Ok(answer.expect("None is for a call that wants no answer"))
+}
 
 /// The app itself (GApplication, desktop entry) owns `dev.jaeho.Asst`.
 pub const BUS_NAME: &str = "dev.jaeho.Asst.Daemon";
@@ -536,6 +565,18 @@ pub fn reply_text(e: &zbus::Error) -> Option<String> {
     text.filter(|t| !t.is_empty()).map(str::to_owned)
 }
 
+/// A D-Bus error as a sentence: the daemon's own message when it sent one.
+pub fn describe(e: &zbus::Error) -> String {
+    use zbus::fdo::Error::{NameHasNoOwner, ServiceUnknown};
+    match e {
+        // The second is what the bus says when it was told to start nothing.
+        zbus::Error::FDO(fdo) if matches!(**fdo, ServiceUnknown(_) | NameHasNoOwner(_)) => {
+            "asstd is not running (systemctl --user start asstd)".into()
+        }
+        other => reply_text(other).unwrap_or_else(|| other.to_string()),
+    }
+}
+
 /// Show a task in the window, over D-Bus: the window's app ID answers
 /// `org.freedesktop.Application.ActivateAction("open-task", href)`, and the
 /// bus starts the window first when it isn't running (its service file).
@@ -646,6 +687,11 @@ mod tests {
             None
         );
         assert_eq!(reply_text(&zbus::Error::InvalidReply), None);
+        for gone in ["ServiceUnknown", "NameHasNoOwner"] {
+            let name = format!("org.freedesktop.DBus.Error.{gone}");
+            let said = describe(&answered(&name, Some("The name is not there")));
+            assert!(said.starts_with("asstd is not running"), "{gone}: {said}");
+        }
     }
 
     #[test]
