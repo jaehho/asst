@@ -631,7 +631,10 @@ fn item(task: &Task) -> Ref {
         id: task.uid.clone(),
         title: task.summary.clone(),
         open: task.is_open(),
-        body: task.description.as_deref().map(github::plain_lines),
+        // Blank notes are none, as they are in an issue
+        body: (task.description.as_deref())
+            .filter(|d| !d.trim().is_empty())
+            .map(github::plain_lines),
         priority: task.priority,
         labels: Vec::new(),
         opened: None,
@@ -3181,6 +3184,24 @@ mod tests {
         assert_eq!(rig.go().await, Round::Done);
         assert_eq!(task_says(&rig, &uid).0, "C");
         assert_eq!(issues.lock().unwrap()[0]["title"], "C");
+    }
+
+    #[tokio::test]
+    async fn a_lost_new_issue_is_known_by_blank_notes_too() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let issues = lose_first_issue(&rig, Lost::Answer);
+        let blank = [Edit::Description(Some(" \n".into()))];
+        let uid = rig.typed("jaehho/demo", "One", &blank);
+        assert_eq!(rig.go().await, Round::Offline);
+        rig.daemon.edit(&uid, &say("title", "Two")).unwrap();
+        for _ in 0..2 {
+            rig.now += chrono::Duration::minutes(2);
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(rig.opened("jaehho/demo"), ["One"]);
+        assert_eq!(issues.lock().unwrap()[0]["title"], "Two");
+        assert_eq!(notes_of(&rig, &uid), " \n", "his to clear");
     }
 
     #[tokio::test]
