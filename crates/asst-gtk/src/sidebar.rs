@@ -534,9 +534,14 @@ fn sync_tooltip(status: Option<&StatusView>) -> String {
     let account = account_line(s)
         .map(|a| format!("{}\n", glib::markup_escape_text(&a)))
         .unwrap_or_default();
+    let now = pickers::now();
+    let fault = match s.recent_fault(now.to_utc()) {
+        Some(f) => format!("\nasstd ended by a fault {}", model::ago(f.at, now)),
+        None => String::new(),
+    };
     match s.state {
         SyncState::Offline => format!(
-            "{account}<b>Can't reach the server</b>\nChanges made now are sent when it's back.{}",
+            "{account}<b>Can't reach the server</b>\nChanges made now are sent when it's back.{}{fault}",
             match s.pending {
                 0 => String::new(),
                 1 => "\n1 change waiting to be sent".into(),
@@ -544,8 +549,8 @@ fn sync_tooltip(status: Option<&StatusView>) -> String {
             }
         ),
         _ => format!(
-            "{account}{}\n{keys}",
-            glib::markup_escape_text(&model::sync_state(s, pickers::now()))
+            "{account}{}{fault}\n{keys}",
+            glib::markup_escape_text(&model::sync_state(s, now))
         ),
     }
 }
@@ -1418,6 +1423,7 @@ mod tests {
             pending: 0,
             zone: "UTC".into(),
             location: None,
+            fault: None,
         };
         for (server, user, want) in [
             (
@@ -1453,6 +1459,18 @@ mod tests {
         assert!(tip.starts_with("jaeho on cloud.example.com\n"), "{tip}");
         let tip = sync_tooltip(Some(&status(None, None)));
         assert!(!tip.contains(" on "), "{tip}");
+        // And it says that asstd ended by a fault, for a day (#84).
+        let ended = |hours: i64| {
+            let at = chrono::Utc::now() - chrono::Duration::hours(hours);
+            let what = "made up".into();
+            let fault = Some(asst_core::api::Fault { at, what });
+            sync_tooltip(Some(&StatusView {
+                fault,
+                ..status(None, None)
+            }))
+        };
+        assert!(ended(2).contains("asstd ended by a fault"), "{}", ended(2));
+        assert!(!ended(25).contains("fault"), "{}", ended(25));
     }
 
     fn hidden_list(href: &str, why: Why) -> (ListView, Why) {

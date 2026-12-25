@@ -30,14 +30,17 @@ async fn main() -> anyhow::Result<()> {
         log.format_timestamp(None);
     }
     log.init();
-    fault::end_on_panic();
 
     let config = Config::load()?;
     let zone = asst_core::time::local_zone();
     let dir = config::state_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let note = dir.join("fault.json");
+    let last_fault = fault::last(&note);
+    fault::end_on_panic(note);
     let store = Store::open(&dir.join("asst.db"), zone).context("opening the task cache")?;
     let (daemon, events) = daemon::Daemon::new(config, store, zone);
+    daemon.set_last_fault(last_fault);
 
     let service = service::Service {
         daemon: daemon.clone(),

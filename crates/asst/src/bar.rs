@@ -171,6 +171,7 @@ mod tests {
             pending: 0,
             zone: zone.into(),
             location: None,
+            fault: None,
         }
     }
 

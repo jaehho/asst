@@ -161,6 +161,26 @@ pub struct StatusView {
     /// position arrives or no task has a location reminder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// How asstd last ended by a fault, however long ago.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<Fault>,
+}
+
+/// A panic that ended asstd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fault {
+    pub at: DateTime<Utc>,
+    /// Its message, and where in the source it came from.
+    pub what: String,
+}
+
+impl StatusView {
+    /// The last fault, for the day after it: long enough to be seen, and
+    /// asstd has run well since when it was one of a kind.
+    pub fn recent_fault(&self, now: DateTime<Utc>) -> Option<&Fault> {
+        let day = chrono::Duration::days(1);
+        self.fault.as_ref().filter(|f| now - f.at < day)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
