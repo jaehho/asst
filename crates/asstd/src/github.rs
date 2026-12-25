@@ -3410,8 +3410,9 @@ mod tests {
     /// saying the same, nobody's last word undone, and then quiet.
     #[tokio::test]
     async fn whatever_answers_are_lost_no_edit_is() {
-        // Of the seeds that fail when `settle` does nothing, or never waits
-        answers_are_lost(24..=29).await;
+        // Of the seeds that fail when `settle` does nothing, never waits, or
+        // takes an issue asst closed for a new one: that last, 3 in 1000 do
+        answers_are_lost([1, 2, 10, 283, 330, 333]).await;
     }
 
     /// The same for long: `cargo test -p asstd soak_whatever_answers --
@@ -3422,7 +3423,7 @@ mod tests {
         answers_are_lost(soak_seeds(1..=600)).await;
     }
 
-    async fn answers_are_lost(seeds: std::ops::RangeInclusive<u64>) {
+    async fn answers_are_lost(seeds: impl IntoIterator<Item = u64>) {
         const REPO: &str = "jaehho/demo";
         const LIST: &str = "/cal/demo/";
         for seed in seeds {
@@ -3499,18 +3500,18 @@ mod tests {
                         rig.go().await;
                     }
                     7..=11 if !t.gone => match dice.roll(12) {
-                        0..=3 => {
+                        0..=2 => {
                             told(format!("{which} here: title {word}"));
                             rig.daemon.edit(&t.uid, &say("title", &word)).unwrap();
                             t.title.here(&word);
                             t.titles.push(word);
                         }
-                        4..=6 => {
+                        3..=4 => {
                             told(format!("{which} here: notes {word}"));
                             rig.daemon.edit(&t.uid, &say("notes", &word)).unwrap();
                             t.notes.here(&word);
                         }
-                        7..=9 => {
+                        5..=6 => {
                             let open = !task_says(&rig, &t.uid).3;
                             told(format!("{which} here: open {open}"));
                             match open {
@@ -3519,7 +3520,7 @@ mod tests {
                             };
                             t.open_here = Some(open);
                         }
-                        10 => {
+                        7..=10 => {
                             t.away = !t.away;
                             t.moved = true;
                             told(format!("{which} here: away {}", t.away));
@@ -3607,6 +3608,13 @@ mod tests {
                 }
                 let here = task_says(&rig, &t.uid);
                 assert_eq!(open, usize::from(here.3), "{here:?} {its:?}: {story}");
+                let open = match (t.open_here, t.open_web) {
+                    (Some(_), Some(_)) => None,
+                    // It can have been moved before a pass saw the web's
+                    (None, Some(_)) if t.moved => None,
+                    (one, other) => Some(one.or(other).unwrap_or(true)),
+                };
+                assert_eq!(here.3, open.unwrap_or(here.3), "{here:?}: {story}");
                 if t.moved {
                     continue;
                 }
@@ -3616,13 +3624,6 @@ mod tests {
                 }
                 assert!(t.title.allows(&here.0), "{here:?}: {story}");
                 assert!(t.notes.allows(&here.1), "{here:?}: {story}");
-                match (t.open_here, t.open_web) {
-                    (Some(_), Some(_)) => {}
-                    (one, other) => {
-                        let open = one.or(other).unwrap_or(true);
-                        assert_eq!(here.3, open, "{here:?}: {story}");
-                    }
-                }
             }
         }
     }
