@@ -4,7 +4,7 @@
 //! which is what gets shown and sent). Events are read-only: one copy, the
 //! server's, kept as it came.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -626,6 +626,10 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn list_hrefs(&self) -> Result<HashSet<String>> {
+        Ok(self.lists()?.into_iter().map(|l| l.href).collect())
+    }
+
     /// A list by href, exact name, or unambiguous name prefix (any case).
     pub fn find_list(&self, key: &str) -> Result<ListRow> {
         match named(&self.lists()?, key) {
@@ -649,8 +653,9 @@ impl Store {
     /// changed since the last pull (their token moved), and whether any list
     /// itself appeared, went, or was renamed.
     pub fn apply_lists(&mut self, remote: &[RemoteList]) -> Result<(Vec<ListRow>, bool)> {
+        let known = self.list_hrefs()?;
         let (stale, changed) = self.take_lists(remote)?;
-        let dropped = self.drop_lists(remote, false, Utc::now())?;
+        let dropped = self.drop_lists(remote, &known, false, Utc::now())?;
         Ok((stale, dropped || changed))
     }
 
@@ -694,24 +699,29 @@ impl Store {
     }
 
     /// The second half of `apply_lists`: drop the lists that are not in the
-    /// server's listing, with their tasks and the edits to them. What waits
-    /// for a task that the phone moved out of the list before that goes to
-    /// where it is now; unless every other list was `read` after the listing,
-    /// a list with such a task stays until that is known. A task that whoever
-    /// deleted the list cannot have seen in it goes to the inbox, to be sent
-    /// from there (#82): one that was never sent, or whose upload was answered
-    /// after the last listing, since a list in Nextcloud's trash bin still
-    /// takes files. With no list to go to, such a task keeps its own. Returns
-    /// whether any list went.
+    /// server's listing, with their tasks and the edits to them. Only those
+    /// `known` before the listing was asked for: one that was made here while
+    /// it was on its way is not in it.
+    ///
+    /// What waits for a task that the phone moved out of the list before that
+    /// goes to where it is now; unless every other list was `read` after the
+    /// listing, a list with such a task stays until that is known. A task that
+    /// whoever deleted the list cannot have seen in it goes to the inbox, to be
+    /// sent from there (#82): one that was never sent, or whose upload was
+    /// answered after the last listing, since a list in Nextcloud's trash bin
+    /// still takes files. With no list to go to, such a task keeps its own.
+    /// Returns whether any list went.
     pub fn drop_lists(
         &mut self,
         remote: &[RemoteList],
+        known: &HashSet<String>,
         read: bool,
         now: DateTime<Utc>,
     ) -> Result<bool> {
         let (here, gone): (Vec<ListRow>, Vec<ListRow>) = self
             .lists()?
             .into_iter()
+            .filter(|l| known.contains(&l.href) || remote.iter().any(|r| r.href == l.href))
             .partition(|l| remote.iter().any(|r| r.href == l.href));
         for list in &here {
             // These uploads were answered, and their list is there.
@@ -3065,7 +3075,8 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         let left = [list("/cal/inbox/", "Inbox", "t1")];
         s.apply_lists(&left).unwrap();
         assert_eq!(s.get("/cal/work/a.ics").unwrap().unwrap().task.priority, 1);
-        assert!(s.drop_lists(&left, true, now()).unwrap());
+        let known = s.list_hrefs().unwrap();
+        assert!(s.drop_lists(&left, &known, true, now()).unwrap());
         let pending = s.pending().unwrap();
         assert!(pending.iter().all(|p| p.list == "/cal/inbox/"));
         let titles = pending.iter().map(|p| s.find(&p.uid).unwrap().task.summary);

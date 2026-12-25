@@ -1287,14 +1287,20 @@ impl Daemon {
 
     /// After a change to lists on the server: take its listing, tell clients.
     async fn lists_changed(&self, remote: &CalDav) -> Result<()> {
+        let known = self.store().list_hrefs()?;
         let lists = remote.lists().await.map_err(remote_error)?;
-        self.adopt_lists(&lists)
+        self.adopt_lists(&known, &lists)
     }
 
     /// The server's listing of lists, as just read, is the cache's: tell
-    /// clients, and sync soon.
-    pub fn adopt_lists(&self, lists: &[RemoteList]) -> Result<()> {
-        self.store().apply_lists(lists)?;
+    /// clients, and sync soon. `known` are the lists the cache had before the
+    /// listing was asked for (`Store::drop_lists`).
+    pub fn adopt_lists(&self, known: &HashSet<String>, lists: &[RemoteList]) -> Result<()> {
+        {
+            let mut store = self.store();
+            store.take_lists(lists)?;
+            store.drop_lists(lists, known, false, Utc::now())?;
+        }
         self.emit(Event::Changed);
         self.wake_reminder_loops();
         self.refresh_pending();
@@ -1951,7 +1957,7 @@ mod tests {
         let daemon = two_lists();
         let woken = |n: &Notify| n.notified().now_or_never().is_some();
         assert!(!woken(&daemon.wake_reminders) && !woken(&daemon.wake_places));
-        daemon.adopt_lists(&[]).unwrap();
+        daemon.adopt_lists(&HashSet::new(), &[]).unwrap();
         assert!(woken(&daemon.wake_reminders), "the time reminders");
         assert!(woken(&daemon.wake_places), "the place reminders");
     }

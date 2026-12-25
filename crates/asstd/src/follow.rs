@@ -57,9 +57,10 @@ impl ListNames for Daemon {
         server.update_list(href, Some(name), None).await?;
         // It is done on the server. The cache hears of it now, or with the
         // next sync, which the failure asks for.
+        let known = self.store().list_hrefs().unwrap_or_default();
         match server.lists().await {
             Ok(lists) => {
-                if let Err(e) = self.adopt_lists(&lists) {
+                if let Err(e) = self.adopt_lists(&known, &lists) {
                     log::warn!("keeping the lists after a rename: {e}");
                 }
             }
@@ -243,6 +244,7 @@ async fn try_follow(
     }
 
     // The lists as they are now, not as the cache last had them
+    let known = daemon.store().list_hrefs()?;
     let fresh = match lists.fresh().await {
         Ok(fresh) => fresh,
         Err(e) => {
@@ -250,7 +252,7 @@ async fn try_follow(
             return Ok(());
         }
     };
-    daemon.adopt_lists(&fresh)?;
+    daemon.adopt_lists(&known, &fresh)?;
     // The link goes with its list if the server no longer has it
     let Some(link) = link_of(daemon, href)? else {
         return Ok(());
@@ -688,7 +690,10 @@ mod tests {
             assert_eq!(name(&fresh, &old).as_deref(), Some("follow-test-old"));
 
             // The step, from a marker as the GitHub pass leaves it
-            daemon.adopt_lists(&fresh).map_err(|e| e.to_string())?;
+            let known = daemon.store().list_hrefs().map_err(|e| e.to_string())?;
+            daemon
+                .adopt_lists(&known, &fresh)
+                .map_err(|e| e.to_string())?;
             let now = Utc::now();
             {
                 let store = daemon.store();

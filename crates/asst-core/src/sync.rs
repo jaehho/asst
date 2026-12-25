@@ -320,6 +320,7 @@ pub async fn pull<R: Remote>(
     remote: &R,
     report: &mut Report,
 ) -> Result<(), SyncError> {
+    let known = lock(store).list_hrefs()?;
     let home = remote.collections().await?;
     let (stale, changed) = lock(store).take_lists(&home.lists)?;
     report.lists_changed |= changed;
@@ -361,7 +362,7 @@ pub async fn pull<R: Remote>(
     }
     // Only now, since a task may have been moved out of a list before that
     // was deleted.
-    report.lists_changed |= lock(store).drop_lists(&home.lists, all_read, Utc::now())?;
+    report.lists_changed |= lock(store).drop_lists(&home.lists, &known, all_read, Utc::now())?;
     if settled {
         lock(store).all_read()?;
     }
@@ -554,6 +555,7 @@ pub(crate) mod fake {
     }
 
     type During = Box<dyn FnOnce(&str) + Send>;
+    type Happens = Box<dyn FnOnce() + Send>;
 
     #[derive(Default)]
     pub struct Server {
@@ -569,6 +571,9 @@ pub(crate) mod fake {
         pub refuse_deletes: Mutex<Option<u16>>,
         /// The list that cannot be read for now.
         pub unreadable: Mutex<Option<String>>,
+        /// What happens on this side while the answer to a request, named as
+        /// in `requests`, is on its way.
+        pub during_answer: Mutex<Option<(&'static str, Happens)>>,
         pub requests: Mutex<Vec<String>>,
     }
 
@@ -710,6 +715,14 @@ pub(crate) mod fake {
             }
         }
 
+        fn answers(&self, request: &str) {
+            let mut during = self.during_answer.lock().unwrap();
+            if let Some((_, happens)) = during.take_if(|(to, _)| request.starts_with(*to)) {
+                drop(during);
+                happens();
+            }
+        }
+
         fn lose(&self) -> bool {
             std::mem::take(&mut *self.lose_next_response.lock().unwrap())
         }
@@ -735,6 +748,7 @@ pub(crate) mod fake {
                     writable: true,
                 })
                 .partition(|l| calendars.contains(&l.href));
+            self.answers("PROPFIND home");
             async move {
                 Ok(Home {
                     lists: tasks,
@@ -748,7 +762,8 @@ pub(crate) mod fake {
             list: &str,
             token: Option<&str>,
         ) -> impl Future<Output = Result<Changes, RemoteError>> + Send {
-            self.log(format!("REPORT {list} {token:?}"));
+            let request = format!("REPORT {list} {token:?}");
+            self.log(request.clone());
             let lists = self.lists.lock().unwrap();
             let since = token.map(|t| t.strip_prefix("sync/").and_then(|n| n.parse::<u64>().ok()));
             let result = match (lists.get(list), since) {
@@ -787,6 +802,8 @@ pub(crate) mod fake {
                     complete: true,
                 }),
             };
+            drop(lists);
+            self.answers(&request);
             async move { result }
         }
 
@@ -889,6 +906,7 @@ mod tests {
 
     use super::fake::Server;
     use super::*;
+    use crate::caldav::RemoteList;
     use crate::store::TextField;
     use crate::task::{Edit, Status};
     use crate::time::{Trigger, When};
@@ -1625,6 +1643,46 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         settle(&store, &server).await;
         assert!(!known(&store, "A"));
         assert_eq!(server.files(), []);
+    }
+
+    /// A list that he makes here while a round is under way is not in what
+    /// the server said its lists are.
+    #[tokio::test]
+    async fn a_list_made_here_during_a_round_stays_with_its_tasks_and_link() {
+        const NEW: &str = "/cal/new/";
+        for during in ["PROPFIND home", "REPORT /cal/inbox/"] {
+            let (store, server) = two_lists().await;
+            let server = Arc::new(server);
+            server.put_external("/cal/inbox/B.ics", &phone_task("B", "So that it is read"));
+            let (here, there) = (store.clone(), server.clone());
+            let makes = move || {
+                there.add_list(NEW, "New");
+                let list = |href: &str, name: &str| RemoteList {
+                    href: href.into(),
+                    name: name.into(),
+                    color: None,
+                    order: None,
+                    sync_token: None,
+                    ctag: None,
+                    writable: true,
+                };
+                let mut s = here.lock().unwrap();
+                s.apply_lists(&[list(LIST, "Inbox"), list(WORK, "Work"), list(NEW, "New")])
+                    .unwrap();
+                s.gh_link("jaehho/demo", NEW).unwrap();
+                let edits = [Edit::Summary("In the new list".into())];
+                s.create("New", &edits, Utc::now()).unwrap();
+            };
+            *server.during_answer.lock().unwrap() = Some((during, Box::new(makes)));
+            for _ in 0..3 {
+                sync(&store, &*server).await.unwrap();
+                let s = store.lock().unwrap();
+                assert_eq!(s.list_tasks(NEW).unwrap().len(), 1, "{during}");
+                let link = ("jaehho/demo".to_string(), NEW.to_string());
+                assert_eq!(s.gh_links().unwrap(), [link], "{during}");
+            }
+            assert!(server.files().iter().any(|(href, _)| href.starts_with(NEW)));
+        }
     }
 
     /// What the log keeps, oldest first.
