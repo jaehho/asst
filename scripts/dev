@@ -12,9 +12,6 @@
 #   scripts/dev asst ARGS...       the dev CLI on them
 #   scripts/dev window [ARGS...]   build, then the window in the private sway
 #   scripts/dev tray               a stand-in tray on the bus (scripts/sni-host.py), before window
-#   scripts/dev steno              a stand-in steno on the bus (scripts/steno-host.py), printing what
-#                                  Open meeting asks for to steno.log. Without it, Open meeting says
-#                                  Steno is not running
 #   scripts/dev click ID ACTION    click a notification the stand-in server showed (notify.log)
 #   scripts/dev drive COMMAND      a scripted click or key (Window::drive)
 #   scripts/dev keys [MOD+]KEY...  real key presses in the private sway (wtype), which go to its
@@ -215,7 +212,7 @@ put_event() {
 # the bus file, asstd.pid, the logs, session.conf and the sway's files, plus config/
 # state/ data/ run/.
 clear_stale() {
-  local keep='^(bus|asstd\.pid|asstd\.log|window\.log|notify\.log|tray\.log|steno\.log|session\.log|session\.conf|sway\.conf|sway\.log|sway\.pid|wayland|dump\.json|texts\.json|up\.lock|bin|config|state|data|run)$'
+  local keep='^(bus|asstd\.pid|asstd\.log|window\.log|notify\.log|tray\.log|session\.log|session\.conf|sway\.conf|sway\.log|sway\.pid|wayland|dump\.json|texts\.json|up\.lock|config|state|data|run)$'
   local f base
   for f in "$DEV"/* "$DEV"/.*; do
     [ -e "$f" ] || continue
@@ -340,7 +337,7 @@ stop_pid() {
       ;;
     python3)
       case "$(tr '\0' '\n' < "/proc/$pid/cmdline" 2> /dev/null | sed -n 2p)" in
-        */scripts/notify-host.py | */scripts/sni-host.py | */scripts/steno-host.py) ;;
+        */scripts/notify-host.py | */scripts/sni-host.py) ;;
         *) return 0 ;;
       esac
       ;;
@@ -361,7 +358,6 @@ stop_on_bus() {
 # notification stand-in are what keep the bus up, so the bus ends too.
 stop_instance() {
   stop_on_bus dev.jaeho.Asst.Devel asst-gtk
-  stop_on_bus dev.jaeho.Steno python3
   stop_on_bus org.kde.StatusNotifierWatcher python3
   stop_on_bus org.freedesktop.Notifications python3
   stop_on_bus dev.jaeho.Asst.Daemon asstd
@@ -386,18 +382,6 @@ stop_strays() {
       */target/debug/asst-gtk | */target/debug/asst-gtk" (deleted)") stop_pid "$pid" asst-gtk ;;
     esac
   done
-}
-
-# The dev window's `steno`, first on its PATH: the stand-in `scripts/dev
-# steno` starts, so the window offers Open meeting whether or not steno is
-# installed.
-steno_shim() {
-  mkdir -p "$DEV/bin"
-  cat > "$DEV/bin/steno" <<SHIM
-#!/bin/sh
-exec /usr/bin/python3 "$REPO/scripts/steno-host.py" "\$@" >> "$DEV/steno.log" 2>&1
-SHIM
-  chmod +x "$DEV/bin/steno"
 }
 
 radicale_up() {
@@ -514,7 +498,7 @@ case "${1:-}" in
     cat > "$DEV/data/dbus-1/services/dev.jaeho.Asst.Devel.service" <<SERVICE
 [D-BUS Service]
 Name=dev.jaeho.Asst.Devel
-Exec=/usr/bin/env -u XDG_DATA_HOME -u DISPLAY -u WAYLAND_SOCKET WAYLAND_DISPLAY=$(cat "$DEV/wayland") __EGL_VENDOR_LIBRARY_FILENAMES=$MESA_EGL XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_HOME=$DEV/config XDG_STATE_HOME=$DEV/state PATH=$DEV/bin:$PATH ASST_DEVEL=1 ASST_NO_AUTOHIDE=1 GTK_A11Y=none GDK_DEBUG=no-portals $BIN/asst-gtk --gapplication-service
+Exec=/usr/bin/env -u XDG_DATA_HOME -u DISPLAY -u WAYLAND_SOCKET WAYLAND_DISPLAY=$(cat "$DEV/wayland") __EGL_VENDOR_LIBRARY_FILENAMES=$MESA_EGL XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CONFIG_HOME=$DEV/config XDG_STATE_HOME=$DEV/state ASST_DEVEL=1 ASST_NO_AUTOHIDE=1 GTK_A11Y=none GDK_DEBUG=no-portals $BIN/asst-gtk --gapplication-service
 SERVICE
     if [ -f "$DEV/bus" ] && (bus_env) 2>/dev/null; then
       (on_bus)
@@ -542,7 +526,6 @@ home = "/$(basename "$DEV")/"
 CONF
     fi
     rm -f "$DEV/bus"
-    steno_shim
     # A bus that only starts this instance's services. Pointing
     # XDG_DATA_DIRS away is not enough: standard_session_servicedirs still
     # opens /usr/share and ~/.local, where a real install's units live.
@@ -580,9 +563,8 @@ CONF
     on_sway
     # Only this instance's old window: a pattern would take the others'.
     stop_on_bus dev.jaeho.Asst.Devel asst-gtk
-    steno_shim
     # Popovers stay open without keyboard focus (ASST_NO_AUTOHIDE).
-    (env ASST_DEVEL=1 ASST_NO_AUTOHIDE=1 GTK_A11Y=none GDK_DEBUG=no-portals PATH="$DEV/bin:$PATH" \
+    (env ASST_DEVEL=1 ASST_NO_AUTOHIDE=1 GTK_A11Y=none GDK_DEBUG=no-portals \
       setsid "$BIN/asst-gtk" "$@" > "$DEV/window.log" 2>&1 &)
     for _ in $(seq 60); do has_name dev.jaeho.Asst.Devel && { sleep 1; exit 0; }; sleep 0.25; done
     echo "the window did not come up; see $DEV/window.log" >&2
@@ -594,15 +576,6 @@ CONF
     (setsid /usr/bin/python3 "$REPO/scripts/sni-host.py" > "$DEV/tray.log" 2>&1 &)
     for _ in $(seq 40); do has_name org.kde.StatusNotifierWatcher && exit 0; sleep 0.1; done
     echo "the stand-in tray did not come up; see $DEV/tray.log" >&2
-    exit 1
-    ;;
-  steno)
-    on_bus
-    has_name dev.jaeho.Steno && exit 0
-    steno_shim
-    (setsid "$DEV/bin/steno" gui --background > /dev/null 2>&1 &)
-    for _ in $(seq 40); do has_name dev.jaeho.Steno && exit 0; sleep 0.1; done
-    echo "the stand-in steno did not come up; see $DEV/steno.log" >&2
     exit 1
     ;;
   drive) action drive "$2" ;;

@@ -657,9 +657,6 @@ pub fn task_menu(
     if let Some(repo) = &t.kept_off {
         items.push(publish_item(repo, &t.href, tx));
     }
-    if let Some(session) = model::meeting_of(t, crate::steno::here()) {
-        items.push(meeting_item(session, tx));
-    }
     if items.len() > elsewhere {
         items.push(ui::separator());
     }
@@ -705,15 +702,6 @@ pub fn publish_item(repo: &str, href: &str, tx: &Tx) -> gtk::Widget {
     )
     .build(move || tx.emit(Msg::Publish(href.clone())))
     .upcast()
-}
-
-/// Open meeting: the steno meeting `session`, in steno. The same item in
-/// the row's menu and the open card's.
-pub fn meeting_item(session: String, tx: &Tx) -> gtk::Widget {
-    let tx = tx.clone();
-    Item::new(Some("external-link-symbolic"), "Open meeting")
-        .build(move || tx.emit(Msg::OpenMeeting(session.clone())))
-        .upcast()
 }
 
 #[cfg(test)]
