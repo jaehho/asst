@@ -141,6 +141,10 @@ impl Rules {
 pub const OLD_DAEMON: &str =
     "this asstd is older than asst and keeps no log; restart it (systemctl --user restart asstd)";
 
+/// The same for `RestoreNotes`.
+pub const NO_RESTORE: &str = "this asstd is older than asst and cannot put notes back, so nothing \
+     was changed; restart it (systemctl --user restart asstd)";
+
 /// Whether the bus said asstd has no such method.
 pub fn is_unknown_method(e: &zbus::Error) -> bool {
     matches!(e, zbus::Error::FDO(fdo) if matches!(**fdo, zbus::fdo::Error::UnknownMethod(_)))

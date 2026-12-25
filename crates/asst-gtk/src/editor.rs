@@ -1063,7 +1063,7 @@ impl Editor {
                         "month-symbolic"
                     }));
                 let tip = match &t.task.rrule {
-                    Some(r) => capitalize(&fmt::repeat_label(r)),
+                    Some(r) => capitalize(&fmt::repeat_label(r, Some(d), now.timezone())),
                     None => "Date".into(),
                 };
                 self.date.set_tooltip_text(Some(&tip));

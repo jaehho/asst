@@ -18,9 +18,12 @@ use libdav::caldav::{FindCalendarHomeSet, GetCalendarResources};
 use libdav::dav::{Delete, PutResource, RequestError, SetProperty, WebDavClient, WebDavError};
 use libdav::encoding::normalise_percent_encoded;
 use libdav::requests::{DavRequest, ParseResponseError, xml_content_type_header};
+use tower_http::timeout::TimeoutBody;
 use tower_service::Service;
 
 pub const USER_AGENT_VALUE: &str = concat!("asst/", env!("CARGO_PKG_VERSION"));
+/// The longest wait for the headers of a reply, and then for each piece of
+/// its body. A big reply on a slow link may take longer than this in all.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MULTIGET_BATCH: usize = 50;
 
@@ -176,10 +179,10 @@ pub(crate) async fn send_on(
         .map_err(|_| RemoteError::Network("timed out".into()))?
         .map_err(|e| RemoteError::Network(chain(&e)))?;
     let (parts, body) = resp.into_parts();
-    let bytes = body
+    let bytes = TimeoutBody::new(TIMEOUT, body)
         .collect()
         .await
-        .map_err(|e| RemoteError::Network(chain(&e)))?
+        .map_err(|e| RemoteError::Network(chain(e.as_ref())))?
         .to_bytes();
     Ok((parts.status, parts.headers, bytes.to_vec()))
 }
@@ -209,9 +212,9 @@ impl Authed {
 }
 
 impl Service<Request<String>> for Authed {
-    type Response = Response<Incoming>;
+    type Response = Response<TimeoutBody<Incoming>>;
     type Error = HttpError;
-    type Future = Pin<Box<dyn Future<Output = Result<Response<Incoming>, HttpError>> + Send>>;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, HttpError>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), HttpError>> {
         Service::poll_ready(&mut self.inner, cx).map_err(HttpError::Client)
@@ -223,7 +226,9 @@ impl Service<Request<String>> for Authed {
         let fut = Service::call(&mut self.inner, req);
         Box::pin(async move {
             match tokio::time::timeout(TIMEOUT, fut).await {
-                Ok(r) => r.map_err(HttpError::Client),
+                Ok(r) => r
+                    .map(|resp| resp.map(|body| TimeoutBody::new(TIMEOUT, body)))
+                    .map_err(HttpError::Client),
                 Err(_) => Err(HttpError::Timeout),
             }
         })
@@ -839,6 +844,61 @@ fn parse_sync(body: &str, collection: &str) -> Result<SyncPage, ParseResponseErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{FakeGitHub, Reply};
+
+    /// Ask a server on the loopback interface that sends its answer's body
+    /// in pieces, `every` apart, through a `CalDav` and through `send`: what
+    /// each made of it, and how long that took. The clock stands still from
+    /// the request on and jumps to whatever is waited for next.
+    async fn asked(every: Duration) -> Vec<(Result<(), RemoteError>, Duration)> {
+        const EMPTY: &str = "<d:multistatus xmlns:d=\"DAV:\"></d:multistatus>";
+        let fake = FakeGitHub::start().await;
+        for method in ["PROPFIND", "GET"] {
+            fake.on(method, "/cal/", move |_| {
+                tokio::time::pause();
+                Reply::json(207, EMPTY).dripping(every)
+            });
+        }
+        let account = Account {
+            dav_url: format!("{}/", fake.base()),
+            username: "someone".into(),
+            password: "secret".into(),
+        };
+        let dav = CalDav::new(&account, "/cal/").unwrap();
+        let req = Request::get(format!("{}/cal/", fake.base()))
+            .body(String::new())
+            .unwrap();
+        type Asks<'a> = Pin<Box<dyn Future<Output = Result<(), RemoteError>> + 'a>>;
+        let asks: [Asks<'_>; 2] = [
+            Box::pin(async { dav.collections().await.map(|_| ()) }),
+            Box::pin(async { send(req).await.map(|_| ()) }),
+        ];
+        let mut out = Vec::new();
+        for ask in asks {
+            let start = tokio::time::Instant::now();
+            let answer = tokio::time::timeout(TIMEOUT * 100, ask).await;
+            out.push((answer.expect("no limit of its own"), start.elapsed()));
+            tokio::time::resume();
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_stops_half_way_is_an_error_after_the_limit() {
+        for (answer, took) in asked(TIMEOUT * 1000).await {
+            assert!(matches!(answer, Err(RemoteError::Network(_))), "{answer:?}");
+            assert!((TIMEOUT..TIMEOUT * 2).contains(&took), "{took:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_reply_that_keeps_coming_is_read_to_its_end() {
+        let every = TIMEOUT * 2 / 3;
+        for (answer, took) in asked(every).await {
+            assert!(answer.is_ok(), "{answer:?}");
+            assert!(took > TIMEOUT, "longer than one limit: {took:?}");
+        }
+    }
 
     #[test]
     fn slugs_are_path_safe_and_distinct() {

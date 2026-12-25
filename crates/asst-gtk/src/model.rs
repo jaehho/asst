@@ -1925,7 +1925,8 @@ impl Default for Repeat {
 
 impl Repeat {
     /// None when the rule says more than the editor shows (BYSETPOS, hours).
-    pub fn parse(rule: &str) -> Option<Repeat> {
+    /// `due` and `zone` say which day its end is on.
+    pub fn parse(rule: &str, due: Option<&When>, zone: Tz) -> Option<Repeat> {
         let mut r = Repeat::default();
         let mut freq = None;
         for part in rule.trim().split(';').filter(|p| !p.is_empty()) {
@@ -1950,7 +1951,7 @@ impl Repeat {
                     }
                 }
                 "COUNT" => r.end = End::Count(v.parse().ok()?),
-                "UNTIL" => r.end = End::Until(asst_core::time::parse_date(v.get(..8)?)?),
+                "UNTIL" => r.end = End::Until(asst_core::recur::until_day(v, due, zone)?),
                 "WKST" => {}
                 _ => return None,
             }
@@ -1962,8 +1963,9 @@ impl Repeat {
         Some(r)
     }
 
-    /// The RRULE; `timed` says whether the task has a time, which UNTIL must match.
-    pub fn to_rule(&self, timed: bool) -> String {
+    /// The RRULE. Its end is the bare date: asst-core writes that in the
+    /// form the task's due date needs (`recur::fit_until`).
+    pub fn to_rule(&self) -> String {
         let mut parts = vec![format!("FREQ={}", self.freq.code())];
         if self.interval > 1 {
             parts.push(format!("INTERVAL={}", self.interval));
@@ -1978,7 +1980,6 @@ impl Repeat {
         match &self.end {
             End::Never => {}
             End::Count(n) => parts.push(format!("COUNT={n}")),
-            End::Until(d) if timed => parts.push(format!("UNTIL={}T235959Z", d.format("%Y%m%d"))),
             End::Until(d) => parts.push(format!("UNTIL={}", d.format("%Y%m%d"))),
         }
         parts.join(";")
@@ -2591,19 +2592,21 @@ mod tests {
 
     #[test]
     fn repeat_round_trips() {
-        let r = Repeat::parse("FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,MO;COUNT=4").unwrap();
+        let evening = When::local(date(9, 14).and_hms_opt(20, 30, 0).unwrap(), ny());
+        let parse = |rule: &str| Repeat::parse(rule, Some(&evening), ny());
+        let r = parse("FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,MO;COUNT=4").unwrap();
         assert_eq!(r.days, vec![Weekday::Tue, Weekday::Mon]);
-        assert_eq!(
-            r.to_rule(true),
-            "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TU;COUNT=4"
-        );
+        assert_eq!(r.to_rule(), "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TU;COUNT=4");
         let until = Repeat {
             end: End::Until(date(12, 31)),
             ..Repeat::default()
         };
-        assert_eq!(until.to_rule(false), "FREQ=DAILY;UNTIL=20261231");
-        assert_eq!(until.to_rule(true), "FREQ=DAILY;UNTIL=20261231T235959Z");
-        assert!(Repeat::parse("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=-1").is_none());
+        assert_eq!(until.to_rule(), "FREQ=DAILY;UNTIL=20261231");
+        // The rule as asst-core writes it opens on the day that was picked.
+        let written = asst_core::recur::fit_until(&until.to_rule(), &evening, ny());
+        assert_eq!(written, "FREQ=DAILY;UNTIL=20270101T045959Z");
+        assert_eq!(parse(&written), Some(until));
+        assert!(parse("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=-1").is_none());
     }
 
     #[test]

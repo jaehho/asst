@@ -368,6 +368,20 @@ mod tests {
     }
 
     #[test]
+    fn an_all_day_series_with_an_end_date_shows_on_each_of_its_days() {
+        let e = event(
+            "DTSTART;VALUE=DATE:20260914\nDTEND;VALUE=DATE:20260915\nRRULE:FREQ=DAILY;UNTIL=20260916",
+        );
+        for d in 14..=16 {
+            assert_eq!(e.on(day(2026, 9, d), ny()).len(), 1, "the {d}th");
+        }
+        assert!(e.on(day(2026, 9, 17), ny()).is_empty());
+        // An end before its start says nothing about the first day.
+        let e = event("DTSTART;VALUE=DATE:20260914\nRRULE:FREQ=DAILY;UNTIL=20260910");
+        assert_eq!(e.on(day(2026, 9, 14), ny()).len(), 1);
+    }
+
+    #[test]
     fn a_weekly_series_keeps_its_wall_clock_across_a_clock_change() {
         let e = event(
             "DTSTART;TZID=America/New_York:20261019T090000\nDTEND;TZID=America/New_York:20261019T093000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4",

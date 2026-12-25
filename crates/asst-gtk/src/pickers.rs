@@ -294,7 +294,7 @@ pub fn date_popover(
                 &repeat_parts,
                 s.rrule
                     .as_deref()
-                    .map(|r| capitalize(&fmt::repeat_label(r))),
+                    .map(|r| capitalize(&fmt::repeat_label(r, s.due.as_ref(), zone))),
                 "Repeat",
             );
             select_day(s.due.as_ref().map(|d| d.local_date(zone)));
@@ -385,7 +385,7 @@ pub fn date_popover(
             if let Some(r) = &p.rrule {
                 text = format!(
                     "{text}, <small>{}</small>",
-                    glib::markup_escape_text(&fmt::repeat_label(r))
+                    glib::markup_escape_text(&fmt::repeat_label(r, Some(&due), zone))
                 );
             }
             *typed.borrow_mut() = Some(s.clone());
@@ -725,11 +725,10 @@ fn repeat_pages(
             .arrow()
             .build(move || {
                 let s = state.borrow().clone();
-                let timed = s.due.as_ref().is_some_and(When::has_time);
                 let initial = s
                     .rrule
                     .as_deref()
-                    .and_then(Repeat::parse)
+                    .and_then(|r| Repeat::parse(r, s.due.as_ref(), zone))
                     .unwrap_or_else(|| Repeat {
                         freq: Freq::Weekly,
                         days: vec![
@@ -744,7 +743,6 @@ fn repeat_pages(
                 let set_rule = set_rule.clone();
                 editor_slot.append(&repeat_editor(
                     initial,
-                    timed,
                     opts.sunday_first,
                     Rc::new(move |rule| set_rule(Some(rule))),
                 ));
@@ -755,7 +753,7 @@ fn repeat_pages(
         custom.set_sensitive(
             current
                 .as_deref()
-                .is_none_or(|c| Repeat::parse(c).is_some()),
+                .is_none_or(|c| Repeat::parse(c, None, zone).is_some()),
         );
         page.append(&custom);
     }
@@ -765,12 +763,7 @@ fn repeat_pages(
 }
 
 /// Every N units, on these weekdays, until a date or for N times.
-fn repeat_editor(
-    initial: Repeat,
-    timed: bool,
-    sunday_first: bool,
-    on_apply: Rc<dyn Fn(String)>,
-) -> gtk::Box {
+fn repeat_editor(initial: Repeat, sunday_first: bool, on_apply: Rc<dyn Fn(String)>) -> gtk::Box {
     let state = Rc::new(RefCell::new(initial.clone()));
     let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let preview = ui::label("", &["dim-label"]);
@@ -780,9 +773,8 @@ fn repeat_editor(
         let state = state.clone();
         let preview = preview.clone();
         move || {
-            preview.set_text(&capitalize(&fmt::repeat_label(
-                &state.borrow().to_rule(timed),
-            )))
+            let rule = state.borrow().to_rule();
+            preview.set_text(&capitalize(&fmt::repeat_label(&rule, None, zone())))
         }
     };
 
@@ -970,7 +962,7 @@ fn repeat_editor(
     done.set_margin_top(6);
     {
         let state = state.clone();
-        done.connect_clicked(move |_| on_apply(state.borrow().to_rule(timed)));
+        done.connect_clicked(move |_| on_apply(state.borrow().to_rule()));
     }
     root.append(&done);
     update_preview();

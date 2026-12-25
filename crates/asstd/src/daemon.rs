@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use asst_core::api::{
     AddSpec, Added, Change, LinkState, LinkView, ListChange, ListSpec, ListView, PendingRename,
-    Settings, SettingsChange, StatusView, SyncState, TaskView, short_ids,
+    RestoredNotes, Settings, SettingsChange, StatusView, SyncState, TaskView, copy_source,
+    short_ids,
 };
 use asst_core::caldav::{self, Account, CalDav, RemoteError, RemoteList};
 use asst_core::config::{self, AccountConfig, Config};
-use asst_core::github;
-use asst_core::quickadd;
+use asst_core::github::{self, ReplacedNotes};
+use asst_core::quickadd::{self, Kind};
 use asst_core::store::{GH_LOG_KEEP, GhLinkRow, LogRow, Query, Row, Store, StoreError};
 use asst_core::sync::{self, Report, SyncError};
 use asst_core::task::{Edit, priority_from_level};
@@ -93,6 +94,10 @@ struct GhState {
     /// Tasks another app filed that the user asked to publish anyway
     /// (`publish`). In memory: the pair the next pass makes is what lasts.
     publish: HashSet<String>,
+    /// uid → a task sent to be opened as an issue, as it was then, until
+    /// the two are paired. When the answer is lost, this tells the next pass
+    /// what the issue it finds was opened with (`plan_holding`).
+    sent: HashMap<String, github::Ref>,
 }
 
 /// A finding that stops a link's pass until the repo is confirmed to be
@@ -695,35 +700,6 @@ impl Daemon {
             .ok_or_else(|| Error::Invalid(format!("not a date: {t:?}")))
     }
 
-    /// `every mon`, `daily`, `2 weeks`, an RRULE, or `none`.
-    fn rrule_from_text(&self, text: &str) -> Result<Option<String>> {
-        let t = text.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("never") {
-            return Ok(None);
-        }
-        if t.to_ascii_uppercase().starts_with("FREQ=") {
-            asst_core::recur::validate(t).map_err(|e| Error::Invalid(format!("bad RRULE: {e}")))?;
-            return Ok(Some(t.to_string()));
-        }
-        let lower = t.to_lowercase();
-        let words = if lower.starts_with("every ")
-            || ["daily", "weekly", "monthly", "yearly"].contains(&lower.as_str())
-        {
-            lower
-        } else {
-            format!("every {lower}")
-        };
-        // No list names needed, and no store lock: callers may hold it.
-        quickadd::parse(&format!("x {words}"), self.now_local(), &[])
-            .rrule
-            .map(Some)
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "not a repeat: {t:?} (try `every monday` or `every 2 weeks`)"
-                ))
-            })
-    }
-
     /// The reminder a task with a due time gets unless it has its own: at
     /// that time, as iOS gives one, or the set minutes before it.
     fn due_alarm(&self, due: &Option<When>) -> Option<Trigger> {
@@ -787,7 +763,7 @@ impl Daemon {
             edits.push(Edit::Description(Some(d.clone())));
         }
         let repeat = match &spec.repeat_text {
-            Some(t) => self.rrule_from_text(t)?,
+            Some(t) => rrule_from_text(t, self.now_local())?,
             None => None,
         };
         if let Some(r) = spec
@@ -839,7 +815,7 @@ impl Daemon {
         let now = Utc::now();
         let repeat = match (&change.rrule, &change.repeat_text) {
             (Some(r), _) => Some(r.clone()),
-            (None, Some(t)) => Some(self.rrule_from_text(t)?),
+            (None, Some(t)) => Some(rrule_from_text(t, self.now_local())?),
             (None, None) => None,
         };
         let mut store = self.store();
@@ -965,10 +941,14 @@ impl Daemon {
     }
 
     pub fn duplicate(&self, id: &str) -> Result<TaskView> {
+        let now = Utc::now();
         let mut store = self.store();
-        let row = store.find(id)?;
-        let row = store.duplicate(&row.href, Utc::now())?;
-        let view = self.view(&store, row)?;
+        let original = store.find(id)?;
+        let mut copy = store.duplicate(&original.href, now)?;
+        if let Some(stamp) = copy_source(original.task.source.as_deref()) {
+            copy = store.edit(&copy.href, &[Edit::Source(Some(stamp))], now)?;
+        }
+        let view = self.view(&store, copy)?;
         drop(store);
         self.changed_locally();
         Ok(view)
@@ -1054,17 +1034,91 @@ impl Daemon {
             .collect())
     }
 
-    /// A GitHub pass over `repo` ended: it worked, or this is why not.
+    /// Give a task back the notes that a `notes-replaced` row of the log
+    /// keeps. The ones it has now go to the log first, so this is undone the
+    /// same way; the next pass gives the issue what the task then says.
+    pub fn restore_notes(&self, id: i64) -> Result<RestoredNotes> {
+        let mut store = self.store();
+        let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
+        let rows = store.gh_log_recent(None, kept)?;
+        let found = rows
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| Some((r, ReplacedNotes::of(r)?)));
+        let Some((logged, old)) = found else {
+            return Err(Error::Invalid(format!(
+                "the log has no replaced notes in row {id}"
+            )));
+        };
+        let row = match store.find(&old.uid) {
+            Ok(row) if row.task.uid == old.uid => row,
+            Ok(_) | Err(StoreError::NotFound(_) | StoreError::Ambiguous(..)) => {
+                return Err(Error::Invalid(format!(
+                    "the task those notes were in is gone; `asst projects log --notes {id}` \
+                     prints them"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let now = row.task.description.clone().unwrap_or_default();
+        if now == old.notes {
+            return Ok(RestoredNotes {
+                task: self.view(&store, row)?,
+                changed: false,
+                kept: None,
+            });
+        }
+        let list = store.find_list(&row.list)?;
+        if !list.writable {
+            return Err(StoreError::ReadOnly(list.name).into());
+        }
+        let kept = if now.trim().is_empty() {
+            None
+        } else {
+            let text = format!(
+                "replaced the notes of {:?} with those kept in row {id}",
+                row.task.summary
+            );
+            let lost = ReplacedNotes {
+                notes: now,
+                ..old.clone()
+            };
+            Some(crate::github::keep_notes(
+                &store,
+                &logged.repo,
+                &row.list,
+                &lost,
+                &text,
+                "cli",
+            )?)
+        };
+        let edit = Edit::Description(Some(old.notes));
+        let row = store.edit(&row.href, &[edit], Utc::now())?;
+        let task = self.view(&store, row)?;
+        drop(store);
+        self.changed_locally();
+        Ok(RestoredNotes {
+            task,
+            changed: true,
+            kept,
+        })
+    }
+
+    /// A GitHub pass over `repo` ended: it worked, or this is why not. The
+    /// window is told when that changes, since it marks the list.
     pub fn gh_pass_done(&self, repo: &str, outcome: std::result::Result<(), String>) {
-        let mut state = self.gh_state.lock().expect("not poisoned");
-        let entry = state.entry(repo.to_string()).or_default();
-        match outcome {
-            Ok(()) => {
+        let error = outcome.err();
+        let was = {
+            let mut state = self.gh_state.lock().expect("not poisoned");
+            let entry = state.entry(repo.to_string()).or_default();
+            if error.is_none() {
                 entry.synced = Some(Utc::now());
-                entry.error = None;
                 entry.hold = None;
             }
-            Err(e) => entry.error = Some(e),
+            std::mem::replace(&mut entry.error, error.clone())
+        };
+        if was != error {
+            self.emit(Event::Changed);
         }
     }
 
@@ -1098,6 +1152,28 @@ impl Daemon {
     pub fn gh_publish_anyway(&self, repo: &str) -> HashSet<String> {
         let all = self.gh_state.lock().expect("not poisoned");
         all.get(repo).map(|s| s.publish.clone()).unwrap_or_default()
+    }
+
+    /// The tasks of `repo`'s list sent to be opened as issues and not paired
+    /// yet, as they were then.
+    pub fn gh_sent(&self, repo: &str) -> HashMap<String, github::Ref> {
+        let all = self.gh_state.lock().expect("not poisoned");
+        all.get(repo).map(|s| s.sent.clone()).unwrap_or_default()
+    }
+
+    /// `task` is about to be sent to be opened as an issue.
+    pub fn gh_sending(&self, repo: &str, task: github::Ref) {
+        let mut all = self.gh_state.lock().expect("not poisoned");
+        let entry = all.entry(repo.to_string()).or_default();
+        entry.sent.insert(task.id.clone(), task);
+    }
+
+    /// The task has its issue: what it was opened with is in the pair.
+    pub fn gh_paired(&self, repo: &str, uid: &str) {
+        let mut all = self.gh_state.lock().expect("not poisoned");
+        if let Some(entry) = all.get_mut(repo) {
+            entry.sent.remove(uid);
+        }
     }
 
     /// Open an issue for a task another app filed into a public repo's
@@ -1172,6 +1248,11 @@ impl Daemon {
             )));
         }
         store.gh_link(repo, &l.href)?;
+        // What is remembered of a repo, such as a request to publish a task,
+        // was about the link it had, which may have ended with its list.
+        if !links.iter().any(|(r, _)| r == repo) {
+            self.gh_state.lock().expect("not poisoned").remove(repo);
+        }
         drop(store);
         self.wake_github.notify_one();
         Ok(LinkView {
@@ -1530,6 +1611,54 @@ fn apply_settings(
     Ok(())
 }
 
+/// `every mon`, `daily`, `2 weeks`, an RRULE, or `none`.
+fn rrule_from_text(text: &str, now: DateTime<Tz>) -> Result<Option<String>> {
+    let t = text.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("never") {
+        return Ok(None);
+    }
+    if t.to_ascii_uppercase().starts_with("FREQ=") {
+        asst_core::recur::validate(t).map_err(|e| Error::Invalid(format!("bad RRULE: {e}")))?;
+        return Ok(Some(t.to_string()));
+    }
+    let lower = t.to_lowercase();
+    // The parser wants a title before the words it reads.
+    let before = if lower.starts_with("every ")
+        || ["daily", "weekly", "monthly", "yearly"].contains(&lower.as_str())
+    {
+        "x "
+    } else {
+        "x every "
+    };
+    let words = format!("{before}{lower}");
+    let parsed = quickadd::parse(&words, now, &[]);
+    let repeat = parsed.spans.iter().find(|(_, k)| *k == Kind::Repeat);
+    let (Some(rule), Some((span, _))) = (parsed.rrule, repeat) else {
+        return Err(Error::Invalid(format!(
+            "not a repeat: {t:?} (try `every monday` or `every 2 weeks`)"
+        )));
+    };
+    let skipped = words.get(before.len()..span.start).unwrap_or_default();
+    let left = [skipped.trim(), words[span.end..].trim()].join(" ");
+    let left = left.trim();
+    if !left.is_empty() {
+        let hint = if left.starts_with("until ") {
+            " (an end date needs an RRULE, like `FREQ=DAILY;UNTIL=20261231`)"
+        } else {
+            ""
+        };
+        return Err(Error::Invalid(format!(
+            "did not understand {left:?} in the repeat {t:?}{hint}"
+        )));
+    }
+    if parsed.due.is_some_and(|due| due.has_time()) {
+        return Err(Error::Invalid(format!(
+            "a repeat takes no time: {t:?} (the time is the due date's, `--due`)"
+        )));
+    }
+    Ok(Some(rule))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1576,6 +1705,41 @@ mod tests {
         assert_eq!(cfg.inbox, None);
         assert_eq!(cfg.interval, 300, "absent fields stay");
         assert_eq!(cfg.follow_rename, github::FollowRename::Off);
+    }
+
+    #[test]
+    fn a_repeat_says_which_words_it_did_not_take() {
+        use chrono::TimeZone;
+        let zone: Tz = "America/New_York".parse().unwrap();
+        let now = zone.with_ymd_and_hms(2026, 9, 14, 10, 0, 0).unwrap();
+        let rule = |text: &str| rrule_from_text(text, now);
+        for (text, wanted) in [
+            ("every day", "FREQ=DAILY"),
+            ("Daily", "FREQ=DAILY"),
+            ("2 weeks", "FREQ=WEEKLY;INTERVAL=2"),
+            ("every mon, thu", "FREQ=WEEKLY;BYDAY=MO,TH"),
+            ("every 15th", "FREQ=MONTHLY;BYMONTHDAY=15"),
+            ("FREQ=DAILY;UNTIL=20260920", "FREQ=DAILY;UNTIL=20260920"),
+        ] {
+            assert_eq!(rule(text).unwrap().as_deref(), Some(wanted), "{text}");
+        }
+        assert_eq!(rule("none").unwrap(), None);
+        for (text, left) in [
+            ("every day until sep 20", "\"until sep 20\""),
+            ("day until sep 20", "\"until sep 20\""),
+            ("daily for 2 weeks", "\"for 2 weeks\""),
+            ("every mon !30m p1", "\"!30m p1\""),
+            ("water every day", "\"water\""),
+        ] {
+            let e = rule(text).expect_err(text).to_string();
+            assert!(e.contains(left), "{text}: {e}");
+            assert_eq!(e.contains("UNTIL"), left.contains("until"), "{text}: {e}");
+        }
+        for text in ["every mon 9am", "every day at 8am", "every 2 weeks 17:30"] {
+            let e = rule(text).expect_err(text).to_string();
+            assert!(e.contains("a repeat takes no time"), "{text}: {e}");
+        }
+        assert!(rule("sometimes").is_err());
     }
 
     #[test]
