@@ -73,6 +73,26 @@ impl Schedule {
             due,
         }
     }
+
+    /// The same moved to another day, at the time it has.
+    fn on_day(&self, day: NaiveDate, zone: Tz) -> Schedule {
+        self.with_due(Some(model::on_date(self.due.as_ref(), day, zone)), zone)
+    }
+
+    /// The same once what was typed is taken: a day alone keeps the time, and
+    /// anything more is taken as it was typed.
+    fn with_typed(&self, typed: &Typed, zone: Tz) -> Schedule {
+        match typed {
+            (When::Date { date }, None) => self.on_day(*date, zone),
+            (due, rrule) => {
+                let mut s = self.with_due(Some(due.clone()), zone);
+                if rrule.is_some() {
+                    s.rrule = rrule.clone();
+                }
+                s
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -258,8 +278,7 @@ pub fn date_popover(
         let on_change = on_change.clone();
         let popover = popover.clone();
         Rc::new(move |d| {
-            let s = state.borrow().clone();
-            let s = s.with_due(Some(model::on_date(s.due.as_ref(), d, zone)), zone);
+            let s = state.borrow().on_day(d, zone);
             *state.borrow_mut() = s.clone();
             on_change(s);
             popover.popdown();
@@ -319,18 +338,6 @@ pub fn date_popover(
         })
     };
 
-    // Changes that keep the popover open.
-    let apply: Rc<dyn Fn(Schedule)> = {
-        let state = state.clone();
-        let on_change = on_change.clone();
-        let refresh = refresh.clone();
-        Rc::new(move |s| {
-            *state.borrow_mut() = s.clone();
-            on_change(s);
-            refresh();
-        })
-    };
-
     if opts.full {
         main.append(&ui::separator());
         main.append(&time_row.root);
@@ -347,16 +354,53 @@ pub fn date_popover(
         let on_change = on_change.clone();
         let popover = popover.clone();
         Rc::new(move || {
-            let Some((due, rrule)) = typed.borrow().clone() else {
+            let Some(typed) = typed.borrow().clone() else {
                 return;
             };
-            let mut s = state.borrow().with_due(Some(due), zone);
-            if rrule.is_some() {
-                s.rrule = rrule;
-            }
+            let s = state.borrow().with_typed(&typed, zone);
             *state.borrow_mut() = s.clone();
             on_change(s);
             popover.popdown();
+        })
+    };
+    // The chip says what taking the typed text would set.
+    let show_typed: Rc<dyn Fn()> = {
+        let chips = chips.clone();
+        let typed = typed.clone();
+        let state = state.clone();
+        let take_typed = take_typed.clone();
+        Rc::new(move || {
+            let Some(typed) = typed.borrow().clone() else {
+                return;
+            };
+            let Some(due) = state.borrow().with_typed(&typed, zone).due else {
+                return;
+            };
+            let mut text = capitalize(&fmt::due_label(&due, now));
+            if let Some(r) = &typed.1 {
+                text = format!(
+                    "{text}, <small>{}</small>",
+                    glib::markup_escape_text(&fmt::repeat_label(r, Some(&due), zone))
+                );
+            }
+            let icon = day_icon(due.local_date(zone), today);
+            let take_typed = take_typed.clone();
+            chips.remove_all();
+            chips.append(&suggestion(icon, &text, move || take_typed()));
+        })
+    };
+
+    // Changes that keep the popover open.
+    let apply: Rc<dyn Fn(Schedule)> = {
+        let state = state.clone();
+        let on_change = on_change.clone();
+        let refresh = refresh.clone();
+        let show_typed = show_typed.clone();
+        Rc::new(move |s| {
+            *state.borrow_mut() = s.clone();
+            on_change(s);
+            refresh();
+            show_typed();
         })
     };
     let fill_defaults: Rc<dyn Fn()> = {
@@ -398,7 +442,6 @@ pub fn date_popover(
         let chips = chips.clone();
         let typed = typed.clone();
         let fill_defaults = fill_defaults.clone();
-        let take_typed = take_typed.clone();
         move |e: &gtk::SearchEntry| {
             let text = e.text().trim().to_string();
             if text.is_empty() {
@@ -407,23 +450,14 @@ pub fn date_popover(
                 return;
             }
             let p = quickadd::parse(&format!("x {text}"), now, &[]);
-            chips.remove_all();
-            let Some(due) = p.due.clone() else {
+            let Some(due) = p.due else {
                 *typed.borrow_mut() = None;
+                chips.remove_all();
                 chips.append(&ui::label("Not a date I know", &["dim-label", "caption"]));
                 return;
             };
-            let mut text = capitalize(&fmt::due_label(&due, now));
-            if let Some(r) = &p.rrule {
-                text = format!(
-                    "{text}, <small>{}</small>",
-                    glib::markup_escape_text(&fmt::repeat_label(r, Some(&due), zone))
-                );
-            }
-            let icon = day_icon(due.local_date(zone), today);
             *typed.borrow_mut() = Some((due, p.rrule));
-            let take_typed = take_typed.clone();
-            chips.append(&suggestion(icon, &text, move || take_typed()));
+            show_typed();
         }
     };
     search.connect_search_changed(read.clone());
@@ -1618,6 +1652,54 @@ mod tests {
         assert_eq!(last(), [bank, home.clone()]);
         list.add(home);
         assert_eq!(sent.borrow().len(), 5, "already there");
+    }
+
+    #[test]
+    fn a_typed_day_keeps_the_time_as_a_picked_one_does() {
+        let ny: Tz = "America/New_York".parse().unwrap();
+        let day = |d| NaiveDate::from_ymd_opt(2026, 9, d).unwrap();
+        let at = |d, h| When::local(day(d).and_hms_opt(h, 0, 0).unwrap(), ny);
+        let noon = at(14, 12).instant(ny).with_timezone(&ny);
+        let typed = |text: &str| -> Typed {
+            let p = quickadd::parse(&format!("x {text}"), noon, &[]);
+            (p.due.expect("a date"), p.rrule)
+        };
+        let six = Schedule {
+            due: Some(at(15, 18)),
+            rrule: Some("FREQ=DAILY;UNTIL=20260930T035959Z".into()),
+        };
+        let all_day = six.with_due(Some(When::Date { date: day(15) }), ny);
+        // 6pm on the 15th in New York is 7am on the 16th in Seoul.
+        let seoul = Tz::Asia__Seoul;
+        let there = six.with_typed(&typed("in 5 days"), seoul).due.unwrap();
+        let there = there.instant(seoul).with_timezone(&seoul).naive_local();
+        assert_eq!(there, day(19).and_hms_opt(7, 0, 0).unwrap());
+        for zone in [ny, seoul] {
+            for s in [&six, &all_day, &Schedule::default()] {
+                let moved = s.with_typed(&typed("in 5 days"), zone);
+                assert_eq!(moved, s.on_day(day(19), zone), "{s:?} in {zone}");
+            }
+        }
+
+        let due = |s: &Schedule, text| s.with_typed(&typed(text), ny).due.unwrap();
+        assert_eq!(due(&six, "friday"), at(18, 18));
+        assert_eq!(due(&six, "friday 9am"), at(18, 9));
+        let sunday = Schedule {
+            due: Some(at(20, 18)),
+            rrule: None,
+        };
+        assert_eq!(due(&sunday, "9am"), at(15, 9), "the next 9am");
+        assert_eq!(due(&all_day, "friday"), When::Date { date: day(18) });
+        assert_eq!(due(&all_day, "friday 9am"), at(18, 9));
+
+        for (text, first) in [
+            ("every friday 9am", at(18, 9)),
+            ("every friday", When::Date { date: day(18) }),
+        ] {
+            let weekly = six.with_typed(&typed(text), ny);
+            assert_eq!(weekly.due, Some(first), "{text}");
+            assert_eq!(weekly.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=FR"));
+        }
     }
 
     /// #34: what the window does when timedated says the machine moved
