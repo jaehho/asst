@@ -13,7 +13,6 @@ use std::time::Duration;
 use asst_core::api::{Change, ListView, TaskView};
 use asst_core::fmt;
 use asst_core::nominatim::Place;
-use asst_core::task::LocationAlarm;
 use asst_core::task::priority_level;
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, gdk, glib, pango};
@@ -533,12 +532,12 @@ impl Editor {
                     &t.task,
                     {
                         let tx = tx.clone();
-                        move |triggers, locations| {
+                        move |alarms, location_alarms| {
                             tx.emit(Msg::Edit(
                                 href.clone(),
                                 Box::new(Change {
-                                    alarms: Some(triggers),
-                                    location_alarms: locations,
+                                    alarms,
+                                    location_alarms,
                                     ..Change::default()
                                 }),
                             ))
@@ -548,31 +547,6 @@ impl Editor {
                         search: {
                             let tx = tx.clone();
                             Rc::new(move |query: String| tx.emit(Msg::PlaceSearch(query)))
-                        },
-                        picked: {
-                            let weak = weak.clone();
-                            Rc::new(move |place: Place| {
-                                let Some(e) = weak.upgrade() else { return };
-                                let Some(t) = e.task.borrow().clone() else {
-                                    return;
-                                };
-                                let mut list = t.task.location_alarms.clone();
-                                list.push(LocationAlarm {
-                                    uid: String::new(),
-                                    title: place.name,
-                                    address: place.display_name,
-                                    lat: place.lat,
-                                    lon: place.lon,
-                                    radius: 100,
-                                });
-                                e.tx.emit(Msg::Edit(
-                                    t.href,
-                                    Box::new(Change {
-                                        location_alarms: Some(list),
-                                        ..Change::default()
-                                    }),
-                                ));
-                            })
                         },
                         results: e.place_results.clone(),
                         places: e.places.clone(),

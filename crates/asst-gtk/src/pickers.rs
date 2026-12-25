@@ -1154,15 +1154,58 @@ pub fn list_popover_with(
 /// The results list, and the way a picked place comes back.
 pub type PlaceSlot = Rc<RefCell<Option<(gtk::ListBox, Rc<dyn Fn(Place)>)>>>;
 
-/// A reminder change: the timed alarms, and the location ones when the user
-/// touched those.
-pub type OnAlarms = Rc<dyn Fn(Vec<Trigger>, Option<Vec<LocationAlarm>>)>;
+/// A reminder change: the timed ones or the places, whichever was touched.
+type OnAlarms = Rc<dyn Fn(Option<Vec<Trigger>>, Option<Vec<LocationAlarm>>)>;
+
+/// One kind of reminder in an open picker, sent whole at each change. The
+/// task the picker was opened on does not follow those changes, so each
+/// starts from this list, not from the task (#68).
+struct Running<T> {
+    items: RefCell<Vec<T>>,
+    send: Box<dyn Fn(Vec<T>)>,
+}
+
+impl<T: Clone + PartialEq> Running<T> {
+    fn new(items: Vec<T>, send: impl Fn(Vec<T>) + 'static) -> Rc<Self> {
+        Rc::new(Running {
+            items: RefCell::new(items),
+            send: Box::new(send),
+        })
+    }
+
+    fn get(&self) -> Vec<T> {
+        self.items.borrow().clone()
+    }
+
+    fn add(&self, item: T) {
+        if !self.items.borrow().contains(&item) {
+            self.items.borrow_mut().push(item);
+            (self.send)(self.get());
+        }
+    }
+
+    fn remove(&self, item: &T) {
+        self.items.borrow_mut().retain(|x| x != item);
+        (self.send)(self.get());
+    }
+}
+
+/// The reminder on arrival at a found place. It gets its UID here, so that
+/// sending the list again keeps the one asstd already saved.
+fn arrival_at(place: &Place) -> LocationAlarm {
+    LocationAlarm {
+        uid: glib::uuid_string_random().to_uppercase(),
+        title: place.name.clone(),
+        address: place.display_name.clone(),
+        lat: place.lat,
+        lon: place.lon,
+        radius: 100,
+    }
+}
 
 pub struct PlaceSearch {
     /// Run a search for these words.
     pub search: Rc<dyn Fn(String)>,
-    /// A place was picked.
-    pub picked: Rc<dyn Fn(Place)>,
     /// The results list, and the found places, filled from outside.
     pub results: PlaceSlot,
     /// What the last search found, ready to show.
@@ -1171,16 +1214,13 @@ pub struct PlaceSearch {
 
 pub fn reminder_popover(
     task: &Task,
-    on_change: impl Fn(Vec<Trigger>, Option<Vec<LocationAlarm>>) + 'static,
+    on_change: impl Fn(Option<Vec<Trigger>>, Option<Vec<LocationAlarm>>) + 'static,
     places: Option<PlaceSearch>,
 ) -> gtk::Popover {
     let now = now();
     let zone = now.timezone();
     let today = now.date_naive();
     let task = task.clone();
-    let triggers: Rc<RefCell<Vec<Trigger>>> = Rc::new(RefCell::new(
-        task.alarms.iter().map(|a| a.trigger.clone()).collect(),
-    ));
     let on_change: OnAlarms = Rc::new(on_change);
 
     let stack = gtk::Stack::builder()
@@ -1204,30 +1244,42 @@ pub fn reminder_popover(
     let current = gtk::Box::new(gtk::Orientation::Vertical, 0);
     main.append(&current);
 
-    // Set once the list exists; removing a reminder redraws it.
+    // Set once the lists exist; a change to either redraws them.
     let rebuild: Rc<RefCell<Option<Redraw>>> = Rc::default();
-    let set: Rc<dyn Fn(Vec<Trigger>)> = {
-        let triggers = triggers.clone();
-        let on_change = on_change.clone();
+    let redraw = {
         let rebuild = rebuild.clone();
-        Rc::new(move |v| {
-            *triggers.borrow_mut() = v.clone();
-            on_change(v, None);
+        move || {
             if let Some(r) = rebuild.borrow().as_ref() {
                 r();
             }
+        }
+    };
+    let times = {
+        let (on_change, redraw) = (on_change.clone(), redraw.clone());
+        Running::new(
+            task.alarms.iter().map(|a| a.trigger.clone()).collect(),
+            move |v| {
+                on_change(Some(v), None);
+                redraw();
+            },
+        )
+    };
+    let arrivals = {
+        let redraw = redraw.clone();
+        Running::new(task.location_alarms.clone(), move |v| {
+            on_change(None, Some(v));
+            redraw();
         })
     };
     *rebuild.borrow_mut() = Some({
-        let triggers = triggers.clone();
+        let (times, arrivals) = (times.clone(), arrivals.clone());
         let current = current.clone();
         let task = task.clone();
-        let set = set.clone();
         Rc::new(move || {
             ui::clear(&current);
-            let mut list = triggers.borrow().clone();
+            let mut list = times.get();
             list.sort_by_key(|t| model::trigger_at(t, &task, zone));
-            if list.is_empty() {
+            if list.is_empty() && arrivals.get().is_empty() {
                 let none = ui::label("No reminders yet", &["dim-label"]);
                 none.set_margin_start(6);
                 none.set_margin_top(3);
@@ -1245,16 +1297,12 @@ pub fn reminder_popover(
                 remove.add_css_class("flat");
                 remove.add_css_class("circular");
                 remove.set_tooltip_text(Some("Remove"));
-                let (set, triggers) = (set.clone(), triggers.clone());
-                remove.connect_clicked(move |_| {
-                    let mut v = triggers.borrow().clone();
-                    v.retain(|x| *x != t);
-                    set(v);
-                });
+                let times = times.clone();
+                remove.connect_clicked(move |_| times.remove(&t));
                 line.append(&remove);
                 current.append(&line);
             }
-            for a in &task.location_alarms {
+            for a in arrivals.get() {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 line.set_margin_start(6);
                 line.append(&gtk::Image::from_icon_name("lucide-map-pin-symbolic"));
@@ -1265,18 +1313,8 @@ pub fn reminder_popover(
                 remove.add_css_class("flat");
                 remove.add_css_class("circular");
                 remove.set_tooltip_text(Some("Remove"));
-                let (on_change, task, triggers) =
-                    (on_change.clone(), task.clone(), triggers.clone());
-                let was = a.clone();
-                remove.connect_clicked(move |_| {
-                    let rest: Vec<LocationAlarm> = task
-                        .location_alarms
-                        .iter()
-                        .filter(|x| *x != &was)
-                        .cloned()
-                        .collect();
-                    on_change(triggers.borrow().clone(), Some(rest));
-                });
+                let arrivals = arrivals.clone();
+                remove.connect_clicked(move |_| arrivals.remove(&a));
                 line.append(&remove);
                 current.append(&line);
                 // This machine cannot tell where it is: say so right here,
@@ -1298,22 +1336,9 @@ pub fn reminder_popover(
             }
         })
     });
-    if let Some(r) = rebuild.borrow().as_ref() {
-        r();
-    }
+    redraw();
 
     main.append(&ui::separator());
-    let add: Rc<dyn Fn(Trigger)> = {
-        let triggers = triggers.clone();
-        let set = set.clone();
-        Rc::new(move |t| {
-            let mut v = triggers.borrow().clone();
-            if !v.contains(&t) {
-                v.push(t);
-                set(v);
-            }
-        })
-    };
     let mut quick: Vec<(String, Trigger)> = Vec::new();
     match &task.due {
         Some(d) if d.has_time() => {
@@ -1370,18 +1395,18 @@ pub fn reminder_popover(
         // "At due time" is already there when an alarm rings then.
         let at = model::trigger_at(&trigger, &task, zone);
         if at.is_some()
-            && triggers
-                .borrow()
+            && times
+                .get()
                 .iter()
                 .any(|t| model::trigger_at(t, &task, zone) == at)
         {
             continue;
         }
-        let add = add.clone();
+        let times = times.clone();
         main.append(
             &Item::new(Some("plus-large-symbolic"), &text)
                 .stay()
-                .build(move || add(trigger.clone())),
+                .build(move || times.add(trigger.clone())),
         );
     }
     {
@@ -1426,12 +1451,12 @@ pub fn reminder_popover(
     submit.add_css_class("suggested-action");
     custom.append(&submit);
     let go = {
-        let (calendar, time, error, stack, add) = (
+        let (calendar, time, error, stack, times) = (
             calendar.clone(),
             time.clone(),
             error.clone(),
             stack.clone(),
-            add.clone(),
+            times.clone(),
         );
         move || {
             let Some(t) = model::parse_time(&time.text()) else {
@@ -1449,7 +1474,7 @@ pub fn reminder_popover(
                 return;
             }
             error.set_visible(false);
-            add(Trigger::Absolute { at });
+            times.add(Trigger::Absolute { at });
             stack.set_visible_child_name("main");
         }
     };
@@ -1486,7 +1511,13 @@ pub fn reminder_popover(
             .css_classes(["navigation-sidebar"])
             .build();
         main.append(&results);
-        *places.results.borrow_mut() = Some((results, places.picked.clone()));
+        let picked = Rc::new(move |place: Place| {
+            let there = |a: &LocationAlarm| (a.lat, a.lon) == (place.lat, place.lon);
+            if !arrivals.get().iter().any(there) {
+                arrivals.add(arrival_at(&place));
+            }
+        });
+        *places.results.borrow_mut() = Some((results, picked));
         let search = {
             let search = places.search.clone();
             let entry = entry.clone();
@@ -1526,6 +1557,42 @@ pub fn fill_places(list: &gtk::ListBox, places: &[Place], picked: &Rc<dyn Fn(Pla
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #68: each change to an open picker's list goes out on top of the
+    /// ones before it.
+    #[test]
+    fn a_second_change_in_one_picker_keeps_the_first() {
+        let sent: Rc<RefCell<Vec<Vec<LocationAlarm>>>> = Rc::default();
+        let place = |name: &str| {
+            arrival_at(&Place {
+                display_name: format!("{name}, 1 Main St"),
+                name: name.into(),
+                lat: 40.0,
+                lon: -74.0,
+            })
+        };
+        let (home, shop, bank) = (place("Home"), place("Shop"), place("Bank"));
+        let list = {
+            let sent = sent.clone();
+            Running::new(vec![home.clone()], move |v| sent.borrow_mut().push(v))
+        };
+        let last = || sent.borrow().last().cloned().unwrap();
+
+        list.add(shop.clone());
+        list.add(bank.clone());
+        assert_eq!(last(), [home.clone(), shop.clone(), bank.clone()]);
+        assert!(
+            last().iter().all(|a| !a.uid.is_empty()),
+            "saved under one UID"
+        );
+        list.remove(&shop);
+        list.remove(&home);
+        assert_eq!(last(), std::slice::from_ref(&bank));
+        list.add(home.clone());
+        assert_eq!(last(), [bank, home.clone()]);
+        list.add(home);
+        assert_eq!(sent.borrow().len(), 5, "already there");
+    }
 
     /// #34: what the window does when timedated says the machine moved
     /// (`Cmd::Zone`): both copies of the zone follow, and a 9am the date

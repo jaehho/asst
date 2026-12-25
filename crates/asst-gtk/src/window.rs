@@ -4780,12 +4780,24 @@ impl Window {
                     }
                     text
                 };
+                // `pick remove <words>`: the Remove button on the line that
+                // says them.
+                let removes = |w: &gtk::Widget| {
+                    w.tooltip_text().is_some_and(|t| t == "Remove")
+                        && want.strip_prefix("remove ").is_some_and(|line| {
+                            w.parent().is_some_and(|p| words(&p).contains(line))
+                        })
+                };
                 let mut queue: std::collections::VecDeque<gtk::Widget> =
                     p.child().into_iter().collect();
                 while let Some(widget) = queue.pop_front() {
-                    let hit = (widget.is::<gtk::ListBoxRow>() || widget.is::<gtk::Button>())
+                    // A row around a button is only its frame.
+                    let row = widget
+                        .downcast_ref::<gtk::ListBoxRow>()
+                        .is_some_and(|r| !r.child().is_some_and(|c| c.is::<gtk::Button>()));
+                    let hit = (row || widget.is::<gtk::Button>())
                         && widget.is_visible()
-                        && words(&widget).contains(&want);
+                        && (words(&widget).contains(&want) || removes(&widget));
                     if hit {
                         if let Some(row) = widget.downcast_ref::<gtk::ListBoxRow>() {
                             row.activate();
@@ -4802,6 +4814,19 @@ impl Window {
                 }
                 eprintln!("drive: nothing in the popover says {arg:?}");
             }
+            // `places <name>, <name>…`: what a place search found, with no
+            // search sent.
+            "places" => w.editor.show_places(
+                arg.split(", ")
+                    .zip(1u8..)
+                    .map(|(name, n)| asst_core::nominatim::Place {
+                        display_name: format!("{name}, {n} Main St"),
+                        name: name.to_string(),
+                        lat: 40.0 + f64::from(n),
+                        lon: -74.0,
+                    })
+                    .collect(),
+            ),
             "type" => w.add_card.set_text(arg),
             "submit" => {
                 w.add_card.submit();

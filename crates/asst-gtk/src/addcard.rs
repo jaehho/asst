@@ -455,7 +455,7 @@ impl AddCard {
                     &c.draft(),
                     move |triggers, _| {
                         if let Some(c) = weak.upgrade() {
-                            c.chosen.borrow_mut().alarms = Some(triggers);
+                            c.chosen.borrow_mut().alarms = triggers;
                             c.refresh();
                         }
                     },
