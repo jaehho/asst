@@ -3454,7 +3454,7 @@ impl Window {
 
     fn send_typed(&mut self, sender: &ComponentSender<Self>, edit: Box<TypedEdit>) {
         self.apply_typed(&edit);
-        let edited = client::edit(&edit.uid, &edit.change);
+        let edited = client::edit_moved(&edit.href, &edit.uid, &edit.change);
         sender.oneshot_command(async move {
             let r = edited.await.map(|_| ());
             Cmd::Typed(edit, r)

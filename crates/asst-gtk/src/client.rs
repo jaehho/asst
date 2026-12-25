@@ -196,6 +196,28 @@ pub fn edit(id: &str, edit: &Change) -> impl Future<Output = Result<TaskView>> +
     change("Edit", (id.to_string(), raw(edit)))
 }
 
+/// `edit` of the task at `href` or, where a move has taken it from there, of
+/// the one with this UID. The UID alone could name a copy in another list.
+pub fn edit_moved(
+    href: &str,
+    uid: &str,
+    edit: &Change,
+) -> impl Future<Output = Result<TaskView>> + Send + use<> {
+    let turn = alone();
+    let (href, uid, raw) = (href.to_string(), uid.to_string(), raw(edit));
+    async move {
+        let _turn = turn.await;
+        let refused = match send::<_, String>("Edit", (href.clone(), raw.clone())).await {
+            Ok(answer) => return read(&answer),
+            Err(e) => e,
+        };
+        if LEAVING.initialized() || get(&href).await.is_ok() {
+            return Err(refused);
+        }
+        read(&send::<_, String>("Edit", (uid, raw)).await?)
+    }
+}
+
 /// Several edits, up to the first that is refused.
 pub fn edit_all(edits: Vec<(String, Change)>) -> impl Future<Output = Result<()>> + Send {
     let turn = alone();
