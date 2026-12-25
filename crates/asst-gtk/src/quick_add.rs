@@ -72,6 +72,7 @@ pub struct QuickAdd {
     colors: Vec<String>,
     keep_open: Rc<Cell<bool>>,
     /// The text of each task refused once the popup was closed, and why.
+    /// Not those still unanswered as it quits, which asstd may have taken.
     refused_late: Vec<(String, String)>,
 }
 
@@ -321,15 +322,16 @@ impl Component for QuickAdd {
                     Cmd::Closed(true)
                 });
             }
-            Cmd::Closed(true) if !self.refused_late.is_empty() => {
+            Cmd::Closed(answered) if !self.refused_late.is_empty() => {
                 let refused = std::mem::take(&mut self.refused_late);
                 sender.oneshot_command(async move {
                     for (title, why) in refused {
-                        if let Err(e) = tell_refused(&title, &why).await {
-                            eprintln!("asst-gtk: not added: {title}: {why}; telling of it: {e}");
+                        let told = timeout(LEAVE_WAIT, tell_refused(&title, &why)).await;
+                        if !matches!(told, Ok(Ok(()))) {
+                            eprintln!("asst-gtk: not added, nor told: {title}: {why}: {told:?}");
                         }
                     }
-                    Cmd::Closed(true)
+                    Cmd::Closed(answered)
                 });
             }
             Cmd::Closed(_) => relm4::main_application().quit(),
@@ -362,7 +364,7 @@ impl Component for QuickAdd {
                         false,
                     ),
                     Err(e) => {
-                        if !root.is_visible() {
+                        if !root.is_visible() && e != client::LEFT {
                             let title = sent.spec.text.clone();
                             self.refused_late.push((title, e.clone()));
                         }

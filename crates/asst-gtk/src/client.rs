@@ -81,6 +81,10 @@ fn beside() -> impl Future<Output = impl Send> + Send {
     in_line(TURN.clone().read_owned())
 }
 
+/// The error of a change asstd had not answered when asst quit. It may have
+/// been made all the same.
+pub const LEFT: &str = "asst quit before asstd answered";
+
 /// Send a change whose turn it is. Its answer, unless quitting stops waiting
 /// for it.
 async fn send<B, T>(method: &'static str, body: B) -> Result<T>
@@ -88,7 +92,7 @@ where
     B: serde::Serialize + zbus::DynamicType,
     T: for<'d> zbus::wire::DynamicDeserialize<'d>,
 {
-    let left = || Err("asst quit before asstd answered".to_string());
+    let left = || Err(LEFT.to_string());
     let proxy = proxy().await?;
     if LEAVING.initialized() {
         let sent = proxy.inner().call_noreply(method, &body).await;
