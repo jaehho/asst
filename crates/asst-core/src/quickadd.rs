@@ -9,7 +9,8 @@
 //!   `this evening`, `tomorrow morning`
 //! - a repeat: `every day`, `daily`, `every weekday`, `every 2 weeks`,
 //!   `every mon, thu`, `every 15th`, `monthly`, with an optional time
-//! - `!`: remind at the due time; `!30m`, `!2h`, `!1d` before it; `!9am` at a time
+//! - `!`: remind at the due time; `!30m`, `!2h`, `!1d` before it; `!9am` at
+//!   that time on the due day, or the next 9am with no date or once that is past
 //!
 //! The first date wins; a later date-like word stays in the title.
 //!
@@ -47,9 +48,39 @@ pub struct Parsed {
     pub priority: Option<u8>,
     pub due: Option<When>,
     pub rrule: Option<String>,
+    /// The reminder for the date in the text; see `alarm_on` for another.
     pub alarm: Option<Trigger>,
+    #[serde(skip)]
+    typed_alarm: Option<AlarmSpec>,
     /// Byte ranges of what was recognized, for highlighting as you type.
     pub spans: Vec<(Range<usize>, Kind)>,
+}
+
+impl Parsed {
+    /// The typed reminder for a task due `due`, which may have been settled
+    /// outside the text: by a button, a flag or the view it is added in.
+    pub fn alarm_on(&self, due: Option<&When>, now: DateTime<Tz>) -> Option<Trigger> {
+        let zone = now.timezone();
+        match self.typed_alarm? {
+            AlarmSpec::AtDue => due.filter(|d| d.has_time()).map(|d| Trigger::Absolute {
+                at: d.instant(zone),
+            }),
+            AlarmSpec::Before(d) => due.map(|_| Trigger::Relative {
+                offset: -d,
+                from_due: false,
+            }),
+            AlarmSpec::At(t) => {
+                let today = now.date_naive();
+                let due_day = due.map_or(today, |d| d.local_date(zone));
+                // A time gone by would ring at once: its next one instead.
+                [due_day, today, today + Duration::days(1)]
+                    .into_iter()
+                    .map(|day| resolve(zone, day.and_time(t)))
+                    .find(|at| *at > now)
+                    .map(|at| Trigger::Absolute { at })
+            }
+        }
+    }
 }
 
 struct Tok<'a> {
@@ -137,6 +168,7 @@ enum Hit {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum AlarmSpec {
     AtDue,
     Before(Duration),
@@ -174,9 +206,9 @@ pub fn parse_scoped(
         due: None,
         rrule: None,
         alarm: None,
+        typed_alarm: None,
         spans: Vec::new(),
     };
-    let mut alarm = None;
     let mut have_date = false;
     let mut i = 0;
     while i < toks.len() {
@@ -193,8 +225,8 @@ pub fn parse_scoped(
                 out.priority = Some(p);
                 Kind::Priority
             }
-            Hit::Alarm(a) if alarm.is_none() => {
-                alarm = Some(a);
+            Hit::Alarm(a) if out.typed_alarm.is_none() => {
+                out.typed_alarm = Some(a);
                 Kind::Alarm
             }
             Hit::Date { day, time, exact } if dates && !have_date => {
@@ -245,29 +277,7 @@ pub fn parse_scoped(
         .map(|(t, _)| t.text)
         .collect::<Vec<_>>()
         .join(" ");
-    out.alarm = alarm.and_then(|a| match a {
-        AlarmSpec::AtDue => out
-            .due
-            .as_ref()
-            .filter(|d| d.has_time())
-            .map(|d| Trigger::Absolute {
-                at: d.instant(now.timezone()),
-            }),
-        AlarmSpec::Before(d) => out.due.as_ref().map(|_| Trigger::Relative {
-            offset: -d,
-            from_due: false,
-        }),
-        AlarmSpec::At(t) => {
-            let day = match &out.due {
-                Some(due) => due.local_date(now.timezone()),
-                None if t > now.time() => now.date_naive(),
-                None => now.date_naive() + Duration::days(1),
-            };
-            Some(Trigger::Absolute {
-                at: resolve(now.timezone(), day.and_time(t)),
-            })
-        }
-    });
+    out.alarm = out.alarm_on(out.due.as_ref(), now);
     out
 }
 
@@ -1019,7 +1029,43 @@ mod tests {
             })
         );
         assert_eq!(p("x !30m").alarm, None, "nothing to be 30 minutes before");
+        assert_eq!(
+            p("x today !9am").alarm,
+            p("x tomorrow !9am").alarm,
+            "9 is gone at 10"
+        );
         assert_eq!(p("Wow!").summary, "Wow!");
+    }
+
+    #[test]
+    fn an_alarm_follows_a_date_settled_outside_the_text() {
+        let on = |text: &str, due: Option<When>| p(text).alarm_on(due.as_ref(), now());
+        let rings = |when: When| {
+            Some(Trigger::Absolute {
+                at: when.instant(now().timezone()),
+            })
+        };
+        assert_eq!(
+            on("x !9am", Some(date(9, 18))),
+            rings(at(9, 18, 9, 0)),
+            "on the due day"
+        );
+        assert_eq!(on("x !9am", Some(at(9, 18, 15, 0))), rings(at(9, 18, 9, 0)));
+        assert_eq!(on("x !9am", None), rings(at(9, 15, 9, 0)), "the next 9am");
+        assert_eq!(on("x !11am", None), rings(at(9, 14, 11, 0)));
+        // 10:00 now: 9am on a day that is today or gone would ring at once.
+        assert_eq!(on("x !9am", Some(date(9, 14))), rings(at(9, 15, 9, 0)));
+        assert_eq!(on("x !11am", Some(date(9, 11))), rings(at(9, 14, 11, 0)));
+        assert_eq!(
+            on("x !30m", Some(at(9, 18, 15, 0))),
+            Some(Trigger::Relative {
+                offset: Duration::minutes(-30),
+                from_due: false,
+            })
+        );
+        assert_eq!(on("x !", Some(at(9, 18, 15, 0))), rings(at(9, 18, 15, 0)));
+        assert_eq!(on("x !", Some(date(9, 18))), None, "no time to ring at");
+        assert_eq!(on("x", Some(at(9, 18, 15, 0))), None, "none typed");
     }
 
     #[test]

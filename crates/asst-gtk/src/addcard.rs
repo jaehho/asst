@@ -516,7 +516,6 @@ impl AddCard {
         *self.archived.borrow_mut() = archived.to_vec();
         self.sunday_first.set(sunday_first);
         // A `#word` may name a list now, and then it is not the title.
-        self.parse();
         self.refresh();
     }
 
@@ -525,7 +524,6 @@ impl AddCard {
     pub fn set_defaults(&self, priority: u8, read_dates: bool) {
         self.default_priority.set(priority.clamp(1, 4));
         self.read_dates.set(read_dates);
-        self.parse();
         self.refresh();
     }
 
@@ -612,7 +610,6 @@ impl AddCard {
         }
         self.chosen.borrow_mut().list = Some(list.href.clone());
         self.refresh();
-        self.parse();
         if self.add_when_made.take() {
             self.submit();
         }
@@ -700,16 +697,20 @@ impl AddCard {
         )
     }
 
+    /// The date the task would get, as asstd settles it: a button's, else the
+    /// text's, else the day the card adds to.
+    fn due(&self, parsed: &quickadd::Parsed) -> Option<When> {
+        match (&self.chosen.borrow().schedule, &*self.target.borrow()) {
+            (Some(s), _) => s.due.clone().or_else(|| parsed.due.clone()),
+            (None, Target::Day(d)) => parsed.due.clone().or(Some(When::Date { date: *d })),
+            (None, _) => parsed.due.clone(),
+        }
+    }
+
     /// The task as it would be added, for the reminder picker to work from.
     fn draft(&self) -> Task {
+        let due = self.due(&self.parsed());
         let chosen = self.chosen.borrow();
-        let due = match (&chosen.schedule, &*self.target.borrow()) {
-            (Some(s), _) => s.due.clone(),
-            (None, target) => self.parsed().due.or(match target {
-                Target::Day(d) => Some(When::Date { date: *d }),
-                _ => None,
-            }),
-        };
         Task {
             uid: String::new(),
             summary: self.entry.text().to_string(),
@@ -751,7 +752,7 @@ impl AddCard {
             .set_label(if titled { ADD } else { ADD_NEEDS_TITLE });
         self.chips.remove_all();
         let text = self.entry.text();
-        for (label, class) in chips(&p) {
+        for (label, class) in chips(&p, self.due(&p).as_ref()) {
             let chip = gtk::Label::new(Some(&label));
             chip.add_css_class("chip");
             chip.add_css_class(class);
@@ -945,6 +946,8 @@ impl AddCard {
         );
         ui::clear(&self.list_ring);
         self.list_ring.append(&ui::list_mark_of(list, 14));
+        // The chips say what a typed reminder means for the date chosen.
+        self.parse();
     }
 
     /// Add what is typed. `false` when there was nothing to add: no title,
@@ -1008,8 +1011,9 @@ impl AddCard {
     }
 }
 
-/// What the parser understood, as small labels.
-pub fn chips(p: &quickadd::Parsed) -> Vec<(String, &'static str)> {
+/// What the parser understood, as small labels, for a task that will be due
+/// `due`.
+fn chips(p: &quickadd::Parsed, due: Option<&When>) -> Vec<(String, &'static str)> {
     let now = pickers::now();
     let mut out = Vec::new();
     for (_, kind) in &p.spans {
@@ -1038,18 +1042,19 @@ pub fn chips(p: &quickadd::Parsed) -> Vec<(String, &'static str)> {
                     out.push((format!("from {}", fmt::due_label(d, now)), "due"));
                 }
             }
-            Kind::Alarm => match &p.alarm {
+            Kind::Alarm => match p.alarm_on(due, now) {
                 Some(Trigger::Relative { offset, .. }) => {
                     let text = match offset.num_minutes() {
                         0 => "at the due time".to_string(),
-                        _ => format!("{} before", model::span(*offset)),
+                        _ => format!("{} before", model::span(offset)),
                     };
                     out.push((format!("⏰ {text}"), "alarm"))
                 }
                 Some(Trigger::Absolute { at }) => out.push((
-                    format!("⏰ {}", fmt::due_label(&When::Utc { at: *at }, now)),
+                    format!("⏰ {}", fmt::due_label(&When::Utc { at }, now)),
                     "alarm",
                 )),
+                None if due.is_some() => out.push(("⏰ needs a due time".into(), "alarm")),
                 None => out.push(("⏰ needs a due date".into(), "alarm")),
             },
         }

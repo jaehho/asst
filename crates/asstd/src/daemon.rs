@@ -805,7 +805,7 @@ impl Daemon {
             Some(a) => a.clone(),
             None => parsed
                 .as_ref()
-                .and_then(|p| p.alarm.clone())
+                .and_then(|p| p.alarm_on(due.as_ref(), self.now_local()))
                 .or_else(|| self.due_alarm(&due))
                 .into_iter()
                 .collect(),
@@ -2147,6 +2147,31 @@ mod tests {
         while events.try_recv().is_ok() {}
         daemon.set_zone(lisbon);
         assert!(events.try_recv().is_err(), "the same zone again is no news");
+    }
+
+    /// #62: the card and `--due` send the date beside the text.
+    #[test]
+    fn a_typed_reminder_is_for_the_date_sent_beside_the_text() {
+        let zone: Tz = "America/New_York".parse().unwrap();
+        let (daemon, _events) = in_zone(zone);
+        let day = daemon.now_local().date_naive() + chrono::Duration::days(3);
+        let at = |h, m| asst_core::time::resolve(zone, day.and_hms_opt(h, m, 0).unwrap());
+        let rings = |text: &str, due: When| {
+            let spec = AddSpec {
+                text: text.into(),
+                parse: true,
+                list: Some("work".into()),
+                due: Some(due),
+                ..AddSpec::default()
+            };
+            let task = daemon.add(&spec).unwrap().task.task;
+            task.unacknowledged_alarms(zone)
+        };
+        let three = When::local(day.and_hms_opt(15, 0, 0).unwrap(), zone);
+        assert_eq!(rings("Dentist !9am", When::Date { date: day }), [at(9, 0)]);
+        assert_eq!(rings("Dentist !9am", three.clone()), [at(9, 0)]);
+        assert_eq!(rings("Dentist !30m", three.clone()), [at(14, 30)]);
+        assert_eq!(rings("Dentist !", three), [at(15, 0)]);
     }
 
     /// What counts as today follows the zone. These two are 25 hours
