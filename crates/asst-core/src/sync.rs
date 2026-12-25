@@ -1,6 +1,6 @@
 //! One sync round: send what changed here, then take what changed there.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard};
 
@@ -101,6 +101,10 @@ pub struct Report {
     pub lists_changed: bool,
     /// Items that failed without stopping the round; they are retried next time.
     pub problems: Vec<String>,
+    /// The rows whose file the push did not find, until the pull has read
+    /// where their tasks are now.
+    #[serde(skip)]
+    gone: BTreeSet<String>,
 }
 
 impl Report {
@@ -118,7 +122,12 @@ fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
 pub async fn sync<R: Remote>(store: &Mutex<Store>, remote: &R) -> Result<Report, SyncError> {
     let mut report = Report::default();
     push(store, remote, &mut report).await?;
+    let held = !report.gone.is_empty();
     pull(store, remote, &mut report).await?;
+    if held {
+        push(store, remote, &mut report).await?;
+        report.gone.clear();
+    }
     Ok(report)
 }
 
@@ -136,19 +145,24 @@ pub async fn push<R: Remote>(
         let Some(p) = lock(store).pending_at(&href)? else {
             continue;
         };
-        if p.op == Op::Create && held.contains(&p.uid) {
+        if p.op != Op::Delete && held.contains(&p.uid) {
             continue;
         }
         match push_one(store, remote, &p, true).await {
-            Ok(()) => report.pushed += 1,
+            Ok(Pushed::Sent) => report.pushed += 1,
+            Ok(Pushed::Gone(href)) => {
+                report.gone.insert(href);
+                held.insert(p.uid);
+            }
             Err(SyncError::Remote(e)) if e.is_fatal() => return Err(e.into()),
             Err(e) => {
                 report.problems.push(format!("sending {}: {e}", p.href));
                 // A moved task waits until its old file is gone, since what
                 // the phone changes there can only be taken along until it is
-                // sent. When the delete will never pass, it would wait for
-                // ever.
-                if p.op == Op::Delete && !refused_for_good(&e) {
+                // sent. An edit waits for an earlier one to the same task,
+                // whose file may turn out to have moved. When the request
+                // will never pass, they would wait for ever.
+                if !refused_for_good(&e) {
                     held.insert(p.uid);
                 }
             }
@@ -165,16 +179,30 @@ fn refused_for_good(e: &SyncError) -> bool {
         SyncError::Remote(RemoteError::Status(status)) => {
             (400..500).contains(status) && !matches!(status, 408 | 423 | 425 | 429)
         }
+        SyncError::Remote(RemoteError::NotFound) => true,
         _ => false,
     }
 }
 
-async fn fetch_one<R: Remote>(remote: &R, p: &Pending) -> Result<Option<Fetched>, RemoteError> {
-    Ok(remote
-        .fetch(&p.list, std::slice::from_ref(&p.href))
-        .await?
-        .into_iter()
-        .next())
+/// A file as it is on the server, if it and its list are there.
+async fn fetch_one<R: Remote>(
+    remote: &R,
+    list: &str,
+    href: &String,
+) -> Result<Option<Fetched>, RemoteError> {
+    match remote.fetch(list, std::slice::from_ref(href)).await {
+        Ok(files) => Ok(files.into_iter().next()),
+        Err(RemoteError::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What came of sending one row.
+enum Pushed {
+    Sent,
+    /// Nothing went, since the file of this row is not on the server.
+    /// Whether the task was deleted there or moved, the pull finds out.
+    Gone(String),
 }
 
 /// Whether a file holds the task `uid`, not another one under its name.
@@ -187,9 +215,18 @@ async fn push_one<R: Remote>(
     remote: &R,
     p: &Pending,
     retry: bool,
-) -> Result<(), SyncError> {
+) -> Result<Pushed, SyncError> {
     match p.op {
         Op::Delete => {
+            // The rest of a move, and the task was sent to its new list since.
+            // When it is gone from there, the phone may have moved it back,
+            // and this file is the only one.
+            let elsewhere = lock(store).sent_elsewhere(p)?;
+            if let Some((list, href)) = elsewhere
+                && fetch_one(remote, &list, &href).await?.is_none()
+            {
+                return Ok(Pushed::Gone(href));
+            }
             let mut sent = match &p.etag {
                 Some(etag) => remote.delete(&p.href, etag).await,
                 // Nobody knows whether its upload arrived: look, as for one
@@ -197,12 +234,12 @@ async fn push_one<R: Remote>(
                 None => Err(RemoteError::Conflict),
             };
             if matches!(sent, Err(RemoteError::Conflict)) {
-                sent = match fetch_one(remote, p).await {
-                    Ok(None) => Ok(()),
+                sent = match fetch_one(remote, &p.list, &p.href).await {
+                    Ok(None) => Err(RemoteError::NotFound),
                     Ok(Some(f)) => {
                         lock(store).put_server(&p.list, &f.href, &f.etag, &f.data, Utc::now())?;
                         if !is_task(&f, &p.uid) {
-                            return Ok(());
+                            return Ok(Pushed::Sent);
                         }
                         // Changed elsewhere since it was read; the delete still stands.
                         remote.delete(&p.href, &f.etag).await
@@ -210,7 +247,12 @@ async fn push_one<R: Remote>(
                     Err(e) => Err(e),
                 };
             }
+            let stored = p.etag.is_some() || lock(store).may_have_arrived(p)?;
+            let moved_on = stored && lock(store).was_moved(p)?;
             match sent {
+                Err(RemoteError::NotFound) if moved_on => {
+                    return Ok(Pushed::Gone(p.href.clone()));
+                }
                 Ok(()) | Err(RemoteError::NotFound) => lock(store).forget(&p.href)?,
                 Err(e) => return Err(e.into()),
             }
@@ -218,19 +260,33 @@ async fn push_one<R: Remote>(
         Op::Create | Op::Update => {
             let sent = match (&p.op, &p.etag) {
                 (Op::Update, Some(etag)) => remote.update(&p.href, &p.body, etag).await,
-                _ => remote.create(&p.href, &p.body).await,
+                // Sent before, and not answered. If it arrived, the phone may
+                // have moved it since, and a second file would be another task.
+                _ if lock(store).may_have_arrived(p)? => {
+                    match fetch_one(remote, &p.list, &p.href).await? {
+                        Some(_) => Err(RemoteError::Conflict),
+                        None => return Ok(Pushed::Gone(p.href.clone())),
+                    }
+                }
+                _ => {
+                    lock(store).uploading(&p.href)?;
+                    remote.create(&p.href, &p.body).await
+                }
             };
             match sent {
                 Ok(Some(etag)) => lock(store).pushed(p, &etag, &p.body, Utc::now())?,
                 // Stored, but not byte for byte: the server's version is the base.
-                Ok(None) => match fetch_one(remote, p).await? {
+                Ok(None) => match fetch_one(remote, &p.list, &p.href).await? {
                     Some(f) => lock(store).pushed(p, &f.etag, &f.data, Utc::now())?,
                     None => return Err(RemoteError::NotFound.into()),
                 },
                 Err(RemoteError::Conflict) => {
                     // Written elsewhere first: rebase the edits on that copy.
-                    let Some(f) = fetch_one(remote, p).await? else {
-                        return Err(RemoteError::NotFound.into());
+                    let Some(f) = fetch_one(remote, &p.list, &p.href).await? else {
+                        return match p.op {
+                            Op::Update => Ok(Pushed::Gone(p.href.clone())),
+                            _ => Err(RemoteError::NotFound.into()),
+                        };
                     };
                     lock(store).put_server(&p.list, &f.href, &f.etag, &f.data, Utc::now())?;
                     let again = lock(store).pending_at(&p.href)?;
@@ -238,20 +294,25 @@ async fn push_one<R: Remote>(
                         return Box::pin(push_one(store, remote, &q, false)).await;
                     }
                 }
-                // Deleted on the server while edited here: the delete wins.
-                Err(RemoteError::NotFound) if p.op == Op::Update => lock(store).forget(&p.href)?,
+                Err(RemoteError::NotFound) if p.op == Op::Update => {
+                    return Ok(Pushed::Gone(p.href.clone()));
+                }
                 Err(e) => {
                     // A list takes a UID once. When another client moved the
                     // task here too, the pull finds that file or has already.
                     let refused = p.op == Op::Create && matches!(e, RemoteError::Status(_));
                     if !(refused && lock(store).join_twin(p, Utc::now())?) {
-                        return Err(e.into());
+                        let e = e.into();
+                        if refused_for_good(&e) {
+                            lock(store).not_uploaded(&p.href)?;
+                        }
+                        return Err(e);
                     }
                 }
             }
         }
     }
-    Ok(())
+    Ok(Pushed::Sent)
 }
 
 pub async fn pull<R: Remote>(
@@ -260,14 +321,49 @@ pub async fn pull<R: Remote>(
     report: &mut Report,
 ) -> Result<(), SyncError> {
     let home = remote.collections().await?;
-    let (stale, changed) = lock(store).apply_lists(&home.lists)?;
+    let (stale, changed) = lock(store).take_lists(&home.lists)?;
     report.lists_changed |= changed;
+    let mut all_read = true;
+    let mut left = Vec::new();
     for list in stale {
         match pull_list(store, remote, &list, report).await {
-            Ok(()) => {}
+            Ok(read) => {
+                left.extend(read.left);
+                let listed = home.lists.iter().find(|l| l.href == list.href);
+                let listed = listed.and_then(|l| l.sync_token.as_ref());
+                // A task that left a list after the listing may be in one that
+                // was read before, or was not due to be read.
+                all_read &= read.whole && (read.token.is_none() || read.token.as_ref() == listed);
+            }
             Err(SyncError::Remote(e)) if e.is_fatal() => return Err(e.into()),
-            Err(e) => report.problems.push(format!("reading {}: {e}", list.name)),
+            Err(e) => {
+                report.problems.push(format!("reading {}: {e}", list.name));
+                // What waits for a list that can never be read would wait
+                // for ever. One that went since the listing is another matter.
+                let went = matches!(e, SyncError::Remote(RemoteError::NotFound));
+                all_read &= refused_for_good(&e) && !went;
+            }
         }
+    }
+    // The rows that the push missed the file of, before the lists were read.
+    // The one that cannot be read may be the one that has the task.
+    for href in std::mem::take(&mut report.gone) {
+        let gone = lock(store).settle_gone(&href, all_read, Utc::now())?;
+        report.removed += usize::from(gone);
+    }
+    // This pull found these, and a list read before may have the task by now:
+    // when it is found nowhere, the next round looks again.
+    let mut settled = all_read;
+    for href in left {
+        let gone = lock(store).settle_gone(&href, false, Utc::now())?;
+        report.removed += usize::from(gone);
+        settled &= gone;
+    }
+    // Only now, since a task may have been moved out of a list before that
+    // was deleted.
+    report.lists_changed |= lock(store).drop_lists(&home.lists, all_read, Utc::now())?;
+    if settled {
+        lock(store).all_read()?;
     }
     let (stale, changed) = lock(store).apply_calendars(&home.calendars)?;
     report.lists_changed |= changed;
@@ -288,12 +384,22 @@ pub async fn pull<R: Remote>(
 /// point into it, so a long-stale token yields a delta with holes.
 const FULL_EVERY: chrono::Duration = chrono::Duration::hours(24);
 
+/// What came of reading a list.
+struct ListRead {
+    /// The rows whose files are gone and in which something waits for their
+    /// tasks, which may be in another list.
+    left: Vec<String>,
+    token: Option<String>,
+    /// Every file that the list was said to have was there to fetch.
+    whole: bool,
+}
+
 async fn pull_list<R: Remote>(
     store: &Mutex<Store>,
     remote: &R,
     list: &ListRow,
     report: &mut Report,
-) -> Result<(), SyncError> {
+) -> Result<ListRead, SyncError> {
     let full_key = format!("full-sync:{}", list.href);
     let changes = read_changes(store, remote, list, &full_key).await?;
     let known = lock(store).etags(&list.href)?;
@@ -303,8 +409,10 @@ async fn pull_list<R: Remote>(
         .filter(|(href, etag)| known.get(href) != Some(etag))
         .map(|(href, _)| href.clone())
         .collect();
+    let mut whole = true;
     if !wanted.is_empty() {
         let fetched = remote.fetch(&list.href, &wanted).await?;
+        whole = fetched.len() == wanted.len();
         let now = Utc::now();
         let mut s = lock(store);
         for f in &fetched {
@@ -313,25 +421,34 @@ async fn pull_list<R: Remote>(
             }
         }
     }
-    let s = lock(store);
-    for href in &changes.removed {
-        if known.contains_key(href) {
-            s.forget(href)?;
+    let mut s = lock(store);
+    let present: HashSet<&String> = changes.changed.iter().map(|(h, _)| h).collect();
+    // A file that the push did not find may be back.
+    report.gone.retain(|href| !present.contains(href));
+    let mut gone: Vec<&String> = changes.removed.iter().collect();
+    if changes.complete {
+        gone.extend(known.keys().filter(|h| !present.contains(h)));
+    }
+    let mut left = Vec::new();
+    for href in gone.into_iter().filter(|h| known.contains_key(*h)) {
+        if report.gone.contains(href) || !s.settle_gone(href, false, Utc::now())? {
+            left.push(href.clone());
+        } else {
             report.removed += 1;
         }
     }
-    if changes.complete {
-        let present: HashSet<&String> = changes.changed.iter().map(|(h, _)| h).collect();
-        for href in known.keys().filter(|h| !present.contains(h)) {
-            s.forget(href)?;
-            report.removed += 1;
+    // With the token kept, the next round hears of these files again.
+    if left.is_empty() {
+        s.set_token(&list.href, changes.token.as_deref())?;
+        if changes.complete {
+            s.set_meta(&full_key, &Utc::now().timestamp().to_string())?;
         }
     }
-    s.set_token(&list.href, changes.token.as_deref())?;
-    if changes.complete {
-        s.set_meta(&full_key, &Utc::now().timestamp().to_string())?;
-    }
-    Ok(())
+    Ok(ListRead {
+        left,
+        token: changes.token,
+        whole,
+    })
 }
 
 /// What changed in a collection since its token, or all of it when the last
@@ -450,6 +567,8 @@ pub(crate) mod fake {
         pub during_next_write: Mutex<Option<During>>,
         /// The status that answers a delete, in place of doing it.
         pub refuse_deletes: Mutex<Option<u16>>,
+        /// The list that cannot be read for now.
+        pub unreadable: Mutex<Option<String>>,
         pub requests: Mutex<Vec<String>>,
     }
 
@@ -548,10 +667,18 @@ pub(crate) mod fake {
 
         /// What a request with `If-Match` meets.
         fn matches(&self, href: &str, etag: &str) -> Result<(), RemoteError> {
-            match self.found(href)? == etag {
-                true => Ok(()),
-                false => Err(RemoteError::Conflict),
+            self.has_list(&Server::list_of(href))?;
+            match self.found(href) {
+                Ok(e) if e == etag => Ok(()),
+                _ => Err(RemoteError::Conflict),
             }
+        }
+
+        /// The hrefs of the lists that are not in the trash bin.
+        pub fn list_hrefs(&self) -> Vec<String> {
+            let lists = self.lists.lock().unwrap();
+            let shown = lists.iter().filter(|(_, c)| !c.in_trash);
+            shown.map(|(href, _)| href.clone()).collect()
         }
 
         /// Every file of every list in the home: its href and what is in it.
@@ -625,6 +752,9 @@ pub(crate) mod fake {
             let lists = self.lists.lock().unwrap();
             let since = token.map(|t| t.strip_prefix("sync/").and_then(|n| n.parse::<u64>().ok()));
             let result = match (lists.get(list), since) {
+                _ if self.unreadable.lock().unwrap().as_deref() == Some(list) => {
+                    Err(RemoteError::Status(503))
+                }
                 (None, _) => Err(RemoteError::NotFound),
                 (_, Some(None)) => Err(RemoteError::InvalidToken),
                 (Some(c), Some(Some(since))) => {
@@ -1437,6 +1567,168 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         settle(&store, &server).await;
         assert!(!known(&store, "A"));
         assert_eq!(server.files(), []);
+    }
+
+    /// The phone moves a file: gone here, there under a name of its own.
+    fn phone_moves(server: &Server, from: &str, to: &str, data: &str) {
+        server.remove_external(from);
+        server.put_external(to, data);
+    }
+
+    /// #80.
+    #[tokio::test]
+    async fn an_edit_finds_the_task_that_the_phone_moved() {
+        // The list read after the old one, and the one read before it.
+        for to in ["/cal/work/phone.ics", "/cal/errands/A.ics"] {
+            let (store, server) = two_lists().await;
+            server.add_list("/cal/errands/", "Errands");
+            settle(&store, &server).await;
+            {
+                let mut s = store.lock().unwrap();
+                let edits = [Edit::Priority(1), Edit::Complete(Utc::now())];
+                s.edit(A, &edits, Utc::now()).unwrap();
+                s.snooze(A, Utc::now()).unwrap();
+            }
+            phone_moves(&server, A, to, &phone_task("A", "Renamed on the phone"));
+            settle(&store, &server).await;
+            let moved = row(&store, to).task;
+            assert_eq!(moved.summary, "Renamed on the phone");
+            assert_eq!((moved.priority, moved.status), (1, Status::Completed));
+            let files = server.files();
+            assert_eq!(files.len(), 1);
+            assert_eq!(Task::from_ical(&Ical::parse(&files[0].1)).unwrap(), moved);
+            let s = store.lock().unwrap();
+            assert!(s.get(A).unwrap().is_none());
+            assert_eq!(s.snoozed().unwrap()[0].0, to);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_finds_the_task_that_the_phone_saved_from_a_list_it_deleted() {
+        for purged in [true, false] {
+            let (store, server) = two_lists().await;
+            let (old, new) = ("/cal/work/B.ics", "/cal/inbox/B.ics");
+            server.put_external(old, &phone_task("B", "Saved"));
+            settle(&store, &server).await;
+            let edit = [Edit::Priority(1)];
+            let edited = store.lock().unwrap().edit(old, &edit, Utc::now());
+            edited.unwrap();
+            phone_moves(&server, old, new, &phone_task("B", "Saved"));
+            match purged {
+                true => server.purge_list(WORK),
+                false => server.trash_list(WORK),
+            }
+            settle(&store, &server).await;
+            assert_eq!(row(&store, new).task.priority, 1);
+            assert!(server.data(new).unwrap().contains("PRIORITY:1"));
+            assert_eq!(store.lock().unwrap().lists().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_waits_while_the_task_may_be_in_a_list_that_cannot_be_read() {
+        let (store, server) = two_lists().await;
+        store
+            .lock()
+            .unwrap()
+            .edit(A, &[Edit::Priority(1)], Utc::now())
+            .unwrap();
+        let moved = "/cal/work/A.ics";
+        phone_moves(&server, A, moved, &phone_task("A", "From the phone"));
+        *server.unreadable.lock().unwrap() = Some(WORK.into());
+        for _ in 0..3 {
+            let r = sync(&store, &server).await.unwrap();
+            assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+            assert_eq!(row(&store, A).task.priority, 1);
+        }
+        *server.unreadable.lock().unwrap() = None;
+        settle(&store, &server).await;
+        assert_eq!(only_a(&store, &server).1.priority, 1);
+    }
+
+    /// #80. His move wins, with what the phone changed.
+    #[tokio::test]
+    async fn a_task_both_sides_moved_to_different_lists_is_in_his() {
+        for to in ["/cal/errands/A.ics", "/cal/zoo/phone.ics"] {
+            let (store, server) = two_lists().await;
+            server.add_list("/cal/errands/", "Errands");
+            server.add_list("/cal/zoo/", "Zoo");
+            settle(&store, &server).await;
+            {
+                let mut s = store.lock().unwrap();
+                let moved = s.move_to(A, "Work").unwrap().href;
+                s.edit(&moved, &[Edit::Priority(1)], Utc::now()).unwrap();
+            }
+            phone_moves(&server, A, to, &phone_task("A", "Renamed on the phone"));
+            settle(&store, &server).await;
+            assert!(server.data(to).is_none());
+            let (href, task) = only_a(&store, &server);
+            assert!(href.starts_with(WORK));
+            assert_eq!(task.summary, "Renamed on the phone");
+            assert_eq!(task.priority, 1);
+        }
+    }
+
+    /// Two files of one UID, as a copy between lists leaves them, are two
+    /// tasks as far as anybody can tell.
+    #[tokio::test]
+    async fn a_copy_in_another_list_is_not_taken_for_a_move() {
+        for moved in [true, false] {
+            let (store, server) = two_lists().await;
+            let (first, second) = ("/cal/errands/A.ics", "/cal/work/A.ics");
+            server.add_list("/cal/errands/", "Errands");
+            server.add_list("/cal/zoo/", "Zoo");
+            server.put_external(first, &phone_task("A", "Another"));
+            settle(&store, &server).await;
+            server.put_external(second, &phone_task("A", "Mine"));
+            settle(&store, &server).await;
+            {
+                let mut s = store.lock().unwrap();
+                match moved {
+                    true => drop(s.move_to(second, "Zoo").unwrap()),
+                    false => drop(s.edit(second, &[Edit::Priority(1)], Utc::now()).unwrap()),
+                }
+            }
+            server.remove_external(second);
+            settle(&store, &server).await;
+            assert_eq!(server.data(first).unwrap(), phone_task("A", "Another"));
+            assert_eq!(row(&store, first).task.summary, "Another");
+            let zoo = store.lock().unwrap().list_tasks("/cal/zoo/").unwrap();
+            assert_eq!(zoo.len(), usize::from(moved));
+            assert!(zoo.iter().all(|r| r.task.summary == "Mine"));
+        }
+    }
+
+    /// #80, the case in its comment: the old file's delete could not go out,
+    /// the phone moved the task to the list he moved it to, and back.
+    #[tokio::test]
+    async fn a_task_the_phone_moved_back_outlives_the_delete_of_its_old_file() {
+        for edited in [false, true] {
+            for back in [A, "/cal/inbox/phone.ics", "/cal/errands/A.ics"] {
+                let (store, server) = two_lists().await;
+                server.add_list("/cal/errands/", "Errands");
+                settle(&store, &server).await;
+                let there = "/cal/work/A.ics";
+                let data = phone_task("A", "From the phone");
+                store.lock().unwrap().move_to(A, "Work").unwrap();
+                server.put_external(there, &data);
+                *server.refuse_deletes.lock().unwrap() = Some(503);
+                sync(&store, &server).await.unwrap();
+                *server.refuse_deletes.lock().unwrap() = None;
+                assert_eq!(row(&store, there).etag, Some(server.etag(there)));
+                if edited {
+                    let edit = [Edit::Priority(1)];
+                    let mut s = store.lock().unwrap();
+                    s.edit(there, &edit, Utc::now()).unwrap();
+                }
+                server.remove_external(A);
+                phone_moves(&server, there, back, &data);
+                settle(&store, &server).await;
+                let (href, task) = only_a(&store, &server);
+                assert_eq!(href, back);
+                assert_eq!(task.priority, u8::from(edited));
+            }
+        }
     }
 
     const CALENDAR: &str = "/cal/personal/";

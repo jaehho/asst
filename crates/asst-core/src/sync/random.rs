@@ -16,7 +16,18 @@ use crate::store::Row;
 use crate::task::{Edit, Status};
 use crate::time::When;
 
-const LISTS: [(&str, &str); 2] = [("/cal/inbox/", "Inbox"), ("/cal/work/", "Work")];
+const INBOX: &str = "/cal/inbox/";
+/// How many runs of each kind `cargo test` does. ASST_RUNS sets another
+/// number, for a change to sync.rs or store.rs: thousands take a minute.
+const RUNS: u64 = 40;
+
+/// What the phone does beside writing titles and notes.
+#[derive(Debug, Clone, Copy)]
+struct Phone {
+    moves: bool,
+    /// Tasks, and whole lists.
+    deletes: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct Want {
@@ -58,10 +69,18 @@ struct Since {
     /// That title was sent and no answer came. When the phone then replaces
     /// it, nothing here can tell that from a phone that never saw it.
     unanswered: bool,
+    /// Here or on the phone, by itself or with its list.
     deleted: bool,
-    /// The phone moved it, or both sides did at once and left it in two lists.
-    /// A move on the phone ends an edit made here at the same time.
-    phone_moved: bool,
+    /// He changed it while a pull that was cut short showed it in the list it
+    /// was in and in the one the phone moved it to. Which of two changes to
+    /// one field came last is not kept across rows.
+    twice: bool,
+    /// He moved it here. With `twice`, the row he moved and the other one
+    /// may both stay.
+    moved: bool,
+    /// The lists that the phone moved it to. Where both sides move it, his
+    /// list is the right one, but the phone may have moved it on from there.
+    phone_lists: Vec<String>,
 }
 
 impl Since {
@@ -114,9 +133,7 @@ struct World {
     since: Mutex<BTreeMap<String, Since>>,
     /// While set, requests fail and things happen during them.
     chaos: AtomicBool,
-    /// The phone also deletes tasks and moves them. That ends an edit made
-    /// here at the same time, so the model no longer says what is right.
-    phone_removes: bool,
+    phone_does: Phone,
     log: Mutex<Vec<String>>,
 }
 
@@ -125,11 +142,10 @@ fn task(data: &str) -> Task {
 }
 
 impl World {
-    fn new(seed: u64, phone_removes: bool) -> World {
-        let server = Server::default();
-        for (href, name) in LISTS {
-            server.add_list(href, name);
-        }
+    fn new(seed: u64, phone_does: Phone) -> World {
+        let server = Server::with_list(INBOX, "Inbox");
+        server.add_list("/cal/work/", "Work");
+        server.add_list("/cal/errands/", "Errands");
         let zone: Tz = "America/New_York".parse().unwrap();
         World {
             server,
@@ -140,7 +156,7 @@ impl World {
             model: Mutex::default(),
             since: Mutex::default(),
             chaos: AtomicBool::new(false),
-            phone_removes,
+            phone_does,
             log: Mutex::default(),
         }
     }
@@ -168,6 +184,24 @@ impl World {
         self.made.lock().unwrap().iter().position(|u| u == uid)
     }
 
+    /// Where a file goes in a repeatable order: its name has a random UID in
+    /// it, or a number of the phone's.
+    fn place(&self, href: &str) -> (Option<usize>, String) {
+        let made = self.made.lock().unwrap();
+        (made.iter().position(|u| href.contains(u)), href.into())
+    }
+
+    /// The tasks he sees, in a repeatable order.
+    fn rows(&self, s: &Store) -> Vec<Row> {
+        let lists = s.lists().unwrap();
+        let mut rows: Vec<Row> = lists
+            .iter()
+            .flat_map(|l| s.list_tasks(&l.href).unwrap())
+            .collect();
+        rows.sort_by_key(|r| (self.made(&r.task.uid), self.place(&r.href)));
+        rows
+    }
+
     /// The server's files, in a repeatable order.
     fn files(&self) -> Vec<(String, String)> {
         let mut files = self.server.files();
@@ -175,13 +209,12 @@ impl World {
         files
     }
 
-    /// What happened, with a number for each UID.
-    fn log(&self) -> String {
+    /// A text with a number for each UID.
+    fn numbered(&self, text: &str) -> String {
         let made = self.made.lock().unwrap();
-        let log = self.log.lock().unwrap().join("\n");
-        made.iter()
-            .enumerate()
-            .fold(log, |log, (n, uid)| log.replace(uid, &format!("<{n}>")))
+        made.iter().enumerate().fold(text.into(), |text, (n, uid)| {
+            text.replace(uid, &format!("<{n}>"))
+        })
     }
 
     fn want(&self, row: &Row) {
@@ -214,11 +247,8 @@ impl World {
     fn act(&self) {
         let mut s = self.store.lock().unwrap();
         let now = Utc::now();
-        let mut shown: Vec<Row> = LISTS
-            .iter()
-            .flat_map(|(list, _)| s.list_tasks(list).unwrap())
-            .collect();
-        shown.sort_by_key(|r| (self.made(&r.task.uid), r.list.clone()));
+        let shown = self.rows(&s);
+        let lists = s.lists().unwrap();
         let what = self.roll(12);
         if what < 3 || shown.is_empty() {
             let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
@@ -229,12 +259,16 @@ impl World {
             if self.roll(2) == 0 {
                 edits.push(Edit::Rrule(Some("FREQ=DAILY".into())));
             }
-            let row = s.create(LISTS[self.roll(2)].1, &edits, now).unwrap();
+            let row = s.create(&lists[self.roll(lists.len())].href, &edits, now);
+            let row = row.unwrap();
             self.say(format!("create {}", row.href));
             return self.want(&row);
         }
         let row = &shown[self.roll(shown.len())];
         let (href, uid) = (&row.href, &row.task.uid);
+        if shown.iter().filter(|r| r.task.uid == *uid).count() > 1 {
+            self.note(uid, |since| since.twice = true);
+        }
         self.say(format!("{what} on {href} {}", row.task.summary));
         match what {
             3 | 4 => {
@@ -265,9 +299,11 @@ impl World {
                 self.note(uid, |since| since.deleted = true);
             }
             8 | 9 => {
-                let to = LISTS.iter().find(|(list, _)| *list != row.list).unwrap();
-                s.move_to(href, to.1).unwrap();
-                self.change(uid, |w| w.list = to.0.into());
+                let to = &lists[self.roll(lists.len())].href;
+                self.say(format!("  to {to}"));
+                s.move_to(href, to).unwrap();
+                self.note(uid, |since| since.moved |= *to != row.list);
+                self.change(uid, |w| w.list = to.clone());
             }
             10 | 11 => {
                 let title = format!("here {}", self.next());
@@ -279,8 +315,32 @@ impl World {
         }
     }
 
+    /// He deletes a list on the phone and makes another.
+    fn phone_deletes_a_list(&self) {
+        let mut lists = self.server.list_hrefs();
+        lists.retain(|l| l != INBOX);
+        let list = &lists[self.roll(lists.len())];
+        for (href, data) in self.files() {
+            if href.starts_with(list) {
+                self.note(&task(&data).uid, |since| since.deleted = true);
+            }
+        }
+        let purged = self.roll(2) == 0;
+        self.say(format!("phone deletes the list {list}, purged: {purged}"));
+        match purged {
+            true => self.server.purge_list(list),
+            false => self.server.trash_list(list),
+        }
+        let n = self.next();
+        self.server
+            .add_list(&format!("/cal/{n}/"), &format!("List {n}"));
+    }
+
     /// Something he does on the phone.
     fn phone(&self) {
+        if self.phone_does.deletes && self.roll(15) == 0 {
+            self.phone_deletes_a_list();
+        }
         let files = self.files();
         if files.is_empty() {
             return;
@@ -288,28 +348,29 @@ impl World {
         let (href, data) = &files[self.roll(files.len())];
         let old = task(data);
         match self.roll(6) {
-            0 if self.phone_removes => {
+            0 if self.phone_does.deletes => {
                 self.say(format!("phone deletes {href}"));
                 self.server.remove_external(href);
                 self.note(&old.uid, |since| since.deleted = true);
             }
-            1 | 2 if self.phone_removes => {
-                let (from, name) = href.rsplit_once('/').unwrap();
-                let to = LISTS.iter().find(|(list, _)| !list.starts_with(from));
-                let name = match self.roll(2) {
-                    0 => name.to_string(),
-                    _ => format!("phone-{}.ics", self.next()),
+            1 | 2 if self.phone_does.moves => {
+                let (_, name) = href.rsplit_once('/').unwrap();
+                let mut lists = self.server.list_hrefs();
+                lists.retain(|l| !href.starts_with(l.as_str()));
+                let list = &lists[self.roll(lists.len())];
+                let to = match self.roll(2) {
+                    0 => format!("{list}{name}"),
+                    _ => format!("{list}phone-{}.ics", self.next()),
                 };
-                let to = format!("{}{name}", to.unwrap().0);
                 // The server takes a UID once in a list, and no file twice.
                 let twin = |(h, d): &(String, String)| {
-                    *h == to || (!h.starts_with(from) && task(d).uid == old.uid)
+                    *h == to || (h.starts_with(list) && task(d).uid == old.uid)
                 };
                 if !files.iter().any(twin) {
                     self.say(format!("phone moves {href} to {to}"));
                     self.server.remove_external(href);
                     self.server.put_external(&to, data);
-                    self.note(&old.uid, |since| since.phone_moved = true);
+                    self.note(&old.uid, |since| since.phone_lists.push(list.clone()));
                 }
             }
             3 => {
@@ -377,71 +438,75 @@ impl World {
 
     /// Fail unless both sides have the same, and what they should.
     fn check(&self) -> Result<(), String> {
+        let rows = self.rows(&self.store.lock().unwrap());
         let mut here = Tasks::new();
-        for (list, _) in LISTS {
-            for row in self.store.lock().unwrap().list_tasks(list).unwrap() {
-                let key = (list.to_string(), row.task.uid.clone());
-                if let Some(twin) = here.insert(key, Want::of(list, &row.task)) {
-                    return Err(format!("twice here: {twin:?}"));
-                }
+        for row in &rows {
+            let key = (row.list.clone(), row.task.uid.clone());
+            if let Some(twin) = here.insert(key, Want::of(&row.list, &row.task)) {
+                return Err(format!("twice in a list: {twin:?}"));
             }
         }
         let mut there = Tasks::new();
         for (href, data) in self.server.files() {
-            let list = LISTS.iter().find(|(l, _)| href.starts_with(l)).unwrap().0;
+            let list = &href[..=href.rfind('/').unwrap()];
             let t = task(&data);
             there.insert((list.into(), t.uid.clone()), Want::of(list, &t));
         }
-        // What a task is called here, as long as that is one of the titles
-        // it may have.
-        let mut titles = BTreeMap::new();
-        for (uid, since) in self.since.lock().unwrap().iter() {
-            if since.deleted {
-                continue;
-            }
-            let Some((_, shown)) = here.iter().find(|((_, u), _)| u == uid) else {
-                return Err(format!("nobody deleted {uid}, and it is gone"));
-            };
-            let right = since.titles.iter().any(|(_, t)| *t == shown.title);
-            if !right && !since.phone_moved {
-                return Err(format!("{uid} {shown:?}, not one of {:?}", since.titles));
-            }
-            titles.insert(uid.clone(), shown.title.clone());
+        let mut keys = here.keys().chain(there.keys());
+        if let Some(k) = keys.find(|k| here.get(k) != there.get(k)) {
+            let (a, b) = (here.get(k), there.get(k));
+            return Err(format!("here and on the server {k:?}: {a:?} and {b:?}"));
         }
         let model = self.model.lock().unwrap();
-        let right = model
-            .iter()
-            .map(|(uid, w)| {
-                let title = titles.get(uid).unwrap_or(&w.title).clone();
-                let want = Want { title, ..w.clone() };
-                ((w.list.clone(), uid.clone()), want)
-            })
-            .collect();
-        let differ = |name: &str, a: &Tasks, b: &Tasks| {
-            let key = a.keys().chain(b.keys()).find(|k| a.get(k) != b.get(k));
-            key.map_or(Ok(()), |k| {
-                Err(format!("{name} {k:?}: {:?} and {:?}", a.get(k), b.get(k)))
-            })
-        };
-        differ("here and on the server", &here, &there)?;
-        match self.phone_removes {
-            true => Ok(()),
-            false => differ("here and as it should be", &here, &right),
+        for (uid, since) in self.since.lock().unwrap().iter() {
+            let of_it = here.iter().filter(|(key, _)| key.1 == *uid);
+            let places: Vec<&Want> = of_it.map(|(_, want)| want).collect();
+            if since.deleted {
+                let only_here = !self.phone_does.moves && !self.phone_does.deletes;
+                match places.is_empty() || !only_here {
+                    true => continue,
+                    false => return Err(format!("he deleted {uid}, and it is back")),
+                }
+            }
+            let shown = match places.as_slice() {
+                [] => return Err(format!("nobody deleted {uid}, and it is gone")),
+                [one] => *one,
+                _ if since.twice && since.moved => continue,
+                more => return Err(format!("in several lists: {more:?}")),
+            };
+            if since.twice {
+                continue;
+            }
+            if !since.titles.iter().any(|(_, t)| *t == shown.title) {
+                return Err(format!("{uid} {shown:?}, not one of {:?}", since.titles));
+            }
+            let mut want = model[uid].clone();
+            want.title = shown.title.clone();
+            if since.phone_lists.contains(&shown.list) || self.phone_does.deletes {
+                want.list = shown.list.clone();
+            }
+            if *shown != want {
+                return Err(format!("{uid} is {shown:?}, and should be {want:?}"));
+            }
         }
+        Ok(())
     }
 
     /// Both sides have the same and have seen it.
     fn settled(&self) {
-        let store = self.store.lock().unwrap();
-        let rows = LISTS.iter().flat_map(|(l, _)| store.list_tasks(l).unwrap());
         let mut since = BTreeMap::new();
-        for row in rows {
-            let twice = since.contains_key(&row.task.uid);
-            let mut of = Since::of(true, &row.task.summary);
-            of.phone_moved = twice;
-            since.insert(row.task.uid, of);
+        let mut model = BTreeMap::new();
+        for row in self.rows(&self.store.lock().unwrap()) {
+            let uid = row.task.uid.clone();
+            model.insert(uid.clone(), Want::of(&row.list, &row.task));
+            let now = Since::of(true, &row.task.summary);
+            if since.insert(uid.clone(), now).is_some() {
+                let two: &mut Since = since.get_mut(&uid).unwrap();
+                (two.twice, two.moved) = (true, true);
+            }
         }
         *self.since.lock().unwrap() = since;
+        *self.model.lock().unwrap() = model;
     }
 
     /// A file was sent; note it when nobody knows whether it arrived.
@@ -464,9 +529,8 @@ impl Remote for World {
         let request = format!("REPORT {list}");
         let answer = async {
             let mut changes = self.server.changes(list, token).await?;
-            let files = self.files();
-            let place = |href: &String| files.iter().position(|(h, _)| h == href);
-            changes.changed.sort_by_key(|(href, _)| place(href));
+            changes.changed.sort_by_key(|(href, _)| self.place(href));
+            changes.removed.sort_by_key(|href| self.place(href));
             Ok(changes)
         };
         self.ask(request, answer).await
@@ -528,23 +592,49 @@ async fn run(w: &World) -> Result<(), String> {
     Ok(())
 }
 
-async fn runs(phone_removes: bool) {
-    const RUNS: u64 = 40;
-    for seed in 1..=RUNS {
-        let w = World::new(seed, phone_removes);
+/// Every run that fails is told, the one with the least to read last.
+async fn runs(phone_does: Phone) {
+    let runs = std::env::var("ASST_RUNS").map_or(RUNS, |n| n.parse().unwrap());
+    let mut failed = Vec::new();
+    for seed in 1..=runs {
+        let w = World::new(seed, phone_does);
         if let Err(e) = run(&w).await {
-            let log = w.log();
-            panic!("seed {seed}, phone_removes {phone_removes}: {e}\n{log}");
+            let log = w.log.lock().unwrap().join("\n");
+            failed.push(w.numbered(&format!("seed {seed}: {e}\n{log}\n")));
         }
     }
+    failed.sort_by_key(|log| std::cmp::Reverse(log.len()));
+    let all = failed.join("\n");
+    assert!(
+        all.is_empty(),
+        "{all}\n{} of {runs} runs failed, {phone_does:?}",
+        failed.len()
+    );
 }
 
 #[tokio::test]
 async fn nothing_either_side_did_is_lost_or_done_twice() {
-    runs(false).await;
+    runs(Phone {
+        moves: false,
+        deletes: false,
+    })
+    .await;
 }
 
 #[tokio::test]
-async fn both_sides_come_to_the_same_when_the_phone_deletes_and_moves() {
-    runs(true).await;
+async fn nothing_is_lost_or_done_twice_when_the_phone_moves_tasks() {
+    runs(Phone {
+        moves: true,
+        deletes: false,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_what_was_deleted_goes_when_the_phone_deletes_tasks_and_lists() {
+    runs(Phone {
+        moves: true,
+        deletes: true,
+    })
+    .await;
 }

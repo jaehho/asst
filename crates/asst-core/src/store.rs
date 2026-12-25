@@ -242,6 +242,7 @@ CREATE INDEX IF NOT EXISTS tasks_source ON tasks(source);
 CREATE TABLE IF NOT EXISTS fired (href TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (href, at));
 CREATE TABLE IF NOT EXISTS snoozed (href TEXT PRIMARY KEY, until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS uploads (href TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS arrived (href TEXT PRIMARY KEY);
 DROP TABLE IF EXISTS todo_seen;
 DROP TABLE IF EXISTS links;
 CREATE TABLE IF NOT EXISTS gh_links (
@@ -548,6 +549,13 @@ impl Store {
     /// changed since the last pull (their token moved), and whether any list
     /// itself appeared, went, or was renamed.
     pub fn apply_lists(&mut self, remote: &[RemoteList]) -> Result<(Vec<ListRow>, bool)> {
+        let (stale, changed) = self.take_lists(remote)?;
+        let dropped = self.drop_lists(remote, false, Utc::now())?;
+        Ok((stale, dropped || changed))
+    }
+
+    /// The first half of `apply_lists`: the lists that are there.
+    pub fn take_lists(&mut self, remote: &[RemoteList]) -> Result<(Vec<ListRow>, bool)> {
         let known: HashMap<String, ListRow> = self
             .lists()?
             .into_iter()
@@ -572,50 +580,89 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        changed_meta |= self.drop_lists(remote)?;
         let stale = self
             .lists()?
             .into_iter()
             .filter(|l| {
-                let server = remote
-                    .iter()
-                    .find(|r| r.href == l.href)
-                    .and_then(|r| r.sync_token.as_ref());
-                l.sync_token.is_none() || server.is_none() || server != l.sync_token.as_ref()
+                let Some(server) = remote.iter().find(|r| r.href == l.href) else {
+                    return false;
+                };
+                l.sync_token.is_none() || server.sync_token != l.sync_token
             })
             .collect();
         Ok((stale, changed_meta))
     }
 
-    /// Drop the lists that are not in the server's listing, with their tasks
-    /// and the edits to them. A task that whoever deleted the list cannot
-    /// have seen in it goes to the inbox, to be sent from there (#82): one
-    /// that was never sent, or whose upload was answered after the last
-    /// listing, since a list in Nextcloud's trash bin still takes files.
-    /// With no list to go to, such a task keeps its own. Returns whether any
-    /// list went.
-    fn drop_lists(&mut self, remote: &[RemoteList]) -> Result<bool> {
+    /// The second half of `apply_lists`: drop the lists that are not in the
+    /// server's listing, with their tasks and the edits to them. What waits
+    /// for a task that the phone moved out of the list before that goes to
+    /// where it is now; unless every other list was `read` after the listing,
+    /// a list with such a task stays until that is known. A task that whoever
+    /// deleted the list cannot have seen in it goes to the inbox, to be sent
+    /// from there (#82): one that was never sent, or whose upload was answered
+    /// after the last listing, since a list in Nextcloud's trash bin still
+    /// takes files. With no list to go to, such a task keeps its own. Returns
+    /// whether any list went.
+    pub fn drop_lists(
+        &mut self,
+        remote: &[RemoteList],
+        read: bool,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
         let (here, gone): (Vec<ListRow>, Vec<ListRow>) = self
             .lists()?
             .into_iter()
             .partition(|l| remote.iter().any(|r| r.href == l.href));
+        for list in &here {
+            // These uploads were answered, and their list is there.
+            self.conn.execute(
+                "DELETE FROM uploads WHERE href IN
+                 (SELECT href FROM tasks WHERE list = ?1 AND etag IS NOT NULL)",
+                [&list.href],
+            )?;
+        }
         let writable: Vec<ListRow> = here.into_iter().filter(|l| l.writable).collect();
         let inbox = inbox_of(&writable, self.inbox.as_deref());
-        let tx = self.conn.transaction()?;
         let mut dropped = false;
         for list in gone {
-            let waiting = unseen_in(&tx, &list.href)?;
+            let mut open = false;
+            for href in self.waiting_in(&list.href)? {
+                open |= !self.settle_gone(&href, read, now)? && !read;
+            }
+            if open {
+                continue;
+            }
+            let tx = self.conn.transaction()?;
+            let unseen = unseen_in(&tx, &list.href)?;
             match &inbox {
-                Some(inbox) => move_unsent(&tx, &waiting, inbox)?,
-                None if !waiting.is_empty() => continue,
+                Some(inbox) => move_unsent(&tx, &unseen, inbox)?,
+                None if !unseen.is_empty() => continue,
                 None => {}
             }
             remove_list_rows(&tx, &list.href)?;
+            tx.commit()?;
             dropped = true;
         }
-        tx.execute("DELETE FROM uploads", [])?;
-        tx.commit()?;
         Ok(dropped)
+    }
+
+    /// The rows in a list that is gone in which something waits for a task
+    /// that the server had there. An upload that was answered since the last
+    /// listing does not count as such: the list was gone already.
+    fn waiting_in(&self, list: &str) -> Result<Vec<String>> {
+        self.conn.execute(
+            "UPDATE tasks SET etag = NULL
+             WHERE list = ?1 AND deleted = 0 AND href IN (SELECT href FROM uploads)",
+            [list],
+        )?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT href FROM tasks
+             WHERE list = ?1 AND (href IN (SELECT href FROM uploads)
+               OR (etag IS NOT NULL AND (deleted = 1 OR edits != '[]')))
+             ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([list], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Forget every list with all that is in it, unsent or not: the account
@@ -725,15 +772,15 @@ impl Store {
                     [href, &other],
                 )?;
             }
+            tx.execute("DELETE FROM uploads WHERE href = ?1", [href])?;
         }
         if let Some(twin) = absorbed {
             tx.execute("DELETE FROM tasks WHERE href = ?1", [&twin])?;
             hand_over_reminders(&tx, &twin, href)?;
         }
-        // The upload whose answer was lost.
         tx.execute(
-            "INSERT OR IGNORE INTO uploads
-             SELECT href FROM tasks WHERE href = ?1 AND uid = ?2 AND etag IS NULL",
+            "INSERT OR IGNORE INTO arrived
+             SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE href = ?1 AND uid = ?2)",
             [href, &task.uid],
         )?;
         tx.execute(
@@ -746,10 +793,7 @@ impl Store {
         )?;
         write_derived(&tx, href, &task, self.zone)?;
         if let Some(((edits, ics, task), to)) = moved {
-            tx.execute(
-                "UPDATE tasks SET base = ?2, edits = ?3, ics = ?4 WHERE href = ?1",
-                params![to, data, edits, ics],
-            )?;
+            write_base(&tx, &to, data, &edits, &ics)?;
             write_derived(&tx, &to, &task, self.zone)?;
         }
         tx.commit()?;
@@ -784,6 +828,129 @@ impl Store {
              AND base = (SELECT base FROM tasks WHERE href = ?1 AND uid = ?2 AND deleted = 1)",
             [href, uid],
         )
+    }
+
+    /// Whether a row that waits to be deleted is the rest of a move that was
+    /// not sent yet.
+    pub fn was_moved(&self, p: &Pending) -> Result<bool> {
+        Ok(self.moved_to(&p.href, &p.uid)?.is_some())
+    }
+
+    /// The list and href of the file that the task of a row has elsewhere, as
+    /// far as is known here.
+    pub fn sent_elsewhere(&self, p: &Pending) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT list, href FROM tasks
+                 WHERE uid = ?1 AND href != ?2 AND deleted = 0 AND etag IS NOT NULL
+                 ORDER BY rowid DESC LIMIT 1",
+                [&p.uid, &p.href],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Forget a row whose file is gone from the server. A move there looks
+    /// like a delete until the lists have been read (#80), so what waits here
+    /// for the task goes to where it is now:
+    ///
+    /// - An unsent edit goes to the row that has `arrived` for the task.
+    /// - So does a move, which then starts from there, or ends there when
+    ///   both sides moved the task to one list.
+    /// - When none has and an old file of the task still waits to be deleted,
+    ///   the phone moved the task back into that one: it stays.
+    ///
+    /// A new task that is found nowhere was never stored, and stays to be
+    /// sent. Unless every list was `read` after the file was missed, a task
+    /// found nowhere may still turn up, and a row that something waits in
+    /// stays too. Returns whether the row went.
+    pub fn settle_gone(&mut self, href: &str, read: bool, now: DateTime<Utc>) -> Result<bool> {
+        let row: Option<(String, bool, bool)> = self
+            .conn
+            .query_row(
+                "SELECT uid, deleted, deleted = 0 AND etag IS NULL FROM tasks WHERE href = ?1",
+                [href],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((uid, deleted, new)) = row else {
+            return Ok(false);
+        };
+        let waiting = match deleted {
+            true => self.moved_to(href, &uid)?,
+            false => self.waiting("href = ?1", [href])?,
+        };
+        let Some(waiting) = waiting else {
+            self.forget(href)?;
+            return Ok(true);
+        };
+        let mut found = self.waiting(
+            "uid = ?2 AND href != ?1 AND deleted = 0 AND etag IS NOT NULL
+             AND href IN (SELECT href FROM arrived)
+             AND list IN (SELECT href FROM lists WHERE writable = 1)",
+            [&waiting.href, &uid],
+        )?;
+        if found.is_none() && !read && (deleted || new || !waiting.edits.is_empty()) {
+            return Ok(false);
+        }
+        if found.is_none() && new {
+            self.not_uploaded(href)?;
+            return Ok(false);
+        }
+        if found.is_none() && !deleted {
+            found = self.waiting(
+                "uid = ?2 AND deleted = 1 AND etag IS NOT NULL AND NOT EXISTS
+                 (SELECT 1 FROM tasks WHERE uid = ?2 AND href != ?1 AND deleted = 0)",
+                [href, &uid],
+            )?;
+            // Its edits went along with the move, so they are the other's now.
+            if let Some(old) = &mut found {
+                old.edits.clear();
+            }
+        }
+        let Some(found) = found else {
+            self.forget(href)?;
+            return Ok(true);
+        };
+        let same_list: bool = self.conn.query_row(
+            "SELECT COUNT(DISTINCT list) = 1 FROM tasks WHERE href IN (?1, ?2)",
+            [&waiting.href, &found.href],
+            |r| r.get(0),
+        )?;
+        let moves_on = deleted && !same_list;
+        let (from, to) = match moves_on {
+            true => (found.href.clone(), waiting.href.clone()),
+            false => (waiting.href.clone(), found.href.clone()),
+        };
+        let base = found.base.clone();
+        let (edits, ics, task) = self.rebased(&Ical::parse(&base), &[waiting, found], now)?;
+        let tx = self.conn.transaction()?;
+        write_base(&tx, &to, &base, &edits, &ics)?;
+        write_derived(&tx, &to, &task, self.zone)?;
+        hand_over_reminders(&tx, &from, &to)?;
+        match moves_on {
+            true => mark_deleted(&tx, &from)?,
+            false => forget_row(&tx, &from)?,
+        }
+        forget_row(&tx, href)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Every list was read as it was at one moment, and what waited here for
+    /// files that are gone is settled. A task that is in two lists now is
+    /// two, as far as anybody can tell: when one goes, it was not moved to
+    /// where the other is. Only an upload that was not answered may still turn
+    /// out to be gone from its list.
+    pub fn all_read(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM arrived WHERE href NOT IN
+             (SELECT there.href FROM tasks there JOIN tasks new ON new.uid = there.uid
+              JOIN uploads ON uploads.href = new.href WHERE new.etag IS NULL)",
+            [],
+        )?;
+        Ok(())
     }
 
     /// The edits waiting in the first row that fits.
@@ -1031,17 +1198,12 @@ impl Store {
     }
 
     pub fn forget(&self, href: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM tasks WHERE href = ?1", [href])?;
-        self.conn
-            .execute("DELETE FROM fired WHERE href = ?1", [href])?;
-        self.conn
-            .execute("DELETE FROM snoozed WHERE href = ?1", [href])?;
-        self.conn
-            .execute("DELETE FROM uploads WHERE href = ?1", [href])?;
-        Ok(())
+        forget_row(&self.conn, href)
     }
 
+    /// Everything that has to go, in the order to send it. Deletes are first,
+    /// since the one of a moved task's old file has to come before the new
+    /// file, and the row it is for can be the newer of the two.
     pub fn pending(&self) -> Result<Vec<Pending>> {
         self.pending_where("TRUE", [])
     }
@@ -1054,7 +1216,8 @@ impl Store {
     fn pending_where(&self, fits: &str, params: impl rusqlite::Params) -> Result<Vec<Pending>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT href, list, uid, etag, ics, edits, deleted FROM tasks
-             WHERE {fits} AND (etag IS NULL OR edits != '[]' OR deleted = 1) ORDER BY rowid"
+             WHERE {fits} AND (etag IS NULL OR edits != '[]' OR deleted = 1)
+             ORDER BY deleted DESC, rowid"
         ))?;
         let rows = stmt.query_map(params, |r| {
             Ok((
@@ -1093,6 +1256,29 @@ impl Store {
         Ok(out)
     }
 
+    /// A new file is about to be sent. Until its upload is answered and a
+    /// listing then has its list, nobody here knows whether it is there.
+    pub fn uploading(&self, href: &str) -> Result<()> {
+        self.conn
+            .execute("INSERT OR IGNORE INTO uploads VALUES (?1)", [href])?;
+        Ok(())
+    }
+
+    /// The server did not take the file.
+    pub fn not_uploaded(&self, href: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM uploads WHERE href = ?1", [href])?;
+        Ok(())
+    }
+
+    /// Whether an upload of the file went out that was not answered.
+    pub fn may_have_arrived(&self, p: &Pending) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM uploads WHERE href = ?1")?;
+        Ok(p.etag.is_none() && stmt.exists([&p.href])?)
+    }
+
     /// A create or update went through: `server` is now the base, and any
     /// edits made while it was in flight stay queued on top of it. That goes
     /// for the row the task was moved to in that time as well.
@@ -1127,9 +1313,6 @@ impl Store {
             "UPDATE tasks SET etag = ?2 WHERE href = ?1",
             params![p.href, etag],
         )?;
-        if p.op == Op::Create {
-            tx.execute("INSERT OR IGNORE INTO uploads VALUES (?1)", [&p.href])?;
-        }
         tx.commit()?;
         Ok(())
     }
@@ -1925,19 +2108,38 @@ fn inbox_of(lists: &[ListRow], name: Option<&str>) -> Option<String> {
         .map(|l| l.href.clone())
 }
 
+/// Give a row another server copy with its edits on top. The rows that the
+/// task was moved through on the way there get that copy too, since it is by
+/// this that a changed file finds the row its task is in now (`moved_to`).
+fn write_base(conn: &Connection, href: &str, base: &str, edits: &str, ics: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE tasks SET base = ?2 FROM tasks AS now
+         WHERE now.href = ?1 AND tasks.uid = now.uid AND tasks.base = now.base
+           AND tasks.deleted = 1",
+        [href, base],
+    )?;
+    conn.execute(
+        "UPDATE tasks SET base = ?2, edits = ?3, ics = ?4, deleted = 0 WHERE href = ?1",
+        params![href, base, edits, ics],
+    )?;
+    Ok(())
+}
+
+fn forget_row(conn: &Connection, href: &str) -> Result<()> {
+    for table in ["tasks", "fired", "snoozed", "uploads", "arrived"] {
+        conn.execute(&format!("DELETE FROM {table} WHERE href = ?1"), [href])?;
+    }
+    Ok(())
+}
+
 fn has_row(conn: &Connection, href: &str) -> Result<bool> {
     let mut stmt = conn.prepare_cached("SELECT 1 FROM tasks WHERE href = ?1")?;
     Ok(stmt.exists([href])?)
 }
 
 /// The href and UID of the tasks in a list that is gone which nobody has seen
-/// there. None of them counts as sent any more.
+/// there.
 fn unseen_in(conn: &Connection, list: &str) -> Result<Vec<(String, String)>> {
-    conn.execute(
-        "UPDATE tasks SET etag = NULL
-         WHERE list = ?1 AND deleted = 0 AND href IN (SELECT href FROM uploads)",
-        [list],
-    )?;
     let mut stmt = conn.prepare_cached(
         "SELECT href, uid FROM tasks
          WHERE list = ?1 AND deleted = 0 AND etag IS NULL ORDER BY rowid",
@@ -1963,14 +2165,12 @@ fn move_unsent(conn: &Connection, tasks: &[(String, String)], list: &str) -> Res
 /// A list's row and everything hanging off it. Returns whether it existed.
 fn remove_list_rows(conn: &Connection, href: &str) -> Result<bool> {
     let in_list = "SELECT href FROM tasks WHERE list = ?1";
-    conn.execute(
-        &format!("DELETE FROM fired WHERE href IN ({in_list})"),
-        [href],
-    )?;
-    conn.execute(
-        &format!("DELETE FROM snoozed WHERE href IN ({in_list})"),
-        [href],
-    )?;
+    for table in ["fired", "snoozed", "uploads", "arrived"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE href IN ({in_list})"),
+            [href],
+        )?;
+    }
     conn.execute("DELETE FROM tasks WHERE list = ?1", [href])?;
     conn.execute("DELETE FROM gh_links WHERE list = ?1", [href])?;
     conn.execute("DELETE FROM meta WHERE key = 'full-sync:' || ?1", [href])?;
@@ -2508,10 +2708,11 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         s.set_meta("full-sync:/cal/work/", "1").unwrap();
         assert_eq!(s.pending().unwrap().len(), 4);
 
-        let (_, changed) = s
-            .apply_lists(&[list("/cal/inbox/", "Inbox", "t1")])
-            .unwrap();
-        assert!(changed);
+        // The phone may have moved the edited one out of the list first.
+        let left = [list("/cal/inbox/", "Inbox", "t1")];
+        s.apply_lists(&left).unwrap();
+        assert_eq!(s.get("/cal/work/a.ics").unwrap().unwrap().task.priority, 1);
+        assert!(s.drop_lists(&left, true, now()).unwrap());
         let pending = s.pending().unwrap();
         assert!(pending.iter().all(|p| p.list == "/cal/inbox/"));
         let titles = pending.iter().map(|p| s.find(&p.uid).unwrap().task.summary);
