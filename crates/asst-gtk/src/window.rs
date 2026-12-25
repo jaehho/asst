@@ -2841,10 +2841,11 @@ impl Component for Window {
                 }
                 Err(e) => {
                     let title = quoted(&sent.spec.text);
-                    let said = if !w.add_card.put_back(*sent) {
-                        format!("{title} was not added: {e}")
-                    } else if self.adding.is_none() {
+                    let shown = w.add_card.put_back(*sent);
+                    let said = if self.adding.is_none() {
                         format!("Not added, but kept in the add card: {e}")
+                    } else if !shown {
+                        format!("{title} was not added, but comes back after this one: {e}")
                     } else {
                         e
                     };
