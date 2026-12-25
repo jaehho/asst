@@ -813,12 +813,13 @@ fn apply_here(
         }
         Op::CloseIssue { .. } | Op::NewIssue { .. } => return Ok(Here::Send),
         Op::CompleteTask { number, .. } => {
-            let done = Change {
-                open: Some(false),
-                ..Change::default()
-            };
-            edit_task(&mut store, &href, &done)?;
+            // Completing a repeating task only moves it to its next date,
+            // still open, and the next pass would open a new issue for it.
+            let now = Utc::now();
+            let done = [Edit::Rrule(None), Edit::Complete(now)];
+            store.edit(&href, &done, now)?;
             *changed = true;
+            store.unsnooze(&href)?;
             store.gh_unpair(repo, *number)?;
         }
         Op::Unpair { number } => {
@@ -2011,6 +2012,38 @@ mod tests {
         let link = rig.link("jaehho/demo");
         assert_eq!(link.error, None, "cleared by the pass that worked");
         assert!(link.synced.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_repeating_task_ends_when_its_issue_is_gone() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.pair_up("jaehho/demo", 7, "Water the plants");
+        rig.take_new_issues("jaehho/demo");
+        let uid = Rig::all_but(&rig.daemon, "jaehho/demo", "").remove(0);
+        let weekly = asst_core::api::Change {
+            due: Some(Some(asst_core::time::When::Date {
+                date: chrono::NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+            })),
+            rrule: Some(Some("FREQ=WEEKLY".into())),
+            ..Default::default()
+        };
+        rig.daemon.edit(&uid, &weekly).unwrap();
+
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.go().await, Round::Done);
+
+        assert!(!rig.daemon.get(&uid).unwrap().task.is_open());
+        assert!(rig.opened("jaehho/demo").is_empty());
+        let list = rig.row("jaehho/demo").list;
+        assert_eq!(rig.daemon.store().list_tasks(&list).unwrap().len(), 1);
+        assert!(
+            rig.daemon
+                .store()
+                .gh_pairs("jaehho/demo")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

@@ -114,8 +114,8 @@ pub enum Op {
     },
     /// The task left the list: close the issue as not planned, unpair.
     CloseIssue { number: u32, uid: String },
-    /// The issue left GitHub (deleted, transferred): complete the task,
-    /// unpair.
+    /// The issue left GitHub (deleted, transferred): complete the task, a
+    /// repeating one for good, and unpair.
     CompleteTask { number: u32, uid: String },
     /// Both sides are done with each other; nothing to change.
     Unpair { number: u32 },
