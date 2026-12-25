@@ -576,7 +576,7 @@ impl AddCard {
             .to_string()
     }
 
-    /// Say what a typed reminder means as of now.
+    /// Say the card's day and the typed reminder as of now.
     pub fn redate(&self) {
         self.refresh();
     }

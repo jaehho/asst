@@ -3078,15 +3078,21 @@ impl Window {
         let typing = (self.editing.is_some() && w.editor.typing())
             || (self.adding.is_some() && w.add_card.holds_draft());
         if typing || dragging() {
+            // The day stays, but is no longer called today.
+            w.add_card.redate();
             self.dirty = true;
             return;
         }
         let was = std::mem::replace(&mut self.today, today);
-        if self.adding == Some(Target::Day(was)) {
-            self.adding = Some(Target::Day(today));
-            w.add_card.set_target(Target::Day(today));
-        }
         let day = day_after_midnight(self.day_day, was, today);
+        if let Some(adding) = &self.adding {
+            let inbox = model::inbox(&self.lists).map(|l| l.href.as_str());
+            let adds = |today, viewed| add_target(&self.nav, inbox, today, viewed);
+            let old = adds(was, self.day_day);
+            let target = target_after_midnight(adding, was, today, &old, adds(today, day));
+            w.add_card.set_target(target.clone());
+            self.adding = Some(target);
+        }
         if day != self.day_day {
             self.day_day = day;
             if self.nav == Nav::Day {
@@ -5401,6 +5407,25 @@ fn day_after_midnight(viewed: NaiveDate, was: NaiveDate, today: NaiveDate) -> Na
     if viewed == was { today } else { viewed }
 }
 
+/// Where an add card with nothing in it adds once today is no longer `was`:
+/// to today if it did, and where its view adds now if it stood at `old`,
+/// where the view added then. A day it was opened for stays.
+fn target_after_midnight(
+    adding: &Target,
+    was: NaiveDate,
+    today: NaiveDate,
+    old: &Target,
+    new: Target,
+) -> Target {
+    if *adding == Target::Day(was) {
+        Target::Day(today)
+    } else if adding == old {
+        new
+    } else {
+        adding.clone()
+    }
+}
+
 /// Where the add card still is for `add-task` to leave it, or none to open it
 /// where the view adds. An empty one whose day has passed starts over: left
 /// open overnight, it would date the next task yesterday.
@@ -5862,6 +5887,33 @@ mod tests {
         assert_eq!(day_after_midnight(dec(26), dec(24), dec(25)), dec(26));
         // West across midnight, today is the day before.
         assert_eq!(day_after_midnight(dec(25), dec(25), dec(24)), dec(24));
+    }
+
+    #[test]
+    fn a_new_day_moves_an_empty_card_with_its_view() {
+        let dec = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let day = |d| Target::Day(dec(d));
+        // (view, day on view before and after, card at, card then), from the
+        // 24th to the 25th
+        for (nav, viewed, at, then) in [
+            (Nav::Tomorrow, (24, 25), day(25), day(26)),
+            (Nav::Today, (24, 25), day(24), day(25)),
+            (Nav::Day, (24, 25), day(24), day(25)),
+            (Nav::Day, (27, 27), day(27), day(27)),
+            // The + of tomorrow's section, and a list's card.
+            (Nav::Scheduled, (24, 25), day(25), day(25)),
+            (
+                Nav::List("/l/".into()),
+                (24, 25),
+                Target::List("/l/".into()),
+                Target::List("/l/".into()),
+            ),
+        ] {
+            let old = add_target(&nav, None, dec(24), dec(viewed.0));
+            let new = add_target(&nav, None, dec(25), dec(viewed.1));
+            let moved = target_after_midnight(&at, dec(24), dec(25), &old, new);
+            assert_eq!(moved, then, "{nav:?} {at:?}");
+        }
     }
 
     #[test]
