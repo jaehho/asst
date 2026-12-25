@@ -278,7 +278,9 @@ impl Component for QuickAdd {
             }
             Cmd::Closed => relm4::main_application().quit(),
             Cmd::Added(sent, result) => {
-                widgets.card.answered(&sent);
+                if result.is_ok() {
+                    widgets.card.taken(&sent);
+                }
                 if let Ok(added) = &result
                     && Prefs::load().remember_list
                 {

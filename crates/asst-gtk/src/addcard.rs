@@ -12,7 +12,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use asst_core::api::{AddSpec, ListView, local_source};
@@ -64,13 +66,37 @@ pub struct Sent {
     pub spec: AddSpec,
     chosen: Chosen,
     target: Target,
-    /// When its text was read, for the day its "tomorrow" is.
+    /// When its text was read, and in which zone (its IANA name), for the day
+    /// its "tomorrow" is.
     read_at: DateTime<Utc>,
+    zone: String,
 }
 
-/// What the card held when the window quit and asstd had not taken.
+impl Sent {
+    fn read_at(&self) -> DateTime<Tz> {
+        let zone = self.zone.parse().unwrap_or_else(|_| pickers::zone());
+        self.read_at.with_timezone(&zone)
+    }
+}
+
+/// What the window's card sent and asstd has not taken, and, once the window
+/// has quit, what was typed in it.
 fn kept_path() -> PathBuf {
     state_dir().join("add-card.json")
+}
+
+/// The file holds his words, so it is for him alone to read.
+fn write_kept(path: &Path, tasks: &[Sent]) -> std::io::Result<()> {
+    std::fs::create_dir_all(state_dir())?;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&serde_json::to_vec(tasks)?)?;
+    std::fs::rename(&tmp, path)
 }
 
 pub struct AddCard {
@@ -595,12 +621,14 @@ impl AddCard {
     /// so with the date and list it had, wherever the card adds to now.
     /// `false` when the card holds something else, which stays.
     pub fn put_back(&self, sent: Sent) -> bool {
+        self.no_longer_out(&sent);
         let empty = !self.holds_draft();
         if empty {
             self.show(sent);
         } else {
             self.waiting.borrow_mut().push_back(sent);
         }
+        self.keep_sent();
         empty
     }
 
@@ -619,8 +647,13 @@ impl AddCard {
         (self.on_add)(sent, leaving);
     }
 
-    /// asstd took `sent`, or refused it.
-    pub fn answered(&self, sent: &Sent) {
+    /// asstd has `sent`.
+    pub fn taken(&self, sent: &Sent) {
+        self.no_longer_out(sent);
+        self.keep_sent();
+    }
+
+    fn no_longer_out(&self, sent: &Sent) {
         let mut unanswered = self.unanswered.borrow_mut();
         unanswered.retain(|s| s.spec.source != sent.spec.source);
     }
@@ -638,41 +671,68 @@ impl AddCard {
         !self.holds_draft() && !self.awaits_answer()
     }
 
-    /// Keep all asstd has not taken for the window's next start. One it took
-    /// without the answer getting here is among it, and is found by its source
-    /// when it is sent again.
+    /// Keep for the window's next start what asstd has not taken, and what is
+    /// typed.
     pub fn keep_on_disk(&self) {
-        let mut left = self.unanswered.borrow().clone();
-        left.extend(self.waiting.borrow().iter().cloned());
-        if self.holds_draft() {
-            left.push(self.typed_task());
-        }
-        if left.is_empty() {
+        self.keep(self.holds_draft().then(|| self.typed_task()));
+    }
+
+    /// Bring the file up to date once asstd has answered or a task that came
+    /// back is dropped, so that a window that ends without quitting loses and
+    /// repeats nothing. One asstd took without the answer getting here is in
+    /// it too, and is found by its source when it is sent again.
+    fn keep_sent(&self) {
+        self.keep(self.returned.borrow().clone());
+    }
+
+    fn keep(&self, in_card: Option<Sent>) {
+        if !self.save_on_leave {
             return;
         }
+        let mut left = self.unanswered.borrow().clone();
+        left.extend(self.waiting.borrow().iter().cloned());
+        left.extend(in_card);
         let path = kept_path();
-        let json = serde_json::to_string(&left).expect("tasks serialize");
-        let tmp = path.with_extension("json.tmp");
-        let written = std::fs::create_dir_all(state_dir())
-            .and_then(|()| std::fs::write(&tmp, json))
-            .and_then(|()| std::fs::rename(&tmp, &path));
-        if let Err(e) = written {
+        let done = if left.is_empty() {
+            std::fs::remove_file(&path).or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            })
+        } else {
+            write_kept(&path, &left)
+        };
+        if let Err(e) = done {
             eprintln!("asst-gtk: {}: {e}", path.display());
         }
     }
 
-    /// Take what `keep_on_disk` left: from the file, so that it comes once.
-    pub fn take_from_disk(&self) {
+    /// Take up what the last window left. What to tell him when that cannot
+    /// be read: it is set aside, since the next task kept would replace it.
+    pub fn take_from_disk(&self) -> Option<String> {
         let path = kept_path();
-        let Ok(json) = std::fs::read_to_string(&path) else {
-            return;
+        let read = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            read => read.map_err(|e| e.to_string()),
         };
-        match serde_json::from_str::<Vec<Sent>>(&json) {
-            Ok(kept) if std::fs::remove_file(&path).is_ok() => {
+        let kept = read
+            .and_then(|json| serde_json::from_str::<Vec<Sent>>(&json).map_err(|e| e.to_string()));
+        match kept {
+            Ok(kept) => {
                 self.waiting.borrow_mut().extend(kept);
+                None
             }
-            Ok(_) => {}
-            Err(e) => eprintln!("asst-gtk: {}: {e}", path.display()),
+            Err(why) => {
+                let bad = path.with_extension("json.bad");
+                eprintln!("asst-gtk: {}: {why}", path.display());
+                let moved = std::fs::rename(&path, &bad);
+                Some(match moved {
+                    Ok(()) => format!(
+                        "Tasks kept from last time could not be read. They are in {}",
+                        bad.display()
+                    ),
+                    Err(e) => format!("Tasks kept from last time could not be read: {why}; {e}"),
+                })
+            }
         }
     }
 
@@ -734,6 +794,7 @@ impl AddCard {
     fn discard(&self) {
         self.clear();
         self.show_waiting();
+        self.keep_sent();
     }
 
     /// With the title and the notes empty, what came back is gone: the next
@@ -743,6 +804,7 @@ impl AddCard {
             *self.chosen.borrow_mut() = Chosen::default();
             self.begun.set(false);
             self.refresh();
+            self.keep_sent();
         }
     }
 
@@ -884,7 +946,8 @@ impl AddCard {
     /// Send the tasks that waited. Text without a title is none, and waits on.
     pub fn send_waiting(&self) {
         for sent in self.waiting.take() {
-            if self.read(&sent.spec.text, sent.read_at).summary.is_empty() {
+            let title = self.read(&sent.spec.text, sent.read_at()).summary;
+            if title.is_empty() {
                 self.waiting.borrow_mut().push_back(sent);
             } else {
                 self.send(sent, true);
@@ -934,17 +997,17 @@ impl AddCard {
 
     /// The moment the text's dates are from: for one that came back, until its
     /// text is changed, when it was first read.
-    fn read_at(&self) -> DateTime<Utc> {
+    fn read_at(&self) -> DateTime<Tz> {
         match &*self.returned.borrow() {
-            Some(sent) if sent.spec.text == self.entry.text().trim() => sent.read_at,
-            _ => Utc::now(),
+            Some(sent) if sent.spec.text == self.entry.text().trim() => sent.read_at(),
+            _ => pickers::now(),
         }
     }
 
     /// What `text` says. A `#word` finds the lists the suggestions offer
     /// by the start of their name, and the others (`pickable`) only by the
     /// whole of it, so what resolves is what the popover shows.
-    fn read(&self, text: &str, at: DateTime<Utc>) -> quickadd::Parsed {
+    fn read(&self, text: &str, at: DateTime<Tz>) -> quickadd::Parsed {
         let offered = self.pickable();
         let lists = self.lists.borrow();
         let names: Vec<String> = lists.iter().map(|l| l.name.clone()).collect();
@@ -953,7 +1016,6 @@ impl AddCard {
             .filter(|l| !offered.iter().any(|o| o.href == l.href))
             .map(|l| l.name.clone())
             .collect();
-        let at = at.with_timezone(&pickers::zone());
         quickadd::parse_scoped(text, at, &names, &whole_only, self.read_dates.get())
     }
 
@@ -1316,11 +1378,13 @@ impl AddCard {
             &spec,
             self.returned.borrow().as_ref().map(|sent| &sent.spec),
         ));
+        let read_at = self.read_at();
         Sent {
             spec,
             chosen,
             target,
-            read_at: self.read_at(),
+            read_at: read_at.to_utc(),
+            zone: read_at.timezone().name().to_string(),
         }
     }
 }

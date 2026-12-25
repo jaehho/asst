@@ -1085,7 +1085,7 @@ impl Component for Window {
             add_card.on_create_list(move |name| tx.emit(Msg::MakeList(name, Then::AddCard)));
         }
         add_card.set_defaults(prefs.default_priority, prefs.read_dates);
-        add_card.take_from_disk();
+        let unread = add_card.take_from_disk();
 
         // View options: sort, show completed, priorities.
         {
@@ -1340,6 +1340,18 @@ impl Component for Window {
             widgets.window.connect_map(move |_| {
                 if let Some(old) = old.take() {
                     tx.emit(Msg::SidebarMigrated(old));
+                }
+            });
+        }
+        if let Some(said) = unread {
+            let toast = adw::Toast::builder()
+                .title(glib::markup_escape_text(&said))
+                .timeout(10)
+                .build();
+            let (toast, toasts) = (Cell::new(Some(toast)), widgets.toasts.clone());
+            widgets.window.connect_map(move |_| {
+                if let Some(toast) = toast.take() {
+                    toasts.add_toast(toast);
                 }
             });
         }
@@ -2546,8 +2558,8 @@ impl Component for Window {
         _root: &adw::ApplicationWindow,
     ) {
         let tx: Tx = sender.input_sender().clone();
-        if let Cmd::Added(_, sent, _) = &cmd {
-            w.add_card.answered(sent);
+        if let Cmd::Added(_, sent, Ok(_)) = &cmd {
+            w.add_card.taken(sent);
         }
         match cmd {
             Cmd::Loaded(generation, result) => {
