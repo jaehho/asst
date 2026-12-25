@@ -666,6 +666,53 @@ mod tests {
         (daemon, href)
     }
 
+    /// #84: one alarm absurdly far off ended the loop, and with it every
+    /// reminder.
+    #[test]
+    fn odd_files_from_the_server_do_not_stop_the_others_from_ringing() {
+        let at = ago(5);
+        let (daemon, href) = with_task(vec![Trigger::Absolute { at }]);
+        let calendar = RemoteList {
+            href: "/cal/events/".into(),
+            name: "Personal".into(),
+            color: None,
+            order: None,
+            sync_token: None,
+            ctag: None,
+            writable: true,
+        };
+        daemon.store().apply_calendars(&[calendar]).unwrap();
+        for seed in 0..200 {
+            let name = format!("odd-{seed}");
+            let mut store = daemon.store();
+            let task = asst_core::odd_files::task(&name, seed);
+            let to = format!("/cal/work/{name}.ics");
+            store
+                .put_server("/cal/work/", &to, "1", &task, Utc::now())
+                .unwrap();
+            let event = asst_core::odd_files::event(&name, seed);
+            let to = format!("/cal/events/{name}.ics");
+            store.put_event("/cal/events/", &to, "1", &event).unwrap();
+        }
+        let now = Utc::now();
+        let (due, _) = collect(&daemon, now);
+        assert!(due.iter().any(|r| r.what.href() == href && r.at == at));
+        let local = now.with_timezone(&daemon.zone());
+        for ring in due {
+            match &ring.what {
+                What::Task(row) => body(&row.task, None, local),
+                What::Event(event) => event_body(event, local),
+            };
+        }
+        // What asstd passes on for the window to draw.
+        for row in daemon.store().list_tasks("/cal/work/").unwrap() {
+            body(&row.task, None, local);
+        }
+        for event in daemon.store().events_on(local.date_naive()).unwrap() {
+            event_body(&event, local);
+        }
+    }
+
     /// One pass of `run` against a notification server that is up or not.
     /// Returns how many reminders were due.
     async fn pass(

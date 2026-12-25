@@ -262,6 +262,11 @@ fn location_alarm(alarm: &Component) -> Option<LocationAlarm> {
             .unwrap_or(100);
         (lat.trim().parse().ok()?, lon.trim().parse().ok()?, radius)
     };
+    // `nan` and `inf` parse too, but JSON, which the store keeps tasks in,
+    // has neither: one such place made every task unreadable.
+    if ![lat, lon].iter().all(|at: &f64| at.is_finite()) {
+        return None;
+    }
     Some(LocationAlarm {
         uid: alarm
             .property("UID")

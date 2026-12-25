@@ -943,9 +943,11 @@ pub fn reorder(tasks: &[TaskView], moved: &str, target: &str, after: bool) -> Ve
         .all(|(i, t)| i == at || t.task.sort_order.is_some());
     if numbered {
         let single = match (prev, next, at == 0, at + 1 == order.len()) {
-            (Some(p), Some(n), _, _) if n - p >= 2 => Some(p + (n - p) / 2),
+            (Some(p), Some(n), _, _) if n.checked_sub(p).is_some_and(|room| room >= 2) => {
+                Some(p + (n - p) / 2)
+            }
             (None, Some(n), true, _) if n > STEP => Some(n - STEP),
-            (Some(p), None, _, true) => Some(p + STEP),
+            (Some(p), None, _, true) => p.checked_add(STEP),
             _ => None,
         };
         if let Some(v) = single {
@@ -2068,20 +2070,7 @@ pub fn typed_reminder_words(r: &Reminder, due: Option<&When>, now: DateTime<Tz>)
 
 /// When a trigger goes off, for ordering and for "already past".
 pub fn trigger_at(trigger: &Trigger, task: &Task, zone: Tz) -> Option<DateTime<Utc>> {
-    match trigger {
-        Trigger::Absolute { at } => Some(*at),
-        Trigger::Relative { offset, .. } => {
-            let base = task.due.as_ref()?;
-            let at = match base {
-                // iOS rings an all-day reminder's relative alarms from 9:00.
-                When::Date { date } => {
-                    resolve(zone, date.and_time(NaiveTime::from_hms_opt(9, 0, 0)?))
-                }
-                other => other.instant(zone),
-            };
-            Some(at + *offset)
-        }
-    }
+    trigger_instant(trigger, task.due.as_ref(), zone)
 }
 
 pub fn priority_name(level: u8) -> &'static str {
@@ -2710,6 +2699,88 @@ mod tests {
         assert_eq!(reminder_label(&absolute, &t, now()), "Tomorrow 5pm");
         t.due = Some(due);
         assert_eq!(reminder_label(&absolute, &t, now()), "At the due time");
+    }
+
+    /// #84: a reminder from the server absurdly far off ended the window.
+    #[test]
+    fn odd_tasks_from_the_server_can_be_drawn() {
+        let zone = now().timezone();
+        let mut open: Vec<TaskView> = (0..300)
+            .map(|seed| {
+                let file = asst_core::odd_files::task(&format!("odd-{seed}"), seed);
+                let ical = asst_core::ical::Ical::parse(&file);
+                let mut t = task(&format!("odd-{seed}"), "/work/", None);
+                t.task = Task::from_ical(&ical).unwrap();
+                t
+            })
+            .collect();
+        // A cache from before such an offset was refused still holds it.
+        open[0].task.due = Some(When::Utc {
+            at: now().with_timezone(&Utc),
+        });
+        open[0].task.alarms = vec![asst_core::task::Alarm {
+            trigger: Trigger::Relative {
+                offset: Duration::days(-100_000_000),
+                from_due: false,
+            },
+            acknowledged: None,
+        }];
+        for t in &open {
+            for alarm in &t.task.alarms {
+                reminder_label(&alarm.trigger, &t.task, now());
+                trigger_at(&alarm.trigger, &t.task, zone);
+            }
+            if let Some(due) = &t.task.due {
+                due_chip(due, now());
+                on_date(Some(due), date(9, 15), zone);
+                at_time(Some(due), NaiveTime::MIN, date(9, 14), zone);
+            }
+            Repeat::parse(
+                t.task.rrule.as_deref().unwrap_or_default(),
+                t.task.due.as_ref(),
+                zone,
+            );
+            place_start(&t.task, &[], date(9, 14), now());
+        }
+        let data = Data {
+            lists: &lists(),
+            open: &open,
+            completed: None,
+            sunday_first: false,
+        };
+        for nav in Nav::filters() {
+            plan(&nav, &data, &ViewOpts::default(), now());
+        }
+        Counts::new(&data, &[], now());
+        day_plan(&open, &[], now(), date(9, 14));
+        tasks_markdown(&open, now());
+        let custom = sorted(open, Sort::Custom, zone);
+        for pair in custom.windows(2) {
+            reorder(&custom, &custom[0].href, &pair[1].href, true);
+        }
+    }
+
+    #[test]
+    fn a_task_moves_between_the_furthest_sort_orders() {
+        let tasks: Vec<TaskView> = [i64::MIN, i64::MAX, i64::MAX]
+            .iter()
+            .zip(["a", "b", "c"])
+            .map(|(n, uid)| {
+                let mut t = task(uid, "/work/", None);
+                t.task.sort_order = Some(*n);
+                t
+            })
+            .collect();
+        let renumbered = [
+            ("/work/a.ics", 1024),
+            ("/work/c.ics", 2048),
+            ("/work/b.ics", 3072),
+        ];
+        let want: Vec<(String, i64)> = (renumbered.iter())
+            .map(|(href, n)| (href.to_string(), *n))
+            .collect();
+        assert_eq!(reorder(&tasks, "/work/c.ics", "/work/a.ics", true), want);
+        assert_eq!(reorder(&tasks, "/work/b.ics", "/work/c.ics", true), want);
     }
 
     #[test]
