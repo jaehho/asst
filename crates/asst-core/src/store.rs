@@ -14,6 +14,7 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api::rescued_source;
 use crate::caldav::RemoteList;
 use crate::event::{Event, EventRing, EventView, Occurrence};
 use crate::github::{Pair, ReplacedNotes, Sent, plain_lines};
@@ -734,7 +735,7 @@ impl Store {
             let tx = self.conn.transaction()?;
             let unseen = unseen_in(&tx, &list.href)?;
             match &inbox {
-                Some(inbox) => move_unsent(&tx, &unseen, inbox)?,
+                Some(inbox) => move_unsent(&tx, &unseen, inbox, now, self.zone)?,
                 None if !unseen.is_empty() => continue,
                 None => {}
             }
@@ -1105,8 +1106,10 @@ impl Store {
         let mut rebased = ical.clone();
         if task::apply(&mut rebased, &edits, now, self.zone).is_err() {
             // The edits no longer make sense on this copy: the server wins.
-            edits.clear();
+            // Only the stamp stays, which may keep the task off a public repo.
+            edits.retain(|e| matches!(e, Edit::Source(_)));
             rebased = ical.clone();
+            task::apply(&mut rebased, &edits, now, self.zone)?;
         }
         let edits = serde_json::to_string(&edits).expect("edits serialize");
         let task = parsed(&rebased)?;
@@ -1479,19 +1482,7 @@ impl Store {
         {
             return Err(StoreError::ReadOnly(l.name));
         }
-        let mut ical = Ical::parse(&ics);
-        task::apply(&mut ical, edits, now, self.zone)?;
-        let task = Task::from_ical(&ical)
-            .ok_or_else(|| StoreError::Corrupt(format!("{href} is not a task")))?;
-        let mut all: Vec<Edit> =
-            serde_json::from_str(&stored).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        all.extend_from_slice(edits);
-        Ok(Edited {
-            list,
-            task,
-            edits: serde_json::to_string(&all).expect("serialize"),
-            ics: ical.to_string(),
-        })
+        edited(list, &ics, &stored, edits, now, self.zone)
     }
 
     /// Complete a task. A repeating one moves on to its next occurrence and,
@@ -1682,11 +1673,15 @@ impl Store {
         }
     }
 
+    /// The task that was filed with this source, also when it was rescued
+    /// since (`api::rescued_source`).
     pub fn by_source(&self, source: &str) -> Result<Option<Row>> {
-        let sql =
-            format!("SELECT {TASK_COLS} FROM tasks WHERE deleted = 0 AND source = ?1 LIMIT 1");
+        let sql = format!(
+            "SELECT {TASK_COLS} FROM tasks WHERE deleted = 0 AND source IN (?1, ?2) LIMIT 1"
+        );
+        let rescued = rescued_source(Some(source));
         self.conn
-            .query_row(&sql, [source], row_from_sql)
+            .query_row(&sql, params![source, rescued], row_from_sql)
             .optional()?
             .map(to_row)
             .transpose()
@@ -2339,8 +2334,16 @@ fn unseen_in(conn: &Connection, list: &str) -> Result<Vec<(String, String)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Put unsent tasks (href and UID) in another list.
-fn move_unsent(conn: &Connection, tasks: &[(String, String)], list: &str) -> Result<()> {
+/// Put unsent tasks (href and UID) in another list, which he did not choose
+/// for them and may have linked to a public repo: their stamps keep them off
+/// it (`api::rescued_source`).
+fn move_unsent(
+    conn: &Connection,
+    tasks: &[(String, String)],
+    list: &str,
+    now: DateTime<Utc>,
+    zone: Tz,
+) -> Result<()> {
     for (href, uid) in tasks {
         let to = free_name(list, uid, |name| has_row(conn, name))?;
         conn.execute(
@@ -2348,6 +2351,16 @@ fn move_unsent(conn: &Connection, tasks: &[(String, String)], list: &str) -> Res
             [href, &to, list],
         )?;
         hand_over_reminders(conn, href, &to)?;
+        let (ics, stored, source): (String, String, Option<String>) = conn.query_row(
+            "SELECT ics, edits, source FROM tasks WHERE href = ?1",
+            [&to],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if let Some(stamp) = rescued_source(source.as_deref()) {
+            let stamp = [Edit::Source(Some(stamp))];
+            let held = edited(list.to_string(), &ics, &stored, &stamp, now, zone)?;
+            write_edited(conn, &to, &held, zone)?;
+        }
         log::warn!("the list of {href} was deleted elsewhere before it was there: now {to}");
     }
     Ok(())
@@ -2461,6 +2474,29 @@ struct Edited {
     task: Task,
     edits: String,
     ics: String,
+}
+
+/// What `edits` make of a row with this list, object and unsent edits.
+fn edited(
+    list: String,
+    ics: &str,
+    stored: &str,
+    edits: &[Edit],
+    now: DateTime<Utc>,
+    zone: Tz,
+) -> Result<Edited> {
+    let mut ical = Ical::parse(ics);
+    task::apply(&mut ical, edits, now, zone)?;
+    let task = Task::from_ical(&ical).ok_or_else(|| StoreError::Corrupt("not a task".into()))?;
+    let mut all: Vec<Edit> =
+        serde_json::from_str(stored).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+    all.extend_from_slice(edits);
+    Ok(Edited {
+        list,
+        task,
+        edits: serde_json::to_string(&all).expect("serialize"),
+        ics: ical.to_string(),
+    })
 }
 
 fn write_edited(conn: &Connection, href: &str, e: &Edited, zone: Tz) -> Result<()> {

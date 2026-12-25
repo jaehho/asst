@@ -1129,6 +1129,7 @@ fn edit_task(store: &mut Store, href: &str, change: &Change) -> Result<()> {
 mod tests {
     use super::*;
     use crate::daemon::Event;
+    use asst_core::api::AddSpec;
     use asst_core::caldav::{RemoteError, RemoteList};
     use asst_core::config::Config;
     use asst_core::github::FollowRename;
@@ -1976,6 +1977,76 @@ mod tests {
         rig.daemon.publish(&copy.task.uid).unwrap();
         assert_eq!(rig.go().await, Round::Done);
         assert_eq!(rig.opened("jaehho/demo").len(), 3);
+    }
+
+    /// #82. The inbox can be the list of a public repo: the one the config
+    /// names, or, with no list called Inbox, the first there is.
+    #[tokio::test]
+    async fn a_task_from_a_private_list_that_was_deleted_is_kept_off_a_public_repo() {
+        for named in [true, false] {
+            for source in [None, Some("asst:abc123")] {
+                let config = Config {
+                    inbox: named.then(|| "demo".into()),
+                    ..Config::default()
+                };
+                let mut rig = Rig::configured(&["jaehho/demo"], config).await;
+                rig.publish(9, "jaehho/demo", false);
+                rig.take_new_issues("jaehho/demo");
+                assert_eq!(rig.go().await, Round::Done);
+                let list = |href: &str, name: &str| RemoteList {
+                    href: href.into(),
+                    name: name.into(),
+                    color: None,
+                    order: None,
+                    sync_token: Some("t1".into()),
+                    ctag: None,
+                    writable: true,
+                };
+                let demo = list(&rig.row("jaehho/demo").list, "demo");
+                let private = list("/cal/health/", "Health");
+                let spec = AddSpec {
+                    text: "A private matter".into(),
+                    list: Some("Health".into()),
+                    source: source.map(str::to_string),
+                    ..AddSpec::default()
+                };
+                {
+                    let mut s = rig.daemon.store();
+                    s.apply_lists(&[demo.clone(), private]).unwrap();
+                    if source.is_none() {
+                        // Typed on the phone, so with no source.
+                        let edits = [Edit::Summary(spec.text.clone())];
+                        s.create("Health", &edits, rig.now).unwrap();
+                    }
+                }
+                if source.is_some() {
+                    assert!(!rig.daemon.add(&spec).unwrap().existed);
+                }
+                let left = std::slice::from_ref(&demo);
+                rig.daemon.store().apply_lists(left).unwrap();
+                rig.later(5);
+                assert_eq!(rig.go().await, Round::Done);
+                assert!(rig.opened("jaehho/demo").is_empty(), "{named} {source:?}");
+
+                let rows = rig.daemon.store().list_tasks(&demo.href).unwrap();
+                let [row] = rows.as_slice() else {
+                    panic!("one task, not {rows:?}");
+                };
+                let seen = rig.daemon.get(&row.task.uid).unwrap();
+                assert_eq!(seen.kept_off.as_deref(), Some("jaehho/demo"));
+                if source.is_some() {
+                    // The window had no answer and sends it once more.
+                    let again = rig.daemon.add(&spec).unwrap();
+                    assert!(again.existed);
+                    assert_eq!(again.task.task.uid, row.task.uid);
+                }
+
+                rig.daemon.publish(&row.task.uid).unwrap();
+                rig.later(5);
+                assert_eq!(rig.go().await, Round::Done);
+                assert_eq!(rig.opened("jaehho/demo"), ["A private matter"]);
+            }
+        }
     }
 
     #[tokio::test]

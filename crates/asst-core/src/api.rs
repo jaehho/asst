@@ -364,6 +364,18 @@ pub fn copy_source(original: Option<&str>) -> Option<String> {
         .then(|| format!("copy:{}", uuid::Uuid::new_v4().simple()))
 }
 
+/// The stamp for a task that asst itself put in the inbox when the phone had
+/// deleted the list it was on its way to. He did not choose the inbox for it,
+/// so it is kept off a public repo like a task that another app filed there.
+/// The source it had is still in it, for a client that sends the task once
+/// more (`Store::by_source`). None for a task that is kept off as it is.
+pub fn rescued_source(original: Option<&str>) -> Option<String> {
+    crate::github::publishable(false, original).then(|| {
+        let id = original.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), Into::into);
+        format!("rescued:{id}")
+    })
+}
+
 /// A new task. With `parse`, `text` is quick-add syntax; fields given
 /// explicitly win over what it says.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -790,5 +802,10 @@ mod tests {
         assert!(copy_source(Some(&copy)).is_some(), "a copy of the copy");
         assert_eq!(copy_source(Some("asst:abc123")), None);
         assert_eq!(copy_source(None), None);
+        let rescued = rescued_source(Some("asst:abc123")).unwrap();
+        assert_eq!(rescued, "rescued:asst:abc123");
+        assert_eq!(rescued_source(Some(&rescued)), None, "a second time");
+        assert_eq!(rescued_source(Some("mail:1")), None);
+        assert_ne!(rescued_source(None), rescued_source(None));
     }
 }

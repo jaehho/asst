@@ -1580,6 +1580,35 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         }
     }
 
+    /// The stamp that keeps such a task off a public repo is an edit, and
+    /// stays when the other edits give way to what the phone wrote.
+    #[tokio::test]
+    async fn a_task_that_was_put_in_the_inbox_keeps_its_stamp() {
+        let (store, server) = two_lists().await;
+        let repeats = |rule: &str| {
+            let due = "DUE;VALUE=DATE:20260914\r\n";
+            phone_task("A", "Repeats").replace(due, &format!("{due}RRULE:FREQ={rule}\r\n"))
+        };
+        server.put_external(A, &repeats("DAILY"));
+        settle(&store, &server).await;
+        {
+            let mut s = store.lock().unwrap();
+            s.edit(A, &[Edit::Complete(Utc::now())], Utc::now())
+                .unwrap();
+            s.move_to(A, "Work").unwrap();
+        }
+        *server.refuse_deletes.lock().unwrap() = Some(503);
+        server.trash_list(WORK);
+        sync(&store, &server).await.unwrap();
+        *server.refuse_deletes.lock().unwrap() = None;
+        server.put_external(A, &repeats("NONSENSE"));
+        settle(&store, &server).await;
+        let task = only_a(&store, &server).1;
+        assert_eq!(task.rrule.as_deref(), Some("FREQ=NONSENSE"));
+        assert_eq!(task.status, Status::NeedsAction);
+        assert!(task.source.unwrap().starts_with("rescued:"));
+    }
+
     #[tokio::test]
     async fn a_task_that_was_in_a_list_the_phone_deleted_is_gone() {
         let (store, server) = two_lists().await;
