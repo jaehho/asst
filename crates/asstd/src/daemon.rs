@@ -965,10 +965,17 @@ impl Daemon {
     }
 
     pub fn duplicate(&self, id: &str) -> Result<TaskView> {
+        let now = Utc::now();
         let mut store = self.store();
-        let row = store.find(id)?;
-        let row = store.duplicate(&row.href, Utc::now())?;
-        let view = self.view(&store, row)?;
+        let original = store.find(id)?;
+        let mut copy = store.duplicate(&original.href, now)?;
+        // The copy has the original's notes. Without a stamp it would count
+        // as typed on the phone, and a pass would publish them.
+        if !github::publishable(false, original.task.source.as_deref()) {
+            let stamp = Edit::Source(Some(asst_core::api::copy_source()));
+            copy = store.edit(&copy.href, &[stamp], now)?;
+        }
+        let view = self.view(&store, copy)?;
         drop(store);
         self.changed_locally();
         Ok(view)

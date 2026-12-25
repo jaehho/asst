@@ -1663,6 +1663,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_copy_of_a_task_kept_off_is_kept_off_too() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.take_new_issues("jaehho/demo");
+        rig.file("jaehho/demo", "Send the draft", Some(MEETING));
+        rig.file("jaehho/demo", "Fix the plot", Some("asst:abc123"));
+        let uid = |source: &str| {
+            let row = rig.daemon.store().by_source(source).unwrap();
+            row.unwrap().task.uid
+        };
+        let (held, typed) = (uid(MEETING), uid("asst:abc123"));
+
+        let copy = rig.daemon.duplicate(&held).unwrap();
+        let again = rig.daemon.duplicate(&copy.task.uid).unwrap();
+        rig.daemon.duplicate(&typed).unwrap();
+        assert_eq!(rig.go().await, Round::Done);
+
+        assert_eq!(
+            rig.opened("jaehho/demo"),
+            ["Fix the plot", "Fix the plot"],
+            "a copy of what was typed is typed"
+        );
+        for id in [&copy.task.uid, &again.task.uid] {
+            let seen = rig.daemon.get(id).unwrap();
+            assert_eq!(seen.kept_off.as_deref(), Some("jaehho/demo"));
+        }
+        let original = rig.daemon.store().by_source(MEETING).unwrap();
+        assert_eq!(
+            original.unwrap().task.uid,
+            held,
+            "its own stamp finds the original"
+        );
+
+        // The way out is the same as the original's
+        rig.daemon.publish(&copy.task.uid).unwrap();
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(rig.opened("jaehho/demo").len(), 3);
+    }
+
+    #[tokio::test]
     async fn the_second_round_asks_by_id_with_the_etag_and_writes_nothing() {
         let mut rig = Rig::new(&["jaehho/a", "jaehho/b", "jaehho/c"]).await;
         for (i, repo) in ["jaehho/a", "jaehho/b", "jaehho/c"].iter().enumerate() {

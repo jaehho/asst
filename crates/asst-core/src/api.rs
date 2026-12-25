@@ -321,6 +321,13 @@ pub fn local_source() -> String {
     format!("asst:{}", uuid::Uuid::new_v4().simple())
 }
 
+/// Stamp for a copy of a task another app filed: a kind of its own, so that
+/// the copy is kept off a public repo as the original is
+/// (`github::publishable`), and `by_source` still finds the original.
+pub fn copy_source() -> String {
+    format!("copy:{}", uuid::Uuid::new_v4().simple())
+}
+
 /// A new task. With `parse`, `text` is quick-add syntax; fields given
 /// explicitly win over what it says.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -733,5 +740,7 @@ mod tests {
     fn local_sources_are_unique_stamps() {
         assert_ne!(local_source(), local_source());
         assert!(local_source().starts_with("asst:"));
+        assert_ne!(copy_source(), copy_source());
+        assert_eq!(origin_of(Some(&copy_source()), false), "other");
     }
 }
