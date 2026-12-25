@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ksni::menu::StandardItem;
-use ksni::{MenuItem, ToolTip, TrayMethods};
+use ksni::{MenuItem, Status, ToolTip, TrayMethods};
 use relm4::gtk::glib;
 
 use crate::window::{Msg, Tx};
@@ -39,16 +39,30 @@ Type=Scalable
 Context=Status
 ";
 
-/// What the icon says: a dot for overdue tasks, and counts in the tooltip.
+/// What the icon says: a dot for overdue tasks, and counts in the tooltip. With
+/// asstd gone neither is known, and it asks for attention instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct State {
     pub overdue: usize,
     /// Due today, not counting the overdue ones.
     pub today: usize,
+    /// Why asstd cannot be reached.
+    pub error: Option<String>,
 }
 
 impl State {
+    /// The tooltip's title, which some trays show alone.
+    fn title(&self) -> &'static str {
+        match self.error {
+            Some(_) => "asst can't reach asstd",
+            None => "asst",
+        }
+    }
+
     fn summary(&self) -> String {
+        if let Some(e) = &self.error {
+            return e.clone();
+        }
         let today = match self.today {
             1 => "1 task due today".to_string(),
             n => format!("{n} tasks due today"),
@@ -78,8 +92,21 @@ impl ksni::Tray for Item {
         "asst".into()
     }
 
+    fn status(&self) -> Status {
+        match self.state.error {
+            Some(_) => Status::NeedsAttention,
+            None => Status::Active,
+        }
+    }
+
     fn icon_name(&self) -> String {
         ICONS[usize::from(self.state.overdue > 0)].0.into()
+    }
+
+    /// The plain icon, which the tray marks in its own way. Quickshell draws
+    /// nothing for an item that names none.
+    fn attention_icon_name(&self) -> String {
+        ICONS[0].0.into()
     }
 
     fn icon_theme_path(&self) -> String {
@@ -88,8 +115,8 @@ impl ksni::Tray for Item {
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            title: "asst".into(),
-            description: self.state.summary(),
+            title: self.state.title().into(),
+            description: glib::markup_escape_text(&self.state.summary()).into(),
             ..ToolTip::default()
         }
     }
@@ -256,10 +283,27 @@ mod tests {
 
     #[test]
     fn tooltip_counts_overdue_apart_from_today() {
-        let say = |overdue, today| State { overdue, today }.summary();
+        let state = |overdue, today| State {
+            overdue,
+            today,
+            error: None,
+        };
+        let say = |overdue, today| state(overdue, today).summary();
         assert_eq!(say(0, 0), "Nothing due today");
         assert_eq!(say(0, 1), "1 task due today");
         assert_eq!(say(2, 0), "2 overdue");
         assert_eq!(say(2, 3), "2 overdue · 3 due today");
+    }
+
+    /// With asstd gone the counts are old, and no reminder rings (#93).
+    #[test]
+    fn without_asstd_the_tooltip_says_so_and_counts_nothing() {
+        let gone = State {
+            overdue: 1,
+            error: Some("asstd is not running".into()),
+            ..State::default()
+        };
+        assert_eq!(gone.title(), "asst can't reach asstd");
+        assert_eq!(gone.summary(), "asstd is not running");
     }
 }

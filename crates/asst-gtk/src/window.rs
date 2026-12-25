@@ -4094,6 +4094,7 @@ impl Window {
             tray.set(tray::State {
                 overdue: counts.overdue,
                 today: counts.today - counts.overdue,
+                error: self.error.clone(),
             });
         }
         let split = self.prefs.split_lists(&self.lists, &self.nav);

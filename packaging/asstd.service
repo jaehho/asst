@@ -13,7 +13,9 @@ BusName=dev.jaeho.Asst.Daemon
 ExecStart=/usr/bin/asstd
 # Creates and owns ~/.local/state/asst (the task cache).
 StateDirectory=asst
-Restart=on-failure
+# Also after a clean end that nobody asked systemd for, such as a plain kill:
+# nothing rings while asstd is down. `systemctl --user stop` still stops it.
+Restart=always
 RestartSec=5
 # A fault that comes back at every start is tried less and less often, down to
 # once a minute: each start still rings what is due before it fails.
