@@ -24,11 +24,11 @@ use std::process::ExitCode;
 
 use anyhow::{Context, anyhow, bail};
 use asst_core::api::{
-    AddSpec, Added, AsstProxy, Change, LinkView, ListChange, ListSpec, ListView, Settings,
-    SettingsChange, StatusView, SyncState, TaskView,
+    AddSpec, Added, AsstProxy, Change, LinkView, ListChange, ListSpec, ListView, RestoredNotes,
+    Settings, SettingsChange, StatusView, SyncState, TaskView,
 };
 use asst_core::fmt;
-use asst_core::github::FollowRename;
+use asst_core::github::{FollowRename, ReplacedNotes};
 use asst_core::store::{GH_LOG_KEEP, LogRow, Query, Store, View};
 use asst_core::sync::Report;
 use asst_core::task::priority_level;
@@ -122,7 +122,7 @@ enum Cmd {
     Publish { id: String },
     /// What the ties to GitHub repos need: lists to rename, retired repos,
     /// old labels. Reads and proposes; changes nothing. `asst projects log`
-    /// is what asstd did by itself
+    /// is what asstd did by itself, `asst projects restore` undoes one kind
     Projects {
         #[command(subcommand)]
         action: Option<ProjectsCmd>,
@@ -255,6 +255,12 @@ enum ProjectsCmd {
         /// else. The row's undo command has its number
         #[arg(long, value_name = "ROW", conflicts_with_all = ["limit", "repo"])]
         notes: Option<i64>,
+    },
+    /// Put back the notes a row of the log says were replaced. The ones the
+    /// task has now go to the log, so this can be undone the same way
+    Restore {
+        #[arg(value_name = "ROW")]
+        row: i64,
     },
 }
 
@@ -774,10 +780,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if let Some(id) = notes {
                 let rows: Vec<LogRow> = serde_json::from_str(&raw)?;
                 let row = rows.iter().find(|r| r.id == id);
-                let Some((_, notes)) = row.and_then(out::replaced_notes) else {
-                    bail!("the log has no replaced notes in a row {id}");
+                let Some(old) = row.and_then(ReplacedNotes::of) else {
+                    bail!("the log has no replaced notes in row {id}");
                 };
-                println!("{notes}");
+                println!("{}", old.notes);
                 return Ok(());
             }
             if json {
@@ -786,6 +792,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let rows: Vec<LogRow> = serde_json::from_str(&raw)?;
             let asked = repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
             println!("{}", out::log_text(&style, &rows, zone, asked));
+        }
+        Cmd::Projects {
+            action: Some(ProjectsCmd::Restore { row }),
+        } => {
+            let raw = match proxy.restore_notes(row).await {
+                Ok(raw) => raw,
+                Err(e) if projects::is_unknown_method(&e) => bail!(projects::NO_RESTORE),
+                Err(e) => return Err(e.into()),
+            };
+            if json {
+                return show_json(&raw);
+            }
+            let done: RestoredNotes = serde_json::from_str(&raw)?;
+            println!("{}", out::restored_text(&style, &done));
         }
         Cmd::Open { id } => {
             let t: TaskView = serde_json::from_str(&proxy.get(&id).await?)?;

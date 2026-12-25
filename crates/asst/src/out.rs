@@ -2,15 +2,15 @@
 
 use std::io::IsTerminal;
 
-use asst_core::api::{LinkView, TaskView};
+use asst_core::api::{LinkView, RestoredNotes, TaskView};
 use asst_core::fmt;
-use asst_core::github::{FollowRename, short};
+use asst_core::github::{FollowRename, ReplacedNotes, short};
 use asst_core::store::LogRow;
 use asst_core::task::priority_level;
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
 
-use crate::projects::{Pending, ProjectLink, Report, quoted};
+use crate::projects::{Pending, ProjectLink, Report};
 
 /// Write to stdout for the `println!` and `print!` in main.rs. The reader
 /// of a pipe that has gone (`asst today | head`) ends the program, as
@@ -360,21 +360,11 @@ fn pending_line(l: &ProjectLink, p: &Pending, r: &Report, zone: Tz) -> String {
     }
 }
 
-/// The task and its notes from before, of a `notes-replaced` row.
-pub fn replaced_notes(row: &LogRow) -> Option<(String, String)> {
-    if row.kind != "notes-replaced" {
-        return None;
-    }
-    let data: serde_json::Value = serde_json::from_str(row.data.as_deref()?).ok()?;
-    let word = |key: &str| data.get(key)?.as_str().map(str::to_string);
-    Some((word("uid")?, word("notes")?))
-}
-
 /// How much of a row's replaced notes the log shows.
 const NOTES_LINES: usize = 5;
 const NOTES_WIDTH: usize = 200;
 
-fn notes_block(s: &Style, id: i64, uid: &str, notes: &str) -> String {
+fn notes_block(s: &Style, id: i64, notes: &str) -> String {
     let mut out: Vec<String> = notes
         .lines()
         .take(NOTES_LINES)
@@ -388,15 +378,25 @@ fn notes_block(s: &Style, id: i64, uid: &str, notes: &str) -> String {
         1 => out.push(s.dim("… 1 more line")),
         n => out.push(s.dim(&format!("… {n} more lines"))),
     }
-    out.push(s.dim(&format!(
-        "Undo: asst edit {} --note=\"$(asst projects log --notes {id})\"",
-        quoted(uid)
-    )));
+    out.push(s.dim(&format!("Undo: asst projects restore {id}")));
     let indented: Vec<String> = out
         .iter()
         .map(|line| format!("    {line}").trim_end().to_string())
         .collect();
     indented.join("\n")
+}
+
+/// `asst projects restore`: what it did, and how to take it back.
+pub fn restored_text(s: &Style, done: &RestoredNotes) -> String {
+    let title = &done.task.task.summary;
+    if !done.changed {
+        return format!("{} {title} has those notes", s.dim("Already:"));
+    }
+    let had = match done.kept {
+        Some(row) => format!("the ones it had are kept (undo: asst projects restore {row})"),
+        None => "it had none".into(),
+    };
+    format!("{} the notes of {title}; {had}", s.dim("Put back:"))
 }
 
 /// `asst projects log`: newest first, one row per line. What a row did, and
@@ -426,8 +426,8 @@ pub fn log_text(s: &Style, rows: &[LogRow], zone: Tz, repo: Option<&str>) -> Str
                 .unwrap_or_else(|| "?".into());
             let by = by_w.map_or(String::new(), |w| s.dim(&format!("{:<w$}  ", r.by)));
             let row = format!("{}  {:<kind_w$}  {by}{}", s.dim(&when), r.kind, r.text);
-            match replaced_notes(r) {
-                Some((uid, notes)) => format!("{row}\n{}", notes_block(s, r.id, &uid, &notes)),
+            match ReplacedNotes::of(r) {
+                Some(old) => format!("{row}\n{}", notes_block(s, r.id, &old.notes)),
                 None => row,
             }
         })
@@ -1031,10 +1031,12 @@ Labels
     }
 
     #[test]
-    fn replaced_notes_are_shown_under_their_row_and_whole_on_request() {
+    fn replaced_notes_are_shown_under_their_row_with_their_undo() {
         let row = |notes: &str| LogRow {
             id: 12,
-            data: Some(serde_json::json!({ "uid": "A-1", "notes": notes }).to_string()),
+            data: Some(
+                serde_json::json!({ "number": 1, "uid": "A-1", "notes": notes }).to_string(),
+            ),
             ..log_row(
                 at(10, 18),
                 "notes-replaced",
@@ -1048,10 +1050,10 @@ Labels
     Mine.
 
     More.
-    Undo: asst edit "A-1" --note="$(asst projects log --notes 12)"
+    Undo: asst projects restore 12
 2026-10-18 12:00  notes-replaced  replaced the notes of "One"
     x
-    Undo: asst edit "A-1" --note="$(asst projects log --notes 12)""#
+    Undo: asst projects restore 12"#
         );
 
         let long = format!("{}\n2\n3\n4\n5\n6\n7", "한".repeat(201));
@@ -1060,15 +1062,30 @@ Labels
         assert_eq!(lines[1], format!("    {}…", "한".repeat(200)));
         assert_eq!(lines[5..7], ["    5", "    … 2 more lines"]);
         assert_eq!(lines.len(), 8);
+    }
+
+    #[test]
+    fn putting_notes_back_says_what_became_of_the_others() {
+        let task: TaskView = serde_json::from_value(serde_json::json!({
+            "id": "a1", "href": "/x/a1.ics", "list": "/x/", "list_name": "X",
+            "pending": false, "origin": "asst", "uid": "a1", "summary": "One",
+            "status": "needs-action", "priority": 0, "alarms": [], "location_alarms": [],
+        }))
+        .unwrap();
+        let said = |changed: bool, kept: Option<i64>| {
+            let done = RestoredNotes {
+                task: task.clone(),
+                changed,
+                kept,
+            };
+            restored_text(&plain(), &done)
+        };
         assert_eq!(
-            replaced_notes(&row(&long)),
-            Some(("A-1".to_string(), long)),
-            "the whole of it"
+            said(true, Some(13)),
+            "Put back: the notes of One; the ones it had are kept (undo: asst projects restore 13)"
         );
-        assert_eq!(
-            replaced_notes(&log_row(at(10, 18), "list-kept", "auto", "x")),
-            None
-        );
+        assert_eq!(said(true, None), "Put back: the notes of One; it had none");
+        assert_eq!(said(false, None), "Already: One has those notes");
     }
 
     #[test]

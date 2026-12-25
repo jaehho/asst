@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use asst_core::api::{
     AddSpec, Added, Change, LinkState, LinkView, ListChange, ListSpec, ListView, PendingRename,
-    Settings, SettingsChange, StatusView, SyncState, TaskView, copy_source, short_ids,
+    RestoredNotes, Settings, SettingsChange, StatusView, SyncState, TaskView, copy_source,
+    short_ids,
 };
 use asst_core::caldav::{self, Account, CalDav, RemoteError, RemoteList};
 use asst_core::config::{self, AccountConfig, Config};
-use asst_core::github;
+use asst_core::github::{self, ReplacedNotes};
 use asst_core::quickadd;
 use asst_core::store::{GH_LOG_KEEP, GhLinkRow, LogRow, Query, Row, Store, StoreError};
 use asst_core::sync::{self, Report, SyncError};
@@ -1060,6 +1061,72 @@ impl Daemon {
             .filter(|r| repo.is_empty() || r.repo.eq_ignore_ascii_case(repo))
             .take(limit as usize)
             .collect())
+    }
+
+    /// Give a task back the notes that a `notes-replaced` row of the log
+    /// keeps. The ones it has now go to the log first, so this is undone the
+    /// same way; the next pass gives the issue what the task then says.
+    pub fn restore_notes(&self, id: i64) -> Result<RestoredNotes> {
+        let mut store = self.store();
+        let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
+        let rows = store.gh_log_recent(None, kept)?;
+        let found = rows
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| Some((r, ReplacedNotes::of(r)?)));
+        let Some((logged, old)) = found else {
+            return Err(Error::Invalid(format!(
+                "the log has no replaced notes in row {id}"
+            )));
+        };
+        let row = match store.find(&old.uid) {
+            Ok(row) if row.task.uid == old.uid => row,
+            Ok(_) | Err(StoreError::NotFound(_) | StoreError::Ambiguous(..)) => {
+                return Err(Error::Invalid(format!(
+                    "the task those notes were in is gone; `asst projects log --notes {id}` \
+                     prints them"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let now = row.task.description.clone().unwrap_or_default();
+        if now == old.notes {
+            return Ok(RestoredNotes {
+                task: self.view(&store, row)?,
+                changed: false,
+                kept: None,
+            });
+        }
+        let kept = if now.trim().is_empty() {
+            None
+        } else {
+            let text = format!(
+                "replaced the notes of {:?} with those kept in row {id}",
+                row.task.summary
+            );
+            let lost = ReplacedNotes {
+                notes: now,
+                ..old.clone()
+            };
+            Some(crate::github::keep_notes(
+                &store,
+                &logged.repo,
+                &row.list,
+                &lost,
+                &text,
+                "cli",
+            )?)
+        };
+        let edit = Edit::Description(Some(old.notes));
+        let row = store.edit(&row.href, &[edit], Utc::now())?;
+        let task = self.view(&store, row)?;
+        drop(store);
+        self.changed_locally();
+        Ok(RestoredNotes {
+            task,
+            changed: true,
+            kept,
+        })
     }
 
     /// A GitHub pass over `repo` ended: it worked, or this is why not. The

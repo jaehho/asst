@@ -179,6 +179,10 @@ impl Service {
         json(&self.daemon.link_log(repo, limit).map_err(failed)?)
     }
 
+    async fn restore_notes(&self, row: i64) -> fdo::Result<String> {
+        json(&self.daemon.restore_notes(row).map_err(failed)?)
+    }
+
     async fn settings(&self) -> fdo::Result<String> {
         json(&self.daemon.settings())
     }

@@ -82,6 +82,11 @@ pub trait Asst {
     /// (the log keeps 500) → `[store::LogRow]`, newest first: what asstd
     /// changed or decided about a link by itself, and why.
     fn link_log(&self, repo: &str, limit: u32) -> zbus::Result<String>;
+    /// The id of a `notes-replaced` row of that log → `RestoredNotes`: its
+    /// task gets the notes the row keeps, and the ones it had are kept in a
+    /// row of their own. An error, and nothing changed, when the row or the
+    /// task is not there.
+    fn restore_notes(&self, row: i64) -> zbus::Result<String>;
     /// → `Settings`
     fn settings(&self) -> zbus::Result<String>;
     /// `SettingsChange` → `Settings`, saved to `config.toml`.
@@ -187,6 +192,16 @@ pub struct PendingRename {
     pub from: String,
     /// When asstd saw the rename.
     pub since: DateTime<Utc>,
+}
+
+/// What putting notes back from the log did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoredNotes {
+    pub task: TaskView,
+    /// False when the task had these very notes already.
+    pub changed: bool,
+    /// The log row that keeps the notes the task had until now, if any.
+    pub kept: Option<i64>,
 }
 
 /// A GitHub repo whose issues are synced with a list.

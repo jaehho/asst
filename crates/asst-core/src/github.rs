@@ -15,6 +15,7 @@ use http::{Method, Request, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::caldav::{self, RemoteError};
+use crate::store::LogRow;
 use crate::task::{priority_from_level, priority_level};
 
 /// An issue or a task as the sync sees it: `id` is the issue's number or the
@@ -96,6 +97,26 @@ impl Change {
             && self.body.is_none()
             && self.priority.is_none()
             && self.labels.is_none()
+    }
+}
+
+/// What a `notes-replaced` row of the log keeps (its `data`): the notes a
+/// task had, whole, before others took their place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacedNotes {
+    /// The issue the task was paired with.
+    pub number: u32,
+    pub uid: String,
+    pub notes: String,
+}
+
+impl ReplacedNotes {
+    pub const KIND: &str = "notes-replaced";
+
+    /// `None` for a row of any other kind.
+    pub fn of(row: &LogRow) -> Option<ReplacedNotes> {
+        let data = row.data.as_deref().filter(|_| row.kind == Self::KIND)?;
+        serde_json::from_str(data).ok()
     }
 }
 

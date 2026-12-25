@@ -14,7 +14,8 @@ use std::time::Duration;
 use asst_core::api::LinkState;
 use asst_core::caldav::RemoteError;
 use asst_core::github::{
-    self, Change, GitHub, Issue, Observed, Op, Pair, Ref, RepoInfo, Target, Verdict, limits,
+    self, Change, GitHub, Issue, Observed, Op, Pair, Ref, ReplacedNotes, RepoInfo, Target, Verdict,
+    limits,
 };
 use asst_core::store::{GH_LOG_KEEP, GhLinkRow, NewLog, Store};
 use asst_core::task::{Edit, Task};
@@ -770,35 +771,38 @@ fn if_linked<'a>(
     Ok(linked.then_some(store))
 }
 
-/// Write down the notes a merge is about to replace. A merge that failed
-/// after this is planned again on every pass, and its notes are in the log.
-fn log_replaced(store: &Store, repo: &str, list: &str, to: &Pair, notes: &str) -> Result<()> {
-    const KIND: &str = "notes-replaced";
-    let data = serde_json::json!({ "number": to.number, "uid": to.uid, "notes": notes });
-    let data = data.to_string();
+/// Write down the notes a task is about to lose; the id of their row. A
+/// merge that failed after this is planned again on every pass: its notes are
+/// in the task's newest row by then, and are not written again.
+pub fn keep_notes(
+    store: &Store,
+    repo: &str,
+    list: &str,
+    lost: &ReplacedNotes,
+    text: &str,
+    by: &str,
+) -> Result<i64> {
     let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
-    let rows = store.gh_log_recent(Some(repo), kept)?;
-    if rows
-        .iter()
-        .any(|r| r.kind == KIND && r.data.as_deref() == Some(&data))
+    let newest = store.gh_log_recent(None, kept)?.into_iter().find_map(|r| {
+        ReplacedNotes::of(&r)
+            .filter(|n| n.uid == lost.uid)
+            .map(|n| (r.id, n))
+    });
+    if let Some((id, notes)) = newest
+        && notes == *lost
     {
-        return Ok(());
+        return Ok(id);
     }
-    let text = format!(
-        "replaced the notes of {:?} with those of issue {repo}#{}, which win when each side has \
-         its own",
-        to.title, to.number
-    );
-    store.gh_log_add(&NewLog {
+    let id = store.gh_log_add(&NewLog {
         at: Utc::now(),
         repo,
         list: Some(list),
-        kind: KIND,
-        text: &text,
-        data: Some(&data),
-        by: AUTO,
+        kind: ReplacedNotes::KIND,
+        text,
+        data: Some(&serde_json::to_string(lost).expect("plain data")),
+        by,
     })?;
-    Ok(())
+    Ok(id)
 }
 
 /// How far an op got on this side.
@@ -839,7 +843,19 @@ fn apply_here(
     match op {
         Op::Merge(m) => {
             if let Some(notes) = &m.replaced {
-                log_replaced(&store, repo, list, &m.agreed, notes)?;
+                let Pair {
+                    number, uid, title, ..
+                } = &m.agreed;
+                let lost = ReplacedNotes {
+                    number: *number,
+                    uid: uid.clone(),
+                    notes: notes.clone(),
+                };
+                let text = format!(
+                    "replaced the notes of {title:?} with those of issue {repo}#{number}, which \
+                     win when each side has its own"
+                );
+                keep_notes(&store, repo, list, &lost, &text, AUTO)?;
             }
             if !m.task.is_empty() {
                 edit_task(&mut store, &href, &m.task)?;
@@ -2348,6 +2364,87 @@ mod tests {
         assert_eq!(uids.map(|uid| notes_of(&rig, &uid)), [ann, ben]);
         assert_eq!(*issues.lock().unwrap(), there);
         assert!(rig.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn notes_are_put_back_from_the_log_and_the_ones_they_replace_are_kept() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let there = [issue(1, "One", Some("Theirs."), &[])];
+        let issues = rig.serve_issues("jaehho/demo", &there);
+        let mine = "- mine, \"$HOME\"\n\nand a last line\n\n";
+        let old = [Edit::Description(Some(mine.into()))];
+        let uid = rig.typed("jaehho/demo", "One", &old);
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(notes_of(&rig, &uid), "Theirs.");
+        let first = rig.log()[0].id;
+
+        rig.daemon.edit(&uid, &notes("Since.")).unwrap();
+        let done = rig.daemon.restore_notes(first).unwrap();
+        assert_eq!(done.task.task.description.as_deref(), Some(mine));
+        assert_eq!(notes_of(&rig, &uid), mine);
+        let log = rig.log();
+        assert_eq!((done.changed, done.kept), (true, Some(log[0].id)));
+        assert_eq!((log.len(), log[0].by.as_str()), (2, "cli"));
+        assert_eq!(
+            log[0].text,
+            format!("replaced the notes of \"One\" with those kept in row {first}")
+        );
+        assert_eq!(ReplacedNotes::of(&log[0]).unwrap().notes, "Since.");
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(issues.lock().unwrap()[0]["body"], mine);
+
+        // Again changes nothing, and what it replaced comes back the same way
+        let again = rig.daemon.restore_notes(first).unwrap();
+        assert_eq!((again.changed, again.kept), (false, None));
+        assert_eq!(rig.log().len(), 2);
+        rig.daemon.restore_notes(log[0].id).unwrap();
+        assert_eq!(notes_of(&rig, &uid), "Since.");
+        assert_eq!(ReplacedNotes::of(&rig.log()[0]).unwrap().notes, mine);
+
+        // A task with no notes has none to keep
+        rig.daemon.edit(&uid, &notes("")).unwrap();
+        let rows = rig.log().len();
+        let done = rig.daemon.restore_notes(first).unwrap();
+        assert_eq!((done.changed, done.kept), (true, None));
+        assert_eq!(rig.log().len(), rows);
+    }
+
+    #[tokio::test]
+    async fn notes_that_cannot_be_put_back_change_nothing() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        rig.serve_issues("jaehho/demo", &[issue(1, "One", Some("Theirs."), &[])]);
+        let old = [Edit::Description(Some("Mine.".into()))];
+        let uid = rig.typed("jaehho/demo", "One", &old);
+        assert_eq!(rig.go().await, Round::Done);
+        let notes_row = rig.log()[0].id;
+        let other_row = rig
+            .daemon
+            .store()
+            .gh_log_add(&NewLog {
+                at: rig.now,
+                repo: "jaehho/demo",
+                list: None,
+                kind: "repo-archived",
+                text: "x",
+                data: None,
+                by: AUTO,
+            })
+            .unwrap();
+        for row in [other_row, 9999] {
+            let said = rig.daemon.restore_notes(row).unwrap_err().to_string();
+            assert_eq!(said, format!("the log has no replaced notes in row {row}"));
+        }
+        assert_eq!(notes_of(&rig, &uid), "Theirs.");
+
+        rig.daemon.delete(&uid).unwrap();
+        let said = rig.daemon.restore_notes(notes_row).unwrap_err().to_string();
+        assert!(
+            said.contains(&format!("asst projects log --notes {notes_row}")),
+            "{said}"
+        );
+        assert_eq!(rig.log().len(), 2);
     }
 
     #[tokio::test]
