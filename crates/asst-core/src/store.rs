@@ -1204,14 +1204,6 @@ impl Store {
         })
     }
 
-    /// Whether a list takes changes.
-    pub fn writable(&self, list: &str) -> Result<bool> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT 1 FROM lists WHERE href = ?1 AND writable = 1")?;
-        Ok(stmt.exists([list])?)
-    }
-
     /// Whether a file name is taken, by a deleted task too: its row keeps the
     /// name until the server knows, and is not revived for a task that comes
     /// back, since its delete may be on the way already and would take the

@@ -146,15 +146,27 @@ pub async fn push<R: Remote>(
                 report.problems.push(format!("sending {}: {e}", p.href));
                 // A moved task waits until its old file is gone, since what
                 // the phone changes there can only be taken along until it is
-                // sent. From a list that takes no deletes it would wait for
+                // sent. When the delete will never pass, it would wait for
                 // ever.
-                if p.op == Op::Delete && lock(store).writable(&p.list)? {
+                if p.op == Op::Delete && !refused_for_good(&e) {
                     held.insert(p.uid);
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Whether the server would answer the same request the same way again, as it
+/// does when a list takes no deletes. Of the client errors, a timeout, a lock,
+/// "too early" and "too many requests" pass.
+fn refused_for_good(e: &SyncError) -> bool {
+    match e {
+        SyncError::Remote(RemoteError::Status(status)) => {
+            (400..500).contains(status) && !matches!(status, 408 | 423 | 425 | 429)
+        }
+        _ => false,
+    }
 }
 
 async fn fetch_one<R: Remote>(remote: &R, p: &Pending) -> Result<Option<Fetched>, RemoteError> {
@@ -433,6 +445,8 @@ pub(crate) mod fake {
         /// What happens on this side once the next file is stored and before
         /// the answer arrives. It is given the file's href.
         pub during_next_write: Mutex<Option<During>>,
+        /// The status that answers a delete, in place of doing it.
+        pub refuse_deletes: Mutex<Option<u16>>,
         pub requests: Mutex<Vec<String>>,
     }
 
@@ -704,10 +718,13 @@ pub(crate) mod fake {
             let result = match current {
                 None => Err(RemoteError::NotFound),
                 Some(e) if e != etag => Err(RemoteError::Conflict),
-                Some(_) => {
-                    self.remove_external(href);
-                    Ok(())
-                }
+                Some(_) => match *self.refuse_deletes.lock().unwrap() {
+                    Some(status) => Err(RemoteError::Status(status)),
+                    None => {
+                        self.remove_external(href);
+                        Ok(())
+                    }
+                },
             };
             async move { result }
         }
@@ -1120,6 +1137,33 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         assert!(href.starts_with(WORK));
         let put_off = NaiveDate::from_ymd_opt(2026, 9, 20).unwrap();
         assert_eq!(task.due, Some(When::Date { date: put_off }));
+    }
+
+    #[tokio::test]
+    async fn a_moved_task_waits_only_for_a_delete_that_may_still_pass() {
+        let answers = [
+            (403, false),
+            (405, false),
+            (408, true),
+            (423, true),
+            (425, true),
+            (429, true),
+            (503, true),
+        ];
+        for (status, waits) in answers {
+            let (store, server) = two_lists().await;
+            *server.refuse_deletes.lock().unwrap() = Some(status);
+            let moved = {
+                let mut s = store.lock().unwrap();
+                s.move_to("/cal/inbox/A.ics", "Work").unwrap().href
+            };
+            let r = sync(&store, &server).await.unwrap();
+            assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+            assert_eq!(server.data(&moved).is_none(), waits, "{status}");
+            *server.refuse_deletes.lock().unwrap() = None;
+            settle(&store, &server).await;
+            assert_eq!(only_a(&store, &server).0, moved);
+        }
     }
 
     #[tokio::test]
