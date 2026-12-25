@@ -619,52 +619,50 @@ fn set_due(todo: &mut Component, due: Option<&When>, now: DateTime<Utc>, local: 
                 // "Remind me when it's due" has no time to go off at any more.
                 retain_alarms(todo, |t| !at_old_due(&t, &old_due));
             }
-            // An alarm at the old due time was "remind me when it's due", and
-            // a repeating task's others belong to its day, as in `shift`.
             if let Some(old) = &old_due {
-                if todo.property("RRULE").is_some() {
-                    let days = new.local_date(local) - old.local_date(local);
-                    move_alarms_by_days(todo, days, old.instant(local), now, local);
-                }
-                let (from, to) = (old.instant(local), new.instant(local));
-                if new.has_time() && from != to {
-                    for alarm in todo.components_mut().filter(|c| c.is("VALARM")) {
-                        let at_due = alarm
-                            .property("TRIGGER")
-                            .and_then(Trigger::from_property)
-                            .is_some_and(|t| matches!(t, Trigger::Absolute { at } if at == from));
-                        if at_due {
-                            alarm.set(Trigger::Absolute { at: to }.to_property());
-                            alarm.remove("ACKNOWLEDGED");
-                        }
-                    }
-                }
+                move_alarms_with_due(todo, old, new, now, local);
             }
         }
     }
 }
 
-/// Move the absolute alarms, but for one `at_due`, by whole days, to the same
-/// time on the clock.
-fn move_alarms_by_days(
+/// Take the absolute alarms along to a new due date. One at the old due time
+/// was "remind me when it's due" and goes to the new one. A repeating task's
+/// others belong to its day, as in `shift`, and go by whole days, to the same
+/// time on the clock. Two of them do not belong to it and stay: one set for
+/// after the old due day, and one still ahead that would never ring.
+fn move_alarms_with_due(
     todo: &mut Component,
-    days: Duration,
-    at_due: DateTime<Utc>,
+    old: &When,
+    new: &When,
     now: DateTime<Utc>,
     local: Tz,
 ) {
-    if days.is_zero() {
-        return;
-    }
+    let (old_due, new_due) = (old.instant(local), new.instant(local));
+    let old_day = old.local_date(local);
+    let days = new.local_date(local) - old_day;
+    let repeats = todo.property("RRULE").is_some();
     for alarm in todo.components_mut().filter(|c| c.is("VALARM")) {
         let Some(Trigger::Absolute { at }) = timed_trigger(alarm) else {
             continue;
         };
-        if at != at_due {
-            let at = resolve(local, at.with_timezone(&local).naive_local() + days);
-            alarm.set(Trigger::Absolute { at }.to_property());
-            ring_unless_past(alarm, Some(at), now);
+        if at == old_due {
+            if new_due != old_due {
+                alarm.set(Trigger::Absolute { at: new_due }.to_property());
+                alarm.remove("ACKNOWLEDGED");
+            }
+            continue;
         }
+        let clock = at.with_timezone(&local).naive_local();
+        if !repeats || days.is_zero() || clock.date() > old_day {
+            continue;
+        }
+        let moved = resolve(local, clock + days);
+        if at > now && moved <= now {
+            continue;
+        }
+        alarm.set(Trigger::Absolute { at: moved }.to_property());
+        ring_unless_past(alarm, Some(moved), now);
     }
 }
 
@@ -881,9 +879,10 @@ UID:6C2F3A0B\r\nX-WR-ALARMUID:6C2F3A0B\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALEND
             "nine o'clock still, with the clocks changed"
         );
         // It is noon on the 14th.
+        let missed = task(date(9, 11), daily, &[at(9, 11, 9, 0)]);
         assert_eq!(
-            moved(&pills, date(9, 14)),
-            (vec![at(9, 14, 9, 0), at(9, 13, 20, 0)], 0),
+            moved(&missed, date(9, 14)),
+            (vec![at(9, 14, 9, 0)], 0),
             "gone by on the new day: silent, as after completing"
         );
 
@@ -901,6 +900,28 @@ UID:6C2F3A0B\r\nX-WR-ALARMUID:6C2F3A0B\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALEND
 
         let once = task(date(9, 15), None, &[at(9, 15, 9, 0)]);
         assert_eq!(moved(&once, date(9, 18)).0, [at(9, 15, 9, 0)]);
+
+        let day_before = task(five_pm(9, 16), daily, &[at(9, 15, 17, 0)]);
+        assert_eq!(
+            moved(&day_before, five_pm(9, 17)).0,
+            [at(9, 16, 17, 0)],
+            "moved to the old due time, and still a day before"
+        );
+        let both = task(five_pm(9, 16), daily, &[at(9, 15, 17, 0), at(9, 16, 17, 0)]);
+        assert_eq!(
+            moved(&both, five_pm(9, 17)).0,
+            [at(9, 16, 17, 0), at(9, 17, 17, 0)]
+        );
+
+        for (due, alarm, new, why) in [
+            (11, at(9, 14, 13, 0), 14, "overdue, and set for later today"),
+            (11, at(9, 15, 9, 0), 15, "overdue, and set for tomorrow"),
+            (15, at(9, 14, 12, 1), 14, "ahead by a minute"),
+            (15, at(9, 15, 9, 0), 14, "ahead, and gone by on the new day"),
+        ] {
+            let src = task(date(9, due), daily, &[alarm]);
+            assert_eq!(moved(&src, date(9, new)), (vec![alarm], 1), "{why}");
+        }
     }
 
     #[test]

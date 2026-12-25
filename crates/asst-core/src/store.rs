@@ -2324,8 +2324,8 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
             (
                 14,
                 vec![
-                    Edit::Due(Some(on(15))),
-                    Edit::Alarms(vec![Trigger::Absolute { at: nine(15) }]),
+                    Edit::Due(Some(on(12))),
+                    Edit::Alarms(vec![Trigger::Absolute { at: nine(12) }]),
                     Edit::Due(Some(on(14))),
                 ],
             ),
