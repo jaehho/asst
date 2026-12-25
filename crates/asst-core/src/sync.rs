@@ -709,6 +709,9 @@ pub(crate) mod fake {
 }
 
 #[cfg(test)]
+mod random;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
