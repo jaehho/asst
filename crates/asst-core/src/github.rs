@@ -197,17 +197,16 @@ pub fn settle(
                 }
             }
             Asked::Change { from, to } => {
-                let Some(i) = issues.iter().find(|i| i.id == from.number) else {
-                    continue;
-                };
                 if !pairs.contains(from) {
                     continue;
                 }
-                let settled = said(from, to, i);
-                if settled != *to && early {
-                    out.waiting.insert(from.uid.clone());
-                } else {
-                    out.pairs.push(settled);
+                let listed = issues.iter().find(|i| i.id == from.number);
+                match listed.map(|i| said(from, to, i)) {
+                    Some(settled) if settled == *to || !early => out.pairs.push(settled),
+                    _ if early => {
+                        out.waiting.insert(from.uid.clone());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -329,7 +328,7 @@ pub enum Op {
     /// repeating one for good, and unpair.
     CompleteTask { number: u32, uid: String },
     /// Both sides are done with each other; nothing to change.
-    Unpair { number: u32 },
+    Unpair { number: u32, uid: String },
     /// An open issue with no task: make one, pair them.
     NewTask {
         number: u32,
@@ -353,8 +352,9 @@ impl Op {
             Op::Merge(m) => Some(&m.agreed.uid),
             Op::CloseIssue { uid, .. }
             | Op::CompleteTask { uid, .. }
+            | Op::Unpair { uid, .. }
             | Op::NewIssue { uid, .. } => Some(uid),
-            Op::Unpair { .. } | Op::NewTask { .. } => None,
+            Op::NewTask { .. } => None,
         }
     }
 }
@@ -414,7 +414,10 @@ pub fn plan_holding(
                 number: p.number,
                 uid: p.uid.clone(),
             }),
-            (Some(_), None) | (None, _) => Some(Op::Unpair { number: p.number }),
+            (Some(_), None) | (None, _) => Some(Op::Unpair {
+                number: p.number,
+                uid: p.uid.clone(),
+            }),
         };
         ops.extend(op);
     }
@@ -1344,7 +1347,10 @@ mod tests {
                     number: 1,
                     uid: "a".into()
                 },
-                Op::Unpair { number: 2 }
+                Op::Unpair {
+                    number: 2,
+                    uid: "b".into()
+                }
             ]
         );
         // Issue gone: complete the open task; a completed one just unpairs
@@ -1359,10 +1365,19 @@ mod tests {
                     number: 1,
                     uid: "a".into()
                 },
-                Op::Unpair { number: 2 }
+                Op::Unpair {
+                    number: 2,
+                    uid: "b".into()
+                }
             ]
         );
-        assert_eq!(plan(&[], &[], &base[..1]), [Op::Unpair { number: 1 }]);
+        assert_eq!(
+            plan(&[], &[], &base[..1]),
+            [Op::Unpair {
+                number: 1,
+                uid: "a".into()
+            }]
+        );
     }
 
     #[test]

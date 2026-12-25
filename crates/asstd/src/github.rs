@@ -921,7 +921,7 @@ fn apply_here(
             store.unsnooze(&href)?;
             store.gh_unpair(repo, *number)?;
         }
-        Op::Unpair { number } => {
+        Op::Unpair { number, .. } => {
             store.gh_unpair(repo, *number)?;
         }
         Op::NewTask {
@@ -3126,6 +3126,61 @@ mod tests {
         assert_eq!(rig.opened("jaehho/demo"), ["One"]);
         assert!(!rig.daemon.get(&uid).unwrap().task.is_open());
         assert_eq!(issues.lock().unwrap()[1], old);
+    }
+
+    /// GitHub reopens an issue without saying so, and he deletes the task
+    /// while a listing still shows the issue closed: two sides that seem done
+    /// with each other.
+    #[tokio::test]
+    async fn a_pair_that_waits_for_word_is_not_forgotten() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let issues = rig.serve_issues("jaehho/demo", &[issue(1, "One", None, &[])]);
+        assert_eq!(rig.go().await, Round::Done);
+        let uid = Rig::all_but(&rig.daemon, "jaehho/demo", "").remove(0);
+        rig.daemon.complete(&uid).unwrap();
+        assert_eq!(rig.go().await, Round::Done);
+        rig.daemon.reopen(&uid).unwrap();
+        lose_one(&rig, &issues, Lost::Answer);
+        assert_eq!(rig.go().await, Round::Offline);
+
+        rig.daemon.delete(&uid).unwrap();
+        issues.lock().unwrap()[0]["state"] = "closed".into();
+        rig.now += chrono::Duration::seconds(2);
+        assert_eq!(rig.go().await, Round::Done);
+        issues.lock().unwrap()[0]["state"] = "open".into();
+        for _ in 0..2 {
+            rig.now += chrono::Duration::minutes(2);
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        assert_eq!(issues.lock().unwrap()[0]["state"], "closed");
+        let left = rig.daemon.store().list_tasks("/cal/demo/").unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// An issue can slip from one page to the next while they are read.
+    #[tokio::test]
+    async fn a_listing_without_the_issue_does_not_settle_a_lost_change() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        let issues = rig.serve_issues("jaehho/demo", &[issue(1, "A", None, &[])]);
+        let one = "/repos/jaehho/demo/issues/1";
+        rig.fake.reply("GET", one, Reply::json(200, "{}"));
+        assert_eq!(rig.go().await, Round::Done);
+        let uid = Rig::all_but(&rig.daemon, "jaehho/demo", "").remove(0);
+        rig.daemon.edit(&uid, &say("title", "B")).unwrap();
+        lose_one(&rig, &issues, Lost::Answer);
+        assert_eq!(rig.go().await, Round::Offline);
+
+        rig.daemon.edit(&uid, &say("title", "C")).unwrap();
+        let there = std::mem::take(&mut *issues.lock().unwrap());
+        rig.now += chrono::Duration::seconds(2);
+        assert_eq!(rig.go().await, Round::Done);
+        *issues.lock().unwrap() = there;
+        rig.now += chrono::Duration::minutes(2);
+        assert_eq!(rig.go().await, Round::Done);
+        assert_eq!(task_says(&rig, &uid).0, "C");
+        assert_eq!(issues.lock().unwrap()[0]["title"], "C");
     }
 
     #[tokio::test]
