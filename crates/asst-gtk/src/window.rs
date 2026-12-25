@@ -1726,13 +1726,13 @@ impl Component for Window {
                 {
                     self.prefs.save();
                     self.shown = 0;
-                    // Away from the Day view the plan is out of sight, so
-                    // the toast says which day it went on.
-                    let on_day = if self.nav == Nav::Day {
-                        String::new()
-                    } else {
-                        format!(" {}", fmt::day_label(day, self.now().date_naive()))
-                    };
+                    // The toast says which day it went on when that is not
+                    // the one on view: away from Day, or for a drag held over
+                    // midnight, once Day moves on (`follow_today`).
+                    let today = self.now().date_naive();
+                    let on_view = day_after_midnight(self.day_day, self.today, today);
+                    let on_view = (self.nav == Nav::Day).then_some(on_view);
+                    let on_day = on_day(day, on_view, today);
                     let said = match prior {
                         None => format!(
                             "Planned {}{on_day} at {}",
@@ -1741,7 +1741,7 @@ impl Component for Window {
                         ),
                         Some((s, d)) if s == start && d == duration => return,
                         Some(_) => format!(
-                            "Moved {} to {}",
+                            "Moved {} to {}{on_day}",
                             quoted(&t.task.summary),
                             model::clock_label(start)
                         ),
@@ -5432,6 +5432,15 @@ fn target_after_midnight(
     }
 }
 
+/// The day a toast says a task was planned on: none for the one on view.
+fn on_day(day: NaiveDate, on_view: Option<NaiveDate>, today: NaiveDate) -> String {
+    if on_view == Some(day) {
+        String::new()
+    } else {
+        format!(" {}", fmt::day_label(day, today))
+    }
+}
+
 /// Where the add card still is for `add-task` to leave it, or none to open it
 /// where the view adds. An empty one whose day has passed starts over: left
 /// open overnight, it would date the next task yesterday.
@@ -5920,6 +5929,14 @@ mod tests {
             let moved = target_after_midnight(&at, dec(24), dec(25), &old, new);
             assert_eq!(moved, then, "{nav:?} {at:?}");
         }
+    }
+
+    #[test]
+    fn a_toast_names_the_day_planned_on_unless_it_is_on_view() {
+        let dec = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        assert_eq!(on_day(dec(25), Some(dec(25)), dec(25)), "");
+        assert_eq!(on_day(dec(24), Some(dec(25)), dec(25)), " yesterday");
+        assert_eq!(on_day(dec(25), None, dec(25)), " today", "away from Day");
     }
 
     #[test]
