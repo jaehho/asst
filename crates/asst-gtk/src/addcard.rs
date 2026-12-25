@@ -574,6 +574,11 @@ impl AddCard {
         self.refresh();
     }
 
+    /// The keyboard is in the title.
+    pub fn has_focus(&self) -> bool {
+        self.entry.delegate().is_some_and(|text| text.is_focus())
+    }
+
     pub fn focus(&self) {
         self.entry.grab_focus();
         // Plain grab_focus selects the text, and a draft kept from the

@@ -101,6 +101,10 @@ pub fn show_add_card() -> glib::ExitCode {
     // Handled here, the run ends without the plain activation it would send.
     app.connect_handle_local_options(|app, _| {
         ControlFlow::Break(match app.register(None::<&gio::Cancellable>) {
+            Ok(()) if !app.is_remote() => {
+                eprintln!("asst-gtk: add: no session bus");
+                glib::ExitCode::FAILURE
+            }
             Ok(()) => {
                 app.activate_action("add-task", None);
                 glib::ExitCode::SUCCESS
@@ -552,7 +556,8 @@ pub struct Window {
     adding: Option<Target>,
     /// The add card is folding away.
     add_folding: bool,
-    /// `add-task` came before the tasks did: the card opens with them.
+    /// `add-task` came while the tasks were not on screen: the card opens
+    /// with them.
     add_once_loaded: bool,
     select_mode: bool,
     selected: HashSet<String>,
@@ -2207,17 +2212,12 @@ impl Component for Window {
                 sender.input(Msg::Reveal(id));
             }
             Msg::AddTask => {
-                let hidden = !w.window.is_visible();
                 w.window.present();
-                match self.page() {
-                    "tasks" => {
-                        self.show_add_again(w, &sender, hidden);
-                        return;
-                    }
-                    "loading" => self.add_once_loaded = true,
-                    // Signing in, or an error, is in the card's place.
-                    _ => {}
+                if self.page() == "tasks" {
+                    self.show_add_again(w, &sender);
+                    return;
                 }
+                self.add_once_loaded = true;
             }
             Msg::OpenDay(day) => {
                 w.window.present();
@@ -2391,6 +2391,11 @@ impl Component for Window {
                     return;
                 }
             }
+            // What is typed for a card that is about to open is no shortcut.
+            Msg::Key(key)
+                if self.add_once_loaded
+                    && self.page() == "loading"
+                    && !matches!(key, Key::Close | Key::Quit) => {}
             Msg::Key(key) => self.key(w, key, &sender),
             Msg::Drive(command) => self.drive(w, &sender, &command),
             Msg::Dump(path) => self.dump(w, &path),
@@ -2469,8 +2474,8 @@ impl Component for Window {
                     }
                     Err(e) => self.error = Some(e),
                 }
-                if std::mem::take(&mut self.add_once_loaded) && self.page() == "tasks" {
-                    self.show_add(w, &sender, None);
+                if self.page() == "tasks" && std::mem::take(&mut self.add_once_loaded) {
+                    self.show_add_again(w, &sender);
                     return;
                 }
             }
@@ -3105,6 +3110,9 @@ impl Window {
     fn hide(&mut self, w: &Widgets, sender: &ComponentSender<Self>) {
         self.remember_size(w);
         let _ = w.add_card.save_draft();
+        self.adding = None;
+        self.add_folding = false;
+        self.add_once_loaded = false;
         self.close_editor(w, sender);
         w.toasts.dismiss_all();
         w.window.set_visible(false);
@@ -3127,7 +3135,9 @@ impl Window {
         self.add_folding = false;
         self.shown = 0;
         self.render(w, sender, false);
-        w.add_card.focus();
+        if !w.add_card.has_focus() {
+            w.add_card.focus();
+        }
         motion::follow(&w.add_card.root);
     }
 
@@ -3135,14 +3145,16 @@ impl Window {
     /// any state: a card already open stays where it is, and what covers the
     /// card or holds the keyboard makes way. An open dialog stays, since
     /// closing one drops what was typed in it; the card is ready behind it.
-    fn show_add_again(&mut self, w: &mut Widgets, sender: &ComponentSender<Self>, hidden: bool) {
+    fn show_add_again(&mut self, w: &mut Widgets, sender: &ComponentSender<Self>) {
         ui::close_popovers();
+        if std::mem::take(&mut self.add_folding) {
+            self.adding = None;
+        }
         if w.outer.is_collapsed() {
             w.outer.set_show_sidebar(false);
         }
         let open = still_open(
             self.adding.as_ref(),
-            hidden,
             w.add_card.holds_draft(),
             self.now().date_naive(),
         );
@@ -5260,19 +5272,11 @@ fn add_target(nav: &Nav, inbox: Option<&str>, today: NaiveDate, viewed: NaiveDat
 }
 
 /// Where the add card still is for `add-task` to leave it, or none to open it
-/// where the view adds. Hiding the window added what the card held, so it
-/// starts over then. So does an empty one whose day has passed: left open
-/// overnight, it would date the next task yesterday.
-fn still_open(
-    adding: Option<&Target>,
-    hidden: bool,
-    holds_draft: bool,
-    today: NaiveDate,
-) -> Option<Target> {
+/// where the view adds. An empty one whose day has passed starts over: left
+/// open overnight, it would date the next task yesterday.
+fn still_open(adding: Option<&Target>, holds_draft: bool, today: NaiveDate) -> Option<Target> {
     let passed = |t: &Target| matches!(t, Target::Day(day) if *day < today);
-    adding
-        .filter(|t| !hidden && (holds_draft || !passed(t)))
-        .cloned()
+    adding.filter(|t| holds_draft || !passed(t)).cloned()
 }
 
 /// A task's title as a file name: no slashes or control characters, not too long.
@@ -5726,21 +5730,21 @@ mod tests {
         let friday = Target::Day(today + Days::days(5));
         let yesterday = Target::Day(today - Days::days(1));
         let list = Target::List("/u/work/".into());
-        // (open at, window hidden, something typed) -> left there
-        for (adding, hidden, typed, left) in [
-            (None, false, false, false),
-            (Some(&friday), false, false, true),
-            (Some(&friday), false, true, true),
-            (Some(&list), false, false, true),
-            (Some(&yesterday), false, true, true),
-            (Some(&yesterday), false, false, false),
-            (Some(&friday), true, false, false),
+        // (open at, something typed) -> left there
+        for (adding, typed, left) in [
+            (None, false, false),
+            (Some(&Target::Day(today)), false, true),
+            (Some(&friday), false, true),
+            (Some(&friday), true, true),
+            (Some(&list), false, true),
+            (Some(&yesterday), true, true),
+            (Some(&yesterday), false, false),
         ] {
             let expected = adding.filter(|_| left).cloned();
             assert_eq!(
-                still_open(adding, hidden, typed, today),
+                still_open(adding, typed, today),
                 expected,
-                "{adding:?} hidden: {hidden} typed: {typed}"
+                "{adding:?} typed: {typed}"
             );
         }
     }
