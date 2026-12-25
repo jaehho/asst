@@ -1640,10 +1640,20 @@ fn rrule_from_text(text: &str, now: DateTime<Tz>) -> Result<Option<String>> {
     };
     let skipped = words.get(before.len()..span.start).unwrap_or_default();
     let left = [skipped.trim(), words[span.end..].trim()].join(" ");
-    if !left.trim().is_empty() {
+    let left = left.trim();
+    if !left.is_empty() {
+        let hint = if left.starts_with("until ") {
+            " (an end date needs an RRULE, like `FREQ=DAILY;UNTIL=20261231`)"
+        } else {
+            ""
+        };
         return Err(Error::Invalid(format!(
-            "did not understand {:?} in the repeat {t:?} (an end date needs an RRULE, like `FREQ=DAILY;UNTIL=20261231`)",
-            left.trim()
+            "did not understand {left:?} in the repeat {t:?}{hint}"
+        )));
+    }
+    if parsed.due.is_some_and(|due| due.has_time()) {
+        return Err(Error::Invalid(format!(
+            "a repeat takes no time: {t:?} (the time is the due date's, `--due`)"
         )));
     }
     Ok(Some(rule))
@@ -1723,6 +1733,11 @@ mod tests {
         ] {
             let e = rule(text).expect_err(text).to_string();
             assert!(e.contains(left), "{text}: {e}");
+            assert_eq!(e.contains("UNTIL"), left.contains("until"), "{text}: {e}");
+        }
+        for text in ["every mon 9am", "every day at 8am", "every 2 weeks 17:30"] {
+            let e = rule(text).expect_err(text).to_string();
+            assert!(e.contains("a repeat takes no time"), "{text}: {e}");
         }
         assert!(rule("sometimes").is_err());
     }
