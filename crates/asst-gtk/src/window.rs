@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -92,18 +93,25 @@ pub fn run(start: Start) {
 /// registering it fails when there is neither. GTK takes the compositor's
 /// activation token out of the environment and sends it along, so the window
 /// may take focus.
-pub fn show_add_card() -> Result<(), glib::Error> {
+pub fn show_add_card() -> glib::ExitCode {
     let app = gtk::Application::new(
         Some(crate::devel::app_id()),
         gio::ApplicationFlags::IS_LAUNCHER,
     );
-    app.register(None::<&gio::Cancellable>)?;
-    app.activate_action("add-task", None);
-    // Sent from another thread, which ends with this process.
-    if let Some(bus) = app.dbus_connection() {
-        bus.flush_sync(None::<&gio::Cancellable>)?;
-    }
-    Ok(())
+    // Handled here, the run ends without the plain activation it would send.
+    app.connect_handle_local_options(|app, _| {
+        ControlFlow::Break(match app.register(None::<&gio::Cancellable>) {
+            Ok(()) => {
+                app.activate_action("add-task", None);
+                glib::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("asst-gtk: add: {e}");
+                glib::ExitCode::FAILURE
+            }
+        })
+    });
+    app.run_with_args::<&str>(&[])
 }
 
 /// Whether an instance owns the app's name on the session bus.

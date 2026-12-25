@@ -49,12 +49,7 @@ fn main() {
         Some("--background") => window::run(window::Start::Background),
         // What the D-Bus service file runs.
         Some("--gapplication-service") => window::run(window::Start::Service),
-        Some("add") => {
-            if let Err(e) = window::show_add_card() {
-                eprintln!("asst-gtk: add: {e}");
-                std::process::exit(1);
-            }
-        }
+        Some("add") => std::process::exit(window::show_add_card().into()),
         Some("quick-add") => quick_add::run(),
         Some("-h" | "--help") => println!("{USAGE}"),
         Some(other) => {
