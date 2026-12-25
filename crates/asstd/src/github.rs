@@ -2448,6 +2448,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notes_typed_on_the_web_are_the_same_notes_with_their_line_ends() {
+        let mut rig = Rig::new(&["jaehho/demo"]).await;
+        rig.publish(9, "jaehho/demo", false);
+        // GitHub's own editor ends lines in CR LF; iCalendar text has one kind
+        let web = "one\r\ntwo";
+        let there = [1, 2, 3, 4].map(|n| issue(n, &format!("T{n}"), Some(web), &[]));
+        let issues = rig.serve_issues("jaehho/demo", &there);
+        let list = rig.row("jaehho/demo").list;
+        let same = [Edit::Description(Some("one\ntwo".into()))];
+        rig.typed("jaehho/demo", "T2", &same);
+        // Paired by an asst that remembered the issue's text as it came
+        let [quiet, edited] = [(3, "T3"), (4, "T4")].map(|(number, title)| {
+            let uid = rig.typed("jaehho/demo", title, &same);
+            let pair = Pair {
+                number,
+                uid: uid.clone(),
+                title: title.into(),
+                open: true,
+                body: Some(web.into()),
+                priority: 0,
+            };
+            rig.daemon.store().gh_pair("jaehho/demo", &pair).unwrap();
+            uid
+        });
+        rig.daemon.edit(&edited, &notes("Newer.")).unwrap();
+        let written = |rig: &Rig| rig.daemon.get(&quiet).unwrap().task;
+        let before = written(&rig);
+        for _ in 0..3 {
+            assert_eq!(rig.go().await, Round::Done);
+        }
+        let seen = rig.fake.seen();
+        let patched: Vec<&str> = seen
+            .iter()
+            .filter(|r| r.method == "PATCH")
+            .map(|r| r.path())
+            .collect();
+        assert_eq!(patched, ["/repos/jaehho/demo/issues/4"]);
+        let bodies: Vec<_> = (issues.lock().unwrap().iter())
+            .map(|i| i["body"].clone())
+            .collect();
+        assert_eq!(bodies, [web, web, web, "Newer."]);
+        assert_eq!(written(&rig), before);
+        let mut all: Vec<String> = (rig.daemon.store().list_tasks(&list).unwrap())
+            .into_iter()
+            .filter_map(|r| r.task.description)
+            .collect();
+        all.sort();
+        assert_eq!(all, ["Newer.", "one\ntwo", "one\ntwo", "one\ntwo"]);
+        assert!(rig.log().is_empty(), "{:?}", rig.log());
+    }
+
+    #[tokio::test]
     async fn the_second_round_asks_by_id_with_the_etag_and_writes_nothing() {
         let mut rig = Rig::new(&["jaehho/a", "jaehho/b", "jaehho/c"]).await;
         for (i, repo) in ["jaehho/a", "jaehho/b", "jaehho/c"].iter().enumerate() {

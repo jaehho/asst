@@ -34,6 +34,13 @@ pub struct Item<Id> {
 pub type Issue = Item<u32>;
 pub type Ref = Item<String>;
 
+/// An issue's text with the line ends a task's has (`ical::escape_text`
+/// writes any kind as one): GitHub keeps what was sent, and its own editor
+/// sends CR LF.
+fn plain_lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// The issue label of a raw priority, as the window shows it; "none" has none.
 fn label_of(priority: u8) -> Option<&'static str> {
     match priority_level(priority) {
@@ -219,7 +226,13 @@ pub fn plan_holding(
         let task = tasks.iter().find(|t| t.id == p.uid);
         let op = match (issue, task) {
             (Some(i), Some(t)) => {
-                let m = merge(p, i, t);
+                // A pair made before issues were read this way can still
+                // have the other line ends, which are no change of the issue.
+                let base = Pair {
+                    body: p.body.as_deref().map(plain_lines),
+                    ..p.clone()
+                };
+                let m = merge(&base, i, t);
                 let moved = !m.task.is_empty() || !m.issue.is_empty() || m.agreed != *p;
                 moved.then(|| Op::Merge(Box::new(m)))
             }
@@ -653,7 +666,9 @@ impl RawIssue {
             title: self.title,
             open: self.state == "open",
             // An empty body is no body, or the merge would chase its tail.
-            body: self.body.filter(|b| !b.trim().is_empty()),
+            body: (self.body)
+                .filter(|b| !b.trim().is_empty())
+                .map(|b| plain_lines(&b)),
             priority: priority_of(&labels),
             labels,
         }
