@@ -20,8 +20,8 @@ use relm4::gtk::{self, gdk, glib, pango};
 
 use crate::model::{self, capitalize};
 use crate::motion;
-use crate::pickers::{self, DateOpts, Schedule};
-use crate::row::schedule_change;
+use crate::pickers;
+use crate::row::date_picker;
 use crate::ui::{self, Item};
 use crate::window::{Msg, Then, Tx};
 
@@ -473,26 +473,7 @@ impl Editor {
                 let Some(t) = e.task.borrow().clone() else {
                     return;
                 };
-                let weak = Rc::downgrade(&e);
-                mb.set_popover(Some(&pickers::date_popover(
-                    Schedule::of(&t.task),
-                    DateOpts {
-                        sunday_first: e.sunday_first.get(),
-                        full: true,
-                        clear: false,
-                    },
-                    move |s| {
-                        // The picker stays open over several changes; each
-                        // one compares with the task as last shown.
-                        let Some(e) = weak.upgrade() else { return };
-                        let Some(current) = e.task.borrow().clone() else {
-                            return;
-                        };
-                        if let Some(c) = schedule_change(&current, &s) {
-                            e.tx.emit(Msg::Edit(current.href.clone(), Box::new(c)));
-                        }
-                    },
-                )));
+                mb.set_popover(Some(&date_picker(&t, e.sunday_first.get(), &e.tx)));
             });
         }
         {

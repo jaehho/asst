@@ -338,7 +338,8 @@ pub enum Msg {
     /// The window's close button, Ctrl+W or the compositor: into the tray
     /// when running in the background, otherwise quit.
     CloseWindow,
-    /// Send what is waiting (typing, deletes held for undo), then quit.
+    /// Send what is waiting (typing, checks and deletes held for undo), then
+    /// quit.
     Quit,
     ShowWindow,
     /// A click on the tray icon: show the window, or put it away.
@@ -2418,10 +2419,27 @@ impl Component for Window {
             }
             Msg::Quit => {
                 self.remember_size(w);
-                let waiting = w.add_card.save_draft() || w.editor.has_pending();
+                let sent = |c: &Completing| matches!(c, Completing::Sent(_));
+                let waiting = w.add_card.save_draft()
+                    || w.editor.has_pending()
+                    || self.completing.values().any(sent);
                 self.close_editor(w, &sender);
+                // Marked as sent first: their timers may still fire before
+                // the window goes, and would complete a repeating task twice.
+                let checked: Vec<String> = self
+                    .completing
+                    .iter()
+                    .filter(|(_, c)| !sent(c))
+                    .map(|(href, _)| href.clone())
+                    .collect();
+                for href in &checked {
+                    self.mark_sent(href);
+                }
                 let deletes: Vec<String> = self.hidden.iter().cloned().collect();
                 sender.oneshot_command(async move {
+                    for href in &checked {
+                        let _ = client::complete(href).await;
+                    }
                     for href in &deletes {
                         let _ = client::delete(href).await;
                     }
@@ -3357,13 +3375,18 @@ impl Window {
         }
     }
 
-    fn send_complete(&mut self, sender: &ComponentSender<Self>, href: String) {
+    fn mark_sent(&mut self, href: &str) {
         let due = self
             .open
             .iter()
             .find(|t| t.href == href)
             .and_then(|t| t.task.due.clone());
-        self.completing.insert(href.clone(), Completing::Sent(due));
+        self.completing
+            .insert(href.to_string(), Completing::Sent(due));
+    }
+
+    fn send_complete(&mut self, sender: &ComponentSender<Self>, href: String) {
+        self.mark_sent(&href);
         sender.oneshot_command(async move {
             let r = client::complete(&href).await;
             Cmd::Completed(href, r)

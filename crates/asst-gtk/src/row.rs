@@ -97,9 +97,27 @@ fn origin_caption(
     (!text.is_empty()).then_some((text, tip))
 }
 
-/// The change a schedule picker's answer makes, or none.
-pub fn schedule_change(before: &TaskView, s: &Schedule) -> Option<Change> {
-    schedule_step(&Schedule::of(&before.task), s)
+/// The date picker for task `t`. It stays open over several answers, and each
+/// sends only what it changed from the one before, starting from the task as
+/// the picker opened: the task as shown elsewhere stands still while it is
+/// open, and another client may change a field the person did not touch,
+/// which keeps that change.
+pub fn date_picker(t: &TaskView, sunday_first: bool, tx: &Tx) -> gtk::Popover {
+    let (tx, href) = (tx.clone(), t.href.clone());
+    let shown = RefCell::new(Schedule::of(&t.task));
+    pickers::date_popover(
+        Schedule::of(&t.task),
+        DateOpts {
+            sunday_first,
+            full: true,
+            clear: false,
+        },
+        move |s| {
+            if let Some(c) = schedule_step(&shown.replace(s.clone()), &s) {
+                tx.emit(Msg::Edit(href.clone(), Box::new(c)));
+            }
+        },
+    )
 }
 
 /// The fields `s` changes from `before`, or none.
@@ -408,11 +426,7 @@ pub enum Picker {
 }
 
 /// Pop up picker `kind` for task `t` on its row in `window`: `anchor`,
-/// the row its menu hung from, if it is still there. Each answer of the
-/// date picker sends only what it changed from the one before, starting
-/// from the task as the picker opened: another client may change the task
-/// while the picker is open, and a field the person did not touch keeps
-/// that change.
+/// the row its menu hung from, if it is still there.
 #[allow(clippy::too_many_arguments)]
 pub fn show_picker(
     kind: Picker,
@@ -426,23 +440,7 @@ pub fn show_picker(
 ) {
     let h = t.href.clone();
     let picker = match kind {
-        Picker::Date => {
-            let (tx, h) = (tx.clone(), h.clone());
-            let shown = RefCell::new(Schedule::of(&t.task));
-            pickers::date_popover(
-                Schedule::of(&t.task),
-                DateOpts {
-                    sunday_first,
-                    full: true,
-                    clear: false,
-                },
-                move |s| {
-                    if let Some(c) = schedule_step(&shown.replace(s.clone()), &s) {
-                        tx.emit(Msg::Edit(h.clone(), Box::new(c)));
-                    }
-                },
-            )
-        }
+        Picker::Date => date_picker(t, sunday_first, tx),
         Picker::List => {
             let make = {
                 let (tx, h) = (tx.clone(), h.clone());
