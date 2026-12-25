@@ -889,6 +889,7 @@ mod tests {
 
     use super::fake::Server;
     use super::*;
+    use crate::store::TextField;
     use crate::task::{Edit, Status};
     use crate::time::{Trigger, When};
 
@@ -1567,6 +1568,82 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         settle(&store, &server).await;
         assert!(!known(&store, "A"));
         assert_eq!(server.files(), []);
+    }
+
+    /// What the log keeps, oldest first.
+    fn replaced(store: &Mutex<Store>) -> Vec<(TextField, String)> {
+        let rows = store.lock().unwrap().replaced_since(0).unwrap();
+        rows.into_iter().map(|(_, r)| (r.field, r.text)).collect()
+    }
+
+    /// #83.
+    #[tokio::test]
+    async fn a_text_from_the_phone_that_he_typed_over_unseen_is_in_the_log() {
+        let phone = || {
+            let notes = "SUMMARY:Phone\r\nDESCRIPTION:Two\\nlines\r\n";
+            phone_task("A", "Phone").replace("SUMMARY:Phone\r\n", notes)
+        };
+        let typed = [
+            Edit::Summary("Here".into()),
+            Edit::Description(Some("Mine".into())),
+        ];
+        // Where the phone has the task, and whether he moved it.
+        for (at, moved) in [(A, false), (A, true), ("/cal/work/phone.ics", false)] {
+            let (store, server) = two_lists().await;
+            {
+                let mut s = store.lock().unwrap();
+                s.edit(A, &typed, Utc::now()).unwrap();
+                if moved {
+                    s.move_to(A, "Work").unwrap();
+                }
+            }
+            server.remove_external(A);
+            server.put_external(at, &phone());
+            settle(&store, &server).await;
+            let task = only_a(&store, &server).1;
+            assert_eq!(task.summary, "Here");
+            assert_eq!(task.description.as_deref(), Some("Mine"));
+            let kept = [
+                (TextField::Title, "Phone".to_string()),
+                (TextField::Notes, "Two\nlines".to_string()),
+            ];
+            assert_eq!(replaced(&store), kept, "{at} {moved}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_that_nobody_lost_is_not_in_the_log() {
+        let typed = |text: &str| [Edit::Description(Some(text.into()))];
+        let file = |notes: &str| {
+            let line = format!("SUMMARY:A\r\nDESCRIPTION:{notes}\r\n");
+            phone_task("A", "A").replace("SUMMARY:A\r\n", &line)
+        };
+        // Seen before he typed.
+        let (store, server) = two_lists().await;
+        server.put_external(A, &file("Phone"));
+        settle(&store, &server).await;
+        let edited = store.lock().unwrap().edit(A, &typed("One"), Utc::now());
+        edited.unwrap();
+        settle(&store, &server).await;
+        // His own, whose answer was lost.
+        for text in ["Two", "Three"] {
+            let edited = store.lock().unwrap().edit(A, &typed(text), Utc::now());
+            edited.unwrap();
+            *server.lose_next_response.lock().unwrap() = true;
+            assert!(sync(&store, &server).await.is_err());
+        }
+        // What a server makes of the notes it had, no notes, and the same.
+        for theirs in ["Three  ", "", "Four"] {
+            let edited = store.lock().unwrap().edit(A, &typed("Four"), Utc::now());
+            edited.unwrap();
+            server.put_external(A, &file(theirs));
+            settle(&store, &server).await;
+            let there = server.data(A).unwrap();
+            assert!(there.contains("DESCRIPTION:Four\r\n"), "{there}");
+            server.put_external(A, &file("Three"));
+            settle(&store, &server).await;
+        }
+        assert_eq!(replaced(&store), []);
     }
 
     /// The phone moves a file: gone here, there under a name of its own.

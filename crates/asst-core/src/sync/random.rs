@@ -134,7 +134,23 @@ struct World {
     /// While set, requests fail and things happen during them.
     chaos: AtomicBool,
     phone_does: Phone,
+    phone_titles: Mutex<PhoneTitles>,
     log: Mutex<Vec<String>>,
+}
+
+/// The titles that the phone wrote.
+#[derive(Default)]
+struct PhoneTitles {
+    /// All of them, with the task's UID.
+    all: Vec<(String, String)>,
+    /// The ones that he saw here, or that the phone itself replaced.
+    seen: BTreeSet<String>,
+    /// The tasks that one side deleted, whose titles went with them. In a
+    /// list that he moved it to, a task lives on.
+    deleted: BTreeSet<String>,
+    /// The tasks that he changed while they showed `twice`. When he moves
+    /// both rows to one list, one title gives way and the log may not say so.
+    twice: BTreeSet<String>,
 }
 
 fn task(data: &str) -> Task {
@@ -157,6 +173,7 @@ impl World {
             since: Mutex::default(),
             chaos: AtomicBool::new(false),
             phone_does,
+            phone_titles: Mutex::default(),
             log: Mutex::default(),
         }
     }
@@ -237,6 +254,12 @@ impl World {
         }
     }
 
+    fn deleted(&self, uid: &str) {
+        self.note(uid, |since| since.deleted = true);
+        let mut titles = self.phone_titles.lock().unwrap();
+        titles.deleted.insert(uid.into());
+    }
+
     fn change(&self, uid: &str, change: impl FnOnce(&mut Want)) {
         if let Some(want) = self.model.lock().unwrap().get_mut(uid) {
             change(want);
@@ -248,6 +271,8 @@ impl World {
         let mut s = self.store.lock().unwrap();
         let now = Utc::now();
         let shown = self.rows(&s);
+        let titles = shown.iter().map(|r| r.task.summary.clone());
+        self.phone_titles.lock().unwrap().seen.extend(titles);
         let lists = s.lists().unwrap();
         let what = self.roll(12);
         if what < 3 || shown.is_empty() {
@@ -268,6 +293,7 @@ impl World {
         let (href, uid) = (&row.href, &row.task.uid);
         if shown.iter().filter(|r| r.task.uid == *uid).count() > 1 {
             self.note(uid, |since| since.twice = true);
+            self.phone_titles.lock().unwrap().twice.insert(uid.clone());
         }
         self.say(format!("{what} on {href} {}", row.task.summary));
         match what {
@@ -296,7 +322,7 @@ impl World {
             7 => {
                 s.delete(href).unwrap();
                 self.model.lock().unwrap().remove(uid);
-                self.note(uid, |since| since.deleted = true);
+                self.deleted(uid);
             }
             8 | 9 => {
                 let to = &lists[self.roll(lists.len())].href;
@@ -322,7 +348,7 @@ impl World {
         let list = &lists[self.roll(lists.len())];
         for (href, data) in self.files() {
             if href.starts_with(list) {
-                self.note(&task(&data).uid, |since| since.deleted = true);
+                self.deleted(&task(&data).uid);
             }
         }
         let purged = self.roll(2) == 0;
@@ -351,7 +377,7 @@ impl World {
             0 if self.phone_does.deletes => {
                 self.say(format!("phone deletes {href}"));
                 self.server.remove_external(href);
-                self.note(&old.uid, |since| since.deleted = true);
+                self.deleted(&old.uid);
             }
             1 | 2 if self.phone_does.moves => {
                 let (_, name) = href.rsplit_once('/').unwrap();
@@ -389,6 +415,11 @@ impl World {
                 let line = |title: &str| format!("SUMMARY:{title}\r\n");
                 let data = data.replace(&line(&old.summary), &line(&title));
                 self.server.put_external(href, &data);
+                {
+                    let mut titles = self.phone_titles.lock().unwrap();
+                    titles.seen.insert(old.summary.clone());
+                    titles.all.push((old.uid.clone(), title.clone()));
+                }
                 self.note(&old.uid, |since| {
                     since.title_on_the_phone(&old.summary, &title);
                 });
@@ -457,6 +488,7 @@ impl World {
             let (a, b) = (here.get(k), there.get(k));
             return Err(format!("here and on the server {k:?}: {a:?} and {b:?}"));
         }
+        self.check_log(&here)?;
         let model = self.model.lock().unwrap();
         for (uid, since) in self.since.lock().unwrap().iter() {
             let of_it = here.iter().filter(|(key, _)| key.1 == *uid);
@@ -487,6 +519,32 @@ impl World {
             }
             if *shown != want {
                 return Err(format!("{uid} is {shown:?}, and should be {want:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The log has the phone's titles that he typed over without having seen
+    /// them, and no text that is not the phone's.
+    fn check_log(&self, here: &Tasks) -> Result<(), String> {
+        let rows = self.store.lock().unwrap().replaced_since(0).unwrap();
+        let titles = self.phone_titles.lock().unwrap();
+        let mut kept = BTreeSet::new();
+        for (_, old) in rows {
+            let phones = titles.all.iter().any(|(_, title)| *title == old.text);
+            if !phones && !titles.twice.contains(&old.uid) {
+                return Err(format!("{old:?} is in the log, and not the phone's"));
+            }
+            kept.insert(old.text);
+        }
+        let told = |(uid, _): &&(String, String)| {
+            !titles.deleted.contains(uid) && !titles.twice.contains(uid)
+        };
+        for (uid, title) in titles.all.iter().filter(told) {
+            let mut tasks = here.iter().filter(|((_, u), _)| u == uid).peekable();
+            let there = tasks.peek().is_none() || tasks.any(|(_, want)| want.title == *title);
+            if !there && !titles.seen.contains(title) && !kept.contains(title) {
+                return Err(format!("{title:?} of {uid} is not in the log"));
             }
         }
         Ok(())

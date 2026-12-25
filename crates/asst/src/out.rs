@@ -4,8 +4,8 @@ use std::io::IsTerminal;
 
 use asst_core::api::{LinkView, RestoredNotes, TaskView};
 use asst_core::fmt;
-use asst_core::github::{FollowRename, ReplacedNotes, short};
-use asst_core::store::LogRow;
+use asst_core::github::{FollowRename, short};
+use asst_core::store::{LogRow, Replaced, TextField};
 use asst_core::task::{Task, priority_level};
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
@@ -278,11 +278,13 @@ const RECENT_DAYS: i64 = 7;
 /// The last line of `asst projects` when asstd has logged something
 /// lately: that there is a record of what it did by itself, and where. A
 /// list renamed on the phone is otherwise a change with nowhere to be read
-/// about it. Nothing when the log is quiet. `rows` is newest first.
+/// about it. Nothing when the log is quiet. A text that a sync replaced is
+/// of no repo and does not count here. `rows` is newest first.
 pub fn log_pointer(s: &Style, rows: &[LogRow], now: DateTime<Utc>, zone: Tz) -> Option<String> {
     let since = now - Duration::days(RECENT_DAYS);
     let recent: Vec<DateTime<Utc>> = rows
         .iter()
+        .filter(|r| !r.repo.is_empty())
         .filter_map(|r| DateTime::from_timestamp(r.at, 0))
         .filter(|at| *at > since)
         .collect();
@@ -292,7 +294,7 @@ pub fn log_pointer(s: &Style, rows: &[LogRow], now: DateTime<Utc>, zone: Tz) -> 
         n => format!("{n} rows"),
     };
     Some(s.dim(&format!(
-        "asstd logged {count} in the last {RECENT_DAYS} days, the latest on {}: asst projects log",
+        "asstd logged {count} in the last {RECENT_DAYS} days, the latest on {}: asst log",
         day(*latest, zone)
     )))
 }
@@ -372,25 +374,25 @@ fn pending_line(l: &ProjectLink, p: &Pending, r: &Report, zone: Tz) -> String {
     }
 }
 
-/// How much of a row's replaced notes the log shows.
-const NOTES_LINES: usize = 5;
-const NOTES_WIDTH: usize = 200;
+/// How much of a row's replaced text the log shows.
+const TEXT_LINES: usize = 5;
+const TEXT_WIDTH: usize = 200;
 
-fn notes_block(s: &Style, id: i64, notes: &str) -> String {
-    let mut out: Vec<String> = notes
+fn text_block(s: &Style, id: i64, text: &str) -> String {
+    let mut out: Vec<String> = text
         .lines()
-        .take(NOTES_LINES)
-        .map(|line| match line.char_indices().nth(NOTES_WIDTH) {
+        .take(TEXT_LINES)
+        .map(|line| match line.char_indices().nth(TEXT_WIDTH) {
             Some((at, _)) => format!("{}…", &line[..at]),
             None => line.to_string(),
         })
         .collect();
-    match notes.lines().count().saturating_sub(NOTES_LINES) {
+    match text.lines().count().saturating_sub(TEXT_LINES) {
         0 => {}
         1 => out.push(s.dim("… 1 more line")),
         n => out.push(s.dim(&format!("… {n} more lines"))),
     }
-    out.push(s.dim(&format!("Undo: asst projects restore {id}")));
+    out.push(s.dim(&format!("Undo: asst restore {id}")));
     let indented: Vec<String> = out
         .iter()
         .map(|line| format!("    {line}").trim_end().to_string())
@@ -398,26 +400,35 @@ fn notes_block(s: &Style, id: i64, notes: &str) -> String {
     indented.join("\n")
 }
 
-/// `asst projects restore`: what it did, and how to take it back.
+/// `asst restore`: what it did, and how to take it back.
 pub fn restored_text(s: &Style, done: &RestoredNotes) -> String {
     let title = &done.task.task.summary;
+    if done.field == TextField::Title {
+        if !done.changed {
+            return format!("{} {title} is the title", s.dim("Already:"));
+        }
+        let had = done.kept.map_or(String::new(), |row| {
+            format!("; the one it had is kept (undo: asst restore {row})")
+        });
+        return format!("{} the title {title}{had}", s.dim("Put back:"));
+    }
     if !done.changed {
         return format!("{} {title} has those notes", s.dim("Already:"));
     }
     let had = match done.kept {
-        Some(row) => format!("the ones it had are kept (undo: asst projects restore {row})"),
+        Some(row) => format!("the ones it had are kept (undo: asst restore {row})"),
         None => "it had none".into(),
     };
     format!("{} the notes of {title}; {had}", s.dim("Put back:"))
 }
 
-/// `asst projects log`: newest first, one row per line. What a row did, and
+/// `asst log`: newest first, one row per line. What a row did, and
 /// why, is its text; the undo is in it where there is one. `repo` is the
 /// filter it was asked for, to say what an empty answer is the answer to.
-/// Who made a row is a column only when it was not asstd: `asst projects
-/// log` is what asstd did, and a column of the same word is no news. Notes
-/// that were replaced are shown under their row, cut short when they are
-/// long, with the command that puts them back whole.
+/// Who made a row is a column only when it was not asstd: the log is what
+/// asstd did, and a column of the same word is no news. A text that was
+/// replaced is shown under its row, cut short when it is long, with the
+/// command that puts it back whole.
 pub fn log_text(s: &Style, rows: &[LogRow], zone: Tz, repo: Option<&str>) -> String {
     if rows.is_empty() {
         return s.dim(&match repo {
@@ -438,8 +449,8 @@ pub fn log_text(s: &Style, rows: &[LogRow], zone: Tz, repo: Option<&str>) -> Str
                 .unwrap_or_else(|| "?".into());
             let by = by_w.map_or(String::new(), |w| s.dim(&format!("{:<w$}  ", r.by)));
             let row = format!("{}  {:<kind_w$}  {by}{}", s.dim(&when), r.kind, r.text);
-            match ReplacedNotes::of(r) {
-                Some(old) => format!("{row}\n{}", notes_block(s, r.id, &old.notes)),
+            match Replaced::of(r) {
+                Some(old) => format!("{row}\n{}", text_block(s, r.id, &old.text)),
                 None => row,
             }
         })
@@ -1012,15 +1023,11 @@ Labels
         let rows = [row(at(10, 19)), row(at(10, 18)), row(at(10, 2))];
         assert_eq!(
             log_pointer(&plain(), &rows, now, ny()).as_deref(),
-            Some(
-                "asstd logged 2 rows in the last 7 days, the latest on 2026-10-19: asst projects log"
-            )
+            Some("asstd logged 2 rows in the last 7 days, the latest on 2026-10-19: asst log")
         );
         assert_eq!(
             log_pointer(&plain(), &rows[1..2], now, ny()).as_deref(),
-            Some(
-                "asstd logged 1 row in the last 7 days, the latest on 2026-10-18: asst projects log"
-            )
+            Some("asstd logged 1 row in the last 7 days, the latest on 2026-10-18: asst log")
         );
         // Nothing lately, or nothing at all: nothing to say
         assert_eq!(log_pointer(&plain(), &rows[2..], now, ny()), None);
@@ -1086,10 +1093,10 @@ Labels
     Mine.
 
     More.
-    Undo: asst projects restore 12
+    Undo: asst restore 12
 2026-10-18 12:00  notes-replaced  replaced the notes of "One"
     x
-    Undo: asst projects restore 12"#
+    Undo: asst restore 12"#
         );
 
         let long = format!("{}\n2\n3\n4\n5\n6\n7", "한".repeat(201));
@@ -1101,27 +1108,37 @@ Labels
     }
 
     #[test]
-    fn putting_notes_back_says_what_became_of_the_others() {
+    fn putting_a_text_back_says_what_became_of_the_other() {
         let task: TaskView = serde_json::from_value(serde_json::json!({
             "id": "a1", "href": "/x/a1.ics", "list": "/x/", "list_name": "X",
             "pending": false, "origin": "asst", "uid": "a1", "summary": "One",
             "status": "needs-action", "priority": 0, "alarms": [], "location_alarms": [],
         }))
         .unwrap();
-        let said = |changed: bool, kept: Option<i64>| {
+        let put_back = |field: TextField, changed: bool, kept: Option<i64>| {
             let done = RestoredNotes {
                 task: task.clone(),
+                field,
                 changed,
                 kept,
             };
             restored_text(&plain(), &done)
         };
+        let said = |changed, kept| put_back(TextField::Notes, changed, kept);
         assert_eq!(
             said(true, Some(13)),
-            "Put back: the notes of One; the ones it had are kept (undo: asst projects restore 13)"
+            "Put back: the notes of One; the ones it had are kept (undo: asst restore 13)"
         );
         assert_eq!(said(true, None), "Put back: the notes of One; it had none");
         assert_eq!(said(false, None), "Already: One has those notes");
+        assert_eq!(
+            put_back(TextField::Title, true, Some(13)),
+            "Put back: the title One; the one it had is kept (undo: asst restore 13)"
+        );
+        assert_eq!(
+            put_back(TextField::Title, false, None),
+            "Already: One is the title"
+        );
     }
 
     #[test]

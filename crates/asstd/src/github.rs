@@ -2434,14 +2434,15 @@ mod tests {
             .unwrap();
         for row in [other_row, 9999] {
             let said = rig.daemon.restore_notes(row).unwrap_err().to_string();
-            assert_eq!(said, format!("the log has no replaced notes in row {row}"));
+            let nothing = format!("the log has no replaced notes or title in row {row}");
+            assert_eq!(said, nothing);
         }
         assert_eq!(notes_of(&rig, &uid), "Theirs.");
 
         rig.daemon.delete(&uid).unwrap();
         let said = rig.daemon.restore_notes(notes_row).unwrap_err().to_string();
         assert!(
-            said.contains(&format!("asst projects log --notes {notes_row}")),
+            said.contains(&format!("asst log --text {notes_row}")),
             "{said}"
         );
         assert_eq!(rig.log().len(), 2);

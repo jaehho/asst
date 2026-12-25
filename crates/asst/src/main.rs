@@ -28,8 +28,8 @@ use asst_core::api::{
     Settings, SettingsChange, StatusView, SyncState, TaskView,
 };
 use asst_core::fmt;
-use asst_core::github::{FollowRename, ReplacedNotes};
-use asst_core::store::{GH_LOG_KEEP, LogRow, Query, Store, View};
+use asst_core::github::FollowRename;
+use asst_core::store::{GH_LOG_KEEP, LogRow, Query, Replaced, Store, View};
 use asst_core::sync::Report;
 use asst_core::task::priority_level;
 use asst_core::track;
@@ -121,11 +121,22 @@ enum Cmd {
     /// issue is public, notes and all
     Publish { id: String },
     /// What the ties to GitHub repos need: lists to rename, retired repos,
-    /// old labels. Reads and proposes; changes nothing. `asst projects log`
-    /// is what asstd did by itself, `asst projects restore` undoes one kind
+    /// old labels. Reads and proposes; changes nothing. `asst log` is what
+    /// asstd did by itself, `asst restore` undoes one kind
     Projects {
         #[command(subcommand)]
         action: Option<ProjectsCmd>,
+    },
+    /// What asstd changed or decided by itself, newest first: about the
+    /// links to GitHub repos, and the titles and notes that were changed in
+    /// two places, of which one had to give way
+    Log(LogArgs),
+    /// Put back the notes or the title that a row of the log says were
+    /// replaced. What the task has now goes to the log, so this can be undone
+    /// the same way
+    Restore {
+        #[arg(value_name = "ROW")]
+        row: i64,
     },
     /// Show a task in the window
     Open { id: String },
@@ -241,23 +252,25 @@ enum OnOff {
     Off,
 }
 
+#[derive(clap::Args)]
+struct LogArgs {
+    /// How many rows (the log keeps 500)
+    #[arg(short = 'n', long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
+    limit: u32,
+    /// Only this repo's rows
+    #[arg(long, value_name = "OWNER/REPO")]
+    repo: Option<String>,
+    /// Print the notes or the title this row says were replaced, whole, and
+    /// nothing else. The row's undo command has its number
+    #[arg(long, alias = "notes", value_name = "ROW", conflicts_with_all = ["limit", "repo"])]
+    text: Option<i64>,
+}
+
 #[derive(Subcommand)]
 enum ProjectsCmd {
-    /// What asstd changed or decided about a link by itself, newest first
-    Log {
-        /// How many rows (the log keeps 500)
-        #[arg(short = 'n', long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
-        limit: u32,
-        /// Only this repo's rows
-        #[arg(long, value_name = "OWNER/REPO")]
-        repo: Option<String>,
-        /// Print the notes this row says were replaced, whole, and nothing
-        /// else. The row's undo command has its number
-        #[arg(long, value_name = "ROW", conflicts_with_all = ["limit", "repo"])]
-        notes: Option<i64>,
-    },
-    /// Put back the notes a row of the log says were replaced. The ones the
-    /// task has now go to the log, so this can be undone the same way
+    /// The same as `asst log`
+    Log(LogArgs),
+    /// The same as `asst restore`
     Restore {
         #[arg(value_name = "ROW")]
         row: i64,
@@ -761,11 +774,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("\n{line}");
             }
         }
-        Cmd::Projects {
-            action: Some(ProjectsCmd::Log { limit, repo, notes }),
+        Cmd::Log(LogArgs { limit, repo, text })
+        | Cmd::Projects {
+            action: Some(ProjectsCmd::Log(LogArgs { limit, repo, text })),
         } => {
             // A row that is asked for by its number can be any the log keeps
-            let limit = match notes {
+            let limit = match text {
                 Some(_) => u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX),
                 None => limit,
             };
@@ -777,13 +791,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 Err(e) if projects::is_unknown_method(&e) => bail!(projects::OLD_DAEMON),
                 Err(e) => return Err(e.into()),
             };
-            if let Some(id) = notes {
+            if let Some(id) = text {
                 let rows: Vec<LogRow> = serde_json::from_str(&raw)?;
                 let row = rows.iter().find(|r| r.id == id);
-                let Some(old) = row.and_then(ReplacedNotes::of) else {
-                    bail!("the log has no replaced notes in row {id}");
+                let Some(old) = row.and_then(Replaced::of) else {
+                    bail!("the log has no replaced notes or title in row {id}");
                 };
-                println!("{}", old.notes);
+                println!("{}", old.text);
                 return Ok(());
             }
             if json {
@@ -793,7 +807,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let asked = repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
             println!("{}", out::log_text(&style, &rows, zone, asked));
         }
-        Cmd::Projects {
+        Cmd::Restore { row }
+        | Cmd::Projects {
             action: Some(ProjectsCmd::Restore { row }),
         } => {
             let raw = match proxy.restore_notes(row).await {

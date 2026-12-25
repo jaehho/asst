@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::caldav::RemoteList;
 use crate::event::{Event, EventRing, EventView, Occurrence};
-use crate::github::Pair;
+use crate::github::{Pair, ReplacedNotes, plain_lines};
 use crate::ical::Ical;
 use crate::task::{self, Edit, EditError, Task};
 
@@ -148,7 +148,8 @@ pub struct GhLinkRow {
 }
 
 /// A row of the decision log: what asst changed or decided about a link
-/// by itself, and why. `by` is `auto` or `cli`.
+/// by itself, and why, or a text that a sync replaced (`Replaced`), which has
+/// no `repo`. `by` is `auto` or `cli`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogRow {
     pub id: i64,
@@ -172,6 +173,98 @@ pub struct NewLog<'a> {
     /// JSON for whatever an undo needs.
     pub data: Option<&'a str>,
     pub by: &'a str,
+}
+
+/// Which of a task's texts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextField {
+    Title,
+    #[default]
+    Notes,
+}
+
+impl TextField {
+    fn of(self, task: &Task) -> &str {
+        match self {
+            TextField::Title => &task.summary,
+            TextField::Notes => task.description.as_deref().unwrap_or_default(),
+        }
+    }
+
+    /// What an edit sets this text to, if it sets it.
+    fn set_by(self, edit: &Edit) -> Option<&str> {
+        match (self, edit) {
+            (TextField::Title, Edit::Summary(text)) => Some(text),
+            (TextField::Notes, Edit::Description(text)) => Some(text.as_deref().unwrap_or("")),
+            _ => None,
+        }
+    }
+}
+
+/// A title or notes that a task lost, whole, as a row of the log keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    pub field: TextField,
+    pub uid: String,
+    pub text: String,
+}
+
+/// The `data` of a `title-replaced` row.
+#[derive(Serialize, Deserialize)]
+struct ReplacedTitle {
+    uid: String,
+    title: String,
+}
+
+impl Replaced {
+    const TITLE: &str = "title-replaced";
+
+    /// `None` for a row that keeps no text.
+    pub fn of(row: &LogRow) -> Option<Replaced> {
+        if let Some(ReplacedNotes { uid, notes, .. }) = ReplacedNotes::of(row) {
+            return Some(Replaced {
+                field: TextField::Notes,
+                uid,
+                text: notes,
+            });
+        }
+        let data = row.data.as_deref().filter(|_| row.kind == Self::TITLE)?;
+        let ReplacedTitle { uid, title } = serde_json::from_str(data).ok()?;
+        Some(Replaced {
+            field: TextField::Title,
+            uid,
+            text: title,
+        })
+    }
+
+    pub fn edit(&self) -> Edit {
+        match self.field {
+            TextField::Title => Edit::Summary(self.text.clone()),
+            TextField::Notes => Edit::Description(Some(self.text.clone())),
+        }
+    }
+
+    /// The kind and the data of its row.
+    fn kept_as(&self) -> (&'static str, String) {
+        let (uid, text) = (self.uid.clone(), self.text.clone());
+        let (kind, data) = match self.field {
+            TextField::Title => (
+                Self::TITLE,
+                serde_json::to_string(&ReplacedTitle { uid, title: text }),
+            ),
+            TextField::Notes => (
+                ReplacedNotes::KIND,
+                serde_json::to_string(&ReplacedNotes {
+                    // No issue had a part in it.
+                    number: 0,
+                    uid,
+                    notes: text,
+                }),
+            ),
+        };
+        (kind, data.expect("plain data"))
+    }
 }
 
 /// How the wait of a link's list for its repo's new name ended.
@@ -757,7 +850,12 @@ impl Store {
         )?;
         let absorbed = twin.as_ref().map(|t| t.href.clone());
         let here: Vec<Waiting> = existing.into_iter().chain(twin).collect();
-        let (edits, ics, task) = self.rebased(&ical, &here, now)?;
+        let Rebased {
+            edits,
+            ics,
+            task,
+            lost,
+        } = self.rebased(&ical, &here, now)?;
         let moved = moved_to
             .map(|to| {
                 let there = std::slice::from_ref(&to);
@@ -792,9 +890,15 @@ impl Store {
             params![href, list, task.uid, etag, data, edits, ics],
         )?;
         write_derived(&tx, href, &task, self.zone)?;
-        if let Some(((edits, ics, task), to)) = moved {
-            write_base(&tx, &to, data, &edits, &ics)?;
-            write_derived(&tx, &to, &task, self.zone)?;
+        let to_go = "SELECT deleted FROM tasks WHERE href = ?1";
+        let deleted: bool = tx.query_row(to_go, [href], |r| r.get(0))?;
+        if !deleted {
+            keep_texts(&tx, list, &task, &lost, now)?;
+        }
+        if let Some((there, to)) = moved {
+            write_base(&tx, &to, data, &there.edits, &there.ics)?;
+            write_derived(&tx, &to, &there.task, self.zone)?;
+            keep_texts(&tx, list, &there.task, &there.lost, now)?;
         }
         tx.commit()?;
         Ok(true)
@@ -898,7 +1002,8 @@ impl Store {
             self.not_uploaded(href)?;
             return Ok(false);
         }
-        if found.is_none() && !deleted {
+        let went_back = found.is_none() && !deleted;
+        if went_back {
             found = self.waiting(
                 "uid = ?2 AND deleted = 1 AND etag IS NOT NULL AND NOT EXISTS
                  (SELECT 1 FROM tasks WHERE uid = ?2 AND href != ?1 AND deleted = 0)",
@@ -924,10 +1029,21 @@ impl Store {
             false => (waiting.href.clone(), found.href.clone()),
         };
         let base = found.base.clone();
-        let (edits, ics, task) = self.rebased(&Ical::parse(&base), &[waiting, found], now)?;
+        let Rebased {
+            edits,
+            ics,
+            task,
+            lost,
+        } = self.rebased(&Ical::parse(&base), &[waiting, found], now)?;
         let tx = self.conn.transaction()?;
         write_base(&tx, &to, &base, &edits, &ics)?;
         write_derived(&tx, &to, &task, self.zone)?;
+        let in_list = "SELECT list FROM tasks WHERE href = ?1";
+        let list: String = tx.query_row(in_list, [&to], |r| r.get(0))?;
+        // What an old file says was here before the edits.
+        if !went_back {
+            keep_texts(&tx, &list, &task, &lost, now)?;
+        }
         hand_over_reminders(&tx, &from, &to)?;
         match moves_on {
             true => mark_deleted(&tx, &from)?,
@@ -971,12 +1087,7 @@ impl Store {
 
     /// A row's edits, object and task once the server has `ical`: the edits
     /// it does not show yet, on top of it.
-    fn rebased(
-        &self,
-        ical: &Ical,
-        waiting: &[Waiting],
-        now: DateTime<Utc>,
-    ) -> Result<(String, String, Task)> {
+    fn rebased(&self, ical: &Ical, waiting: &[Waiting], now: DateTime<Utc>) -> Result<Rebased> {
         let parsed = |ical: &Ical| {
             Task::from_ical(ical).ok_or_else(|| StoreError::Corrupt("not a task".into()))
         };
@@ -993,7 +1104,12 @@ impl Store {
         }
         let edits = serde_json::to_string(&edits).expect("edits serialize");
         let task = parsed(&rebased)?;
-        Ok((edits, rebased.to_string(), task))
+        Ok(Rebased {
+            edits,
+            ics: rebased.to_string(),
+            lost: unseen_texts(waiting, &server, &task),
+            task,
+        })
     }
 
     // -- events: read-only, the server's copy and nothing else ---------------
@@ -1899,6 +2015,40 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Write down a text that a task is about to lose; the id of its row.
+    pub fn log_replaced(&self, list: &str, old: &Replaced, text: &str, by: &str) -> Result<i64> {
+        let (kind, data) = old.kept_as();
+        self.gh_log_add(&NewLog {
+            at: Utc::now(),
+            repo: "",
+            list: Some(list),
+            kind,
+            text,
+            data: Some(&data),
+            by,
+        })
+    }
+
+    /// The id of the log's newest row, 0 when it has none.
+    pub fn log_end(&self) -> Result<i64> {
+        let newest = "SELECT COALESCE(MAX(id), 0) FROM gh_log";
+        Ok(self.conn.query_row(newest, [], |r| r.get(0))?)
+    }
+
+    /// The texts that syncs replaced since the log ended at `end`, with their
+    /// rows, oldest first.
+    pub fn replaced_since(&self, end: i64) -> Result<Vec<(i64, Replaced)>> {
+        if self.log_end()? <= end {
+            return Ok(Vec::new());
+        }
+        let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
+        let mut rows = self.gh_log_recent(Some(""), kept)?;
+        rows.retain(|r| r.id > end && r.by == "auto");
+        rows.reverse();
+        let texts = rows.iter().filter_map(|r| Some((r.id, Replaced::of(r)?)));
+        Ok(texts.collect())
+    }
+
     /// Change what a row says it is, e.g. an intent (`list-renaming`) that
     /// has been carried out (`list-renamed`). Whether the row was there.
     pub fn gh_log_retag(&self, id: i64, kind: &str, text: &str) -> Result<bool> {
@@ -2183,6 +2333,85 @@ struct Waiting {
     href: String,
     base: String,
     edits: Vec<Edit>,
+}
+
+/// What a row holds once the server has another copy.
+struct Rebased {
+    edits: String,
+    ics: String,
+    task: Task,
+    /// The server's texts that the edits replace.
+    lost: Vec<Replaced>,
+}
+
+/// The title and notes on the server that the edits in `waiting` replace,
+/// making the task `shown`, though whoever made those edits had not seen
+/// them: the copy they were made on has another. A text that was typed here
+/// is not one of these. It got there with an upload whose answer was lost.
+fn unseen_texts(waiting: &[Waiting], server: &Task, shown: &Task) -> Vec<Replaced> {
+    // A server may add a trailing blank or write the line ends its own way.
+    let same = |a: &str, b: &str| plain_lines(a).trim_end() == plain_lines(b).trim_end();
+    let mut lost = Vec::new();
+    for field in [TextField::Title, TextField::Notes] {
+        let there = field.of(server);
+        if there.trim().is_empty() || same(there, field.of(shown)) {
+            continue;
+        }
+        let typed = |w: &Waiting| -> Vec<String> {
+            let texts = w.edits.iter().filter_map(|e| field.set_by(e));
+            texts.map(str::to_string).collect()
+        };
+        let unseen = |w: &Waiting| {
+            let base = Task::from_ical(&Ical::parse(&w.base));
+            !typed(w).is_empty() && base.is_some_and(|b| !same(there, field.of(&b)))
+        };
+        let from_here = waiting.iter().flat_map(typed).any(|t| same(&t, there));
+        if !from_here && waiting.iter().any(unseen) {
+            lost.push(Replaced {
+                field,
+                uid: server.uid.clone(),
+                text: there.to_string(),
+            });
+        }
+    }
+    lost
+}
+
+/// Write the texts that `task` in `list` loses to the log, from where they
+/// can be put back (#83).
+fn keep_texts(
+    conn: &Connection,
+    list: &str,
+    task: &Task,
+    lost: &[Replaced],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    for old in lost {
+        let (kind, data) = old.kept_as();
+        let text = match old.field {
+            TextField::Title => format!(
+                "the title {:?}, changed elsewhere, gave way to {:?} from here",
+                old.text, task.summary
+            ),
+            TextField::Notes => format!(
+                "the notes of {:?}, changed elsewhere, gave way to those from here",
+                task.summary
+            ),
+        };
+        insert_log(
+            conn,
+            &NewLog {
+                at: now,
+                repo: "",
+                list: Some(list),
+                kind,
+                text: &text,
+                data: Some(&data),
+                by: "auto",
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// A task as an edit leaves it: its row's list, and what the row will hold.

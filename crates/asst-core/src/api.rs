@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::github::FollowRename;
-use crate::store::{Block, Query, Row};
+use crate::store::{Block, Query, Row, TextField};
 use crate::task::Task;
 use crate::time::{Trigger, When};
 
@@ -80,12 +80,13 @@ pub trait Asst {
     fn links(&self) -> zbus::Result<String>;
     /// `owner/repo` (any case; `""` for every repo), how many rows at most
     /// (the log keeps 500) → `[store::LogRow]`, newest first: what asstd
-    /// changed or decided about a link by itself, and why.
+    /// changed or decided about a link by itself, and why, and with `""` the
+    /// texts that a sync replaced (`text_replaced`).
     fn link_log(&self, repo: &str, limit: u32) -> zbus::Result<String>;
-    /// The id of a `notes-replaced` row of that log → `RestoredNotes`: its
-    /// task gets the notes the row keeps, and the ones it had are kept in a
-    /// row of their own. An error, and nothing changed, when the row or the
-    /// task is not there.
+    /// The id of a `notes-replaced` or `title-replaced` row of that log →
+    /// `RestoredNotes`: its task gets the text the row keeps, and the one it
+    /// had is kept in a row of its own. An error, and nothing changed, when
+    /// the row or the task is not there.
     fn restore_notes(&self, row: i64) -> zbus::Result<String>;
     /// → `Settings`
     fn settings(&self) -> zbus::Result<String>;
@@ -100,6 +101,10 @@ pub trait Asst {
     fn status_changed(&self, status: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn login_done(&self, ok: bool, message: &str) -> zbus::Result<()>;
+    /// `ReplacedText`: a sync found a title or notes changed elsewhere where
+    /// others had been typed here in the meantime, and those won.
+    #[zbus(signal)]
+    fn text_replaced(&self, replaced: &str) -> zbus::Result<()>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,13 +199,26 @@ pub struct PendingRename {
     pub since: DateTime<Utc>,
 }
 
-/// What putting notes back from the log did.
+/// A text of a task that was changed elsewhere and replaced from here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacedText {
+    /// The log row that keeps it, for `restore_notes`.
+    pub row: i64,
+    /// The task's.
+    pub uid: String,
+    pub field: TextField,
+    pub text: String,
+}
+
+/// What putting notes or a title back from the log did.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RestoredNotes {
     pub task: TaskView,
-    /// False when the task had these very notes already.
+    #[serde(default)]
+    pub field: TextField,
+    /// False when the task had this very text already.
     pub changed: bool,
-    /// The log row that keeps the notes the task had until now, if any.
+    /// The log row that keeps the text the task had until now, if any.
     pub kept: Option<i64>,
 }
 
