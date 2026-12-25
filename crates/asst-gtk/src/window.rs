@@ -193,8 +193,9 @@ pub enum Msg {
     Complete(String),
     Reopen(String),
     Edit(String, Box<Change>),
-    /// The title or notes typed in the open task.
-    Typed(String, Box<Change>),
+    /// The title or notes typed in the open task: its href, and its UID,
+    /// which asstd finds it by. A move to another list changes the href.
+    Typed(String, String, Box<Change>),
     EditMany(Vec<(String, Change)>),
     /// New custom-order numbers after a drag.
     Reorder(Vec<(String, i64)>),
@@ -1509,10 +1510,10 @@ impl Component for Window {
                     );
                 }
             }
-            Msg::Typed(href, change) => {
+            Msg::Typed(href, uid, change) => {
                 self.apply_typed(&href, &change);
                 sender.oneshot_command(async move {
-                    let r = client::edit(&href, &change).await.map(|_| ());
+                    let r = client::edit(&uid, &change).await.map(|_| ());
                     Cmd::Typed(href, change, r)
                 });
             }
@@ -3351,10 +3352,10 @@ impl Window {
         let Some(href) = self.editing.take() else {
             return false;
         };
-        for (h, change) in w.editor.close() {
+        for (h, uid, change) in w.editor.close() {
             // Into the row now, to the daemon next.
             self.apply_typed(&h, &change);
-            sender.input(Msg::Typed(h, Box::new(change)));
+            sender.input(Msg::Typed(h, uid, Box::new(change)));
         }
         self.cursor = Some(href);
         self.shown = 0;

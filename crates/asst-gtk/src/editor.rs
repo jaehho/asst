@@ -726,10 +726,10 @@ impl Editor {
         ));
     }
 
-    /// The title as typed, when something was typed and it differs from the
-    /// task's: a field that was merely focused doesn't undo a change that
+    /// The title as typed, with the href and the UID of its task, when
+    /// something was typed and it differs from the task's: a field that was merely focused doesn't undo a change that
     /// came from another device meanwhile.
-    fn title_edit(&self) -> Option<(String, Change)> {
+    fn title_edit(&self) -> Option<(String, String, Change)> {
         if let Some(id) = self.title_timer.take() {
             id.remove();
         }
@@ -748,10 +748,10 @@ impl Editor {
             summary: Some(text),
             ..Change::default()
         };
-        Some((t.href, change))
+        Some((t.href, t.task.uid, change))
     }
 
-    fn notes_edit(&self) -> Option<(String, Change)> {
+    fn notes_edit(&self) -> Option<(String, String, Change)> {
         if let Some(id) = self.notes_timer.take() {
             id.remove();
         }
@@ -769,18 +769,18 @@ impl Editor {
             description: Some(new),
             ..Change::default()
         };
-        Some((t.href, change))
+        Some((t.href, t.task.uid, change))
     }
 
     fn save_title(&self) {
-        if let Some((href, change)) = self.title_edit() {
-            self.tx.emit(Msg::Typed(href, Box::new(change)));
+        if let Some((href, uid, change)) = self.title_edit() {
+            self.tx.emit(Msg::Typed(href, uid, Box::new(change)));
         }
     }
 
     fn save_notes(&self) {
-        if let Some((href, change)) = self.notes_edit() {
-            self.tx.emit(Msg::Typed(href, Box::new(change)));
+        if let Some((href, uid, change)) = self.notes_edit() {
+            self.tx.emit(Msg::Typed(href, uid, Box::new(change)));
         }
     }
 
@@ -817,13 +817,13 @@ impl Editor {
 
     /// Send what is still waiting on a pause in typing.
     pub fn flush(&self) {
-        for (href, change) in self.pending_edits() {
-            self.tx.emit(Msg::Typed(href, Box::new(change)));
+        for (href, uid, change) in self.pending_edits() {
+            self.tx.emit(Msg::Typed(href, uid, Box::new(change)));
         }
     }
 
     /// What is still waiting on a pause in typing, as edits to send.
-    fn pending_edits(&self) -> Vec<(String, Change)> {
+    fn pending_edits(&self) -> Vec<(String, String, Change)> {
         self.title_edit()
             .into_iter()
             .chain(self.notes_edit())
@@ -831,7 +831,7 @@ impl Editor {
     }
 
     /// Let go of the task, handing back the typing not saved yet.
-    pub fn close(&self) -> Vec<(String, Change)> {
+    pub fn close(&self) -> Vec<(String, String, Change)> {
         let edits = self.pending_edits();
         *self.task.borrow_mut() = None;
         edits
