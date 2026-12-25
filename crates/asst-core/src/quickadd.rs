@@ -388,7 +388,9 @@ fn match_at(
             return Some((1, Hit::Alarm(AlarmSpec::AtDue)));
         }
         let rest = Tok::new(rest, 0..0);
-        if let Some(d) = short_duration(&rest.lower) {
+        if let Some(d) = short_duration(&rest.lower)
+            && now.checked_sub_signed(d).is_some_and(|at| in_years(&at))
+        {
             return Some((1, Hit::Alarm(AlarmSpec::Before(d))));
         }
         if let Some((_, time)) = time_at(&[rest], 0, false) {
@@ -399,7 +401,21 @@ fn match_at(
     if let Some(hit) = repeat_at(toks, i, now) {
         return Some(hit);
     }
-    date_phrase_at(toks, i, now)
+    date_phrase_at(toks, i, now).filter(|(_, hit)| match hit {
+        Hit::Date {
+            exact: Some(at), ..
+        } => in_years(at),
+        Hit::Date { day: Some(day), .. } => YEARS.contains(&day.year()),
+        _ => true,
+    })
+}
+
+/// The years a date can be in: iCalendar writes four digits, and a time late
+/// in 9999 here is in 10000 in UTC.
+const YEARS: Range<i32> = 1..9999;
+
+fn in_years(at: &DateTime<Tz>) -> bool {
+    YEARS.contains(&at.naive_utc().year())
 }
 
 fn find_list(name: &str, lists: &[String], whole_only: &[String]) -> Option<String> {
@@ -424,13 +440,13 @@ fn find_list(name: &str, lists: &[String], whole_only: &[String]) -> Option<Stri
 fn short_duration(s: &str) -> Option<Duration> {
     let digits = s.find(|c: char| !c.is_ascii_digit())?;
     let n: i64 = s[..digits].parse().ok()?;
-    Some(match &s[digits..] {
-        "m" | "min" | "mins" => Duration::minutes(n),
-        "h" | "hr" | "hrs" => Duration::hours(n),
-        "d" => Duration::days(n),
-        "w" => Duration::weeks(n),
-        _ => return None,
-    })
+    match &s[digits..] {
+        "m" | "min" | "mins" => Duration::try_minutes(n),
+        "h" | "hr" | "hrs" => Duration::try_hours(n),
+        "d" => Duration::try_days(n),
+        "w" => Duration::try_weeks(n),
+        _ => None,
+    }
 }
 
 fn weekday(s: &str) -> Option<Weekday> {
@@ -621,10 +637,14 @@ fn day_at(toks: &[Tok], i: usize, today: NaiveDate) -> Option<(usize, NaiveDate)
                 other => other.parse().ok()?,
             };
             let date = match toks.get(i + 2)?.lower.as_str() {
-                "day" | "days" | "d" => today + Duration::days(n),
-                "week" | "weeks" | "w" => today + Duration::weeks(n),
-                "month" | "months" => today.checked_add_months(chrono::Months::new(n as u32))?,
-                "year" | "years" => today.with_year(today.year() + n as i32)?,
+                "day" | "days" | "d" => today.checked_add_signed(Duration::try_days(n)?)?,
+                "week" | "weeks" | "w" => today.checked_add_signed(Duration::try_weeks(n)?)?,
+                "month" | "months" => {
+                    today.checked_add_months(chrono::Months::new(n.try_into().ok()?))?
+                }
+                "year" | "years" => {
+                    today.with_year(today.year().checked_add(n.try_into().ok()?)?)?
+                }
                 _ => return None,
             };
             return Some((3, date));
@@ -687,7 +707,7 @@ fn date_phrase_at(toks: &[Tok], i: usize, now: DateTime<Tz>) -> Option<(usize, H
                 Hit::Date {
                     day: None,
                     time: None,
-                    exact: Some(now + d),
+                    exact: Some(now.checked_add_signed(d)?),
                 },
             ));
         }
@@ -696,8 +716,8 @@ fn date_phrase_at(toks: &[Tok], i: usize, now: DateTime<Tz>) -> Option<(usize, H
             toks.get(i + 2),
         ) {
             let d = match unit.lower.as_str() {
-                "minute" | "minutes" | "min" | "mins" => Some(Duration::minutes(n)),
-                "hour" | "hours" | "hr" | "hrs" => Some(Duration::hours(n)),
+                "minute" | "minutes" | "min" | "mins" => Some(Duration::try_minutes(n)?),
+                "hour" | "hours" | "hr" | "hrs" => Some(Duration::try_hours(n)?),
                 _ => None,
             };
             if let Some(d) = d {
@@ -706,7 +726,7 @@ fn date_phrase_at(toks: &[Tok], i: usize, now: DateTime<Tz>) -> Option<(usize, H
                     Hit::Date {
                         day: None,
                         time: None,
-                        exact: Some(now + d),
+                        exact: Some(now.checked_add_signed(d)?),
                     },
                 ));
             }
@@ -1218,6 +1238,54 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_number_too_big_for_a_date_stays_in_the_title() {
+        for text in [
+            "x in 200000000 days",
+            "x in 99999999999999999 days",
+            "x in 9999999 weeks",
+            "x in 4294967297 months",
+            "x in 99999999 years",
+            "x in -99999999 years",
+            "x in 99999999999999999 hours",
+            "x in 99999999999 hours",
+            "x in 99999999999999999m",
+            "x 9/20/262142",
+            "x 12/31/9999",
+            "x !99999999999999999m",
+            "x !99999999d",
+            "x !99999999999w",
+        ] {
+            let r = p(text);
+            assert_eq!(
+                (r.summary.as_str(), r.due, r.alarm),
+                (text, None, None),
+                "{text}"
+            );
+        }
+        let r = p("x fri !99999999d");
+        assert_eq!(
+            (r.summary.as_str(), r.due),
+            ("x !99999999d", Some(date(9, 18)))
+        );
+        assert_eq!(p("x in 3 months").due, Some(date(12, 14)));
+        assert_eq!(
+            p("x in 90000 hours").due,
+            Some(When::local(
+                NaiveDate::from_ymd_opt(2036, 12, 20)
+                    .unwrap()
+                    .and_hms_opt(9, 0, 0)
+                    .unwrap(),
+                now().timezone(),
+            )),
+            "far off, but a date"
+        );
+        assert_eq!(p("x 1/2/1 !9999d").alarm, None, "before the year 1");
+        let r = p("x every 4000000000 days at 9am");
+        assert_eq!(r.due, Some(at(9, 15, 9, 0)));
+        assert!(p("x every 60000 years at 9am").due.is_some());
     }
 
     #[test]

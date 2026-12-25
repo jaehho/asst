@@ -321,11 +321,12 @@ fn location_valarm(a: &LocationAlarm) -> Component {
     alarm
 }
 
-/// When a trigger goes off, given the date a relative one hangs on.
+/// When a trigger goes off, given the date a relative one hangs on. None
+/// without that date, or for a time further off than dates go.
 pub fn trigger_instant(trigger: &Trigger, due: Option<&When>, local: Tz) -> Option<DateTime<Utc>> {
     match trigger {
         Trigger::Absolute { at } => Some(*at),
-        Trigger::Relative { offset, .. } => due.map(|w| alarm_base(w, local) + *offset),
+        Trigger::Relative { offset, .. } => alarm_base(due?, local).checked_add_signed(*offset),
     }
 }
 
