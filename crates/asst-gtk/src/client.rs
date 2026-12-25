@@ -322,6 +322,27 @@ pub async fn create_list(spec: &ListSpec) -> Result<ListView> {
     )
 }
 
+/// Make a list and move the task at `href` into it. One turn, so quitting
+/// waits for the move too. The list, and how the move went.
+pub fn create_list_for(
+    spec: &ListSpec,
+    href: &str,
+) -> impl Future<Output = Result<(ListView, Result<TaskView>)>> + Send + use<> {
+    let turn = alone();
+    let spec = serde_json::to_string(spec).expect("spec serializes");
+    let href = href.to_string();
+    async move {
+        let _turn = turn.await;
+        let list: ListView = read(&send::<_, String>("CreateList", spec).await?)?;
+        let into = raw(&Change {
+            list: Some(list.href.clone()),
+            ..Change::default()
+        });
+        let moved = send::<_, String>("Edit", (href, into)).await;
+        Ok((list, moved.and_then(|t| read(&t))))
+    }
+}
+
 pub async fn update_list(href: &str, change: &ListChange) -> Result<ListView> {
     json(
         proxy()

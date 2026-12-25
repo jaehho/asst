@@ -495,7 +495,10 @@ pub enum Cmd {
         client::Result<ListView>,
         client::Result<String>,
     ),
-    ListMade(client::Result<ListView>, Then),
+    /// The add card's.
+    ListMade(client::Result<ListView>),
+    /// A new list and the task moved into it.
+    MovedToNew(client::Result<(ListView, client::Result<TaskView>)>),
     /// A task's iCalendar object, to save.
     Ics(String, client::Result<String>),
     /// Places found for a location reminder's search.
@@ -786,6 +789,10 @@ fn add_toast(w: &Widgets, toast: adw::Toast) {
         toast.set_priority(adw::ToastPriority::High);
     }
     w.toasts.add_toast(toast);
+}
+
+fn moved_to(task: &str, list: &str) -> String {
+    format!("Moved {} to {list}", quoted(task))
 }
 
 fn quoted(s: &str) -> String {
@@ -1714,11 +1721,7 @@ impl Component for Window {
                 };
                 let moved = client::edit(&href, &change);
                 sender.oneshot_command(async move {
-                    Cmd::Toast(
-                        moved
-                            .await
-                            .map(|_| format!("Moved {} to {name}", quoted(&summary))),
-                    )
+                    Cmd::Toast(moved.await.map(|_| moved_to(&summary, &name)))
                 });
             }
             Msg::DropTask(href, nav) => {
@@ -2054,14 +2057,19 @@ impl Component for Window {
             }
             Msg::MakeList(name, then) => {
                 let color = ui::unused_color(self.lists.iter().map(|l| l.color.as_deref()));
-                sender.oneshot_command(async move {
-                    let made = client::create_list(&ListSpec {
-                        name,
-                        color: Some(color.to_string()),
-                    })
-                    .await;
-                    Cmd::ListMade(made, then)
-                });
+                let spec = ListSpec {
+                    name,
+                    color: Some(color.to_string()),
+                };
+                match then {
+                    Then::AddCard => sender.oneshot_command(async move {
+                        Cmd::ListMade(client::create_list(&spec).await)
+                    }),
+                    Then::Move(href) => {
+                        let made = client::create_list_for(&spec, &href);
+                        sender.oneshot_command(async move { Cmd::MovedToNew(made.await) });
+                    }
+                }
             }
             Msg::EditList(href) => {
                 if let Some(l) = self.lists.iter().find(|l| l.href == href) {
@@ -2923,15 +2931,22 @@ impl Component for Window {
                 Ok(_) => {}
                 Err(e) => toast(w, &e),
             },
-            Cmd::ListMade(result, then) => match result {
+            Cmd::MovedToNew(result) => match result {
+                Ok((list, moved)) => {
+                    match moved {
+                        Ok(t) => toast(w, &moved_to(&t.task.summary, &list.name)),
+                        Err(e) => toast(w, &e),
+                    }
+                    self.reload(&sender);
+                }
+                Err(e) => toast(w, &e),
+            },
+            Cmd::ListMade(result) => match result {
                 Ok(l) => {
                     if !self.lists.iter().any(|x| x.href == l.href) {
                         self.lists.push(l.clone());
                     }
-                    match then {
-                        Then::AddCard => w.add_card.list_made(&l),
-                        Then::Move(href) => sender.input(Msg::Move(href, l.href.clone())),
-                    }
+                    w.add_card.list_made(&l);
                     self.reload(&sender);
                 }
                 Err(e) => {
