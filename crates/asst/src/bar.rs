@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use asst_core::api::{AsstProxy, StatusView, SyncState, TaskView, query};
+use asst_core::api::{
+    AsstProxy, RESTART_GRACE, StatusView, SyncState, TaskView, ask, describe, query,
+};
 use asst_core::fmt;
 use asst_core::store::View;
 use chrono::{DateTime, Utc};
@@ -35,13 +37,11 @@ fn print(line: &Line) {
     }
 }
 
-async fn render(proxy: &AsstProxy<'_>) -> anyhow::Result<Line> {
-    let tasks: Vec<TaskView> = serde_json::from_str(
-        &proxy
-            .tasks(&serde_json::to_string(&query(View::Today))?)
-            .await?,
-    )?;
-    let status: StatusView = serde_json::from_str(&proxy.status().await?)?;
+/// What asstd says now. `start` it when it is not running.
+async fn render(proxy: &AsstProxy<'_>, start: bool) -> anyhow::Result<Line> {
+    let today = serde_json::to_string(&query(View::Today))?;
+    let tasks: Vec<TaskView> = serde_json::from_str(&ask(proxy, "Tasks", &today, start).await?)?;
+    let status: StatusView = serde_json::from_str(&ask(proxy, "Status", &(), start).await?)?;
     let fallback = asst_core::time::local_zone();
     Ok(line(&tasks, &status, Utc::now(), fallback))
 }
@@ -105,20 +105,29 @@ fn line(tasks: &[TaskView], status: &StatusView, now: DateTime<Utc>, fallback: T
     }
 }
 
+fn offline(e: &anyhow::Error) -> Line {
+    let why = e
+        .downcast_ref::<zbus::Error>()
+        .map_or_else(|| e.to_string(), describe);
+    Line {
+        text: String::new(),
+        alt: "offline",
+        class: "offline",
+        tooltip: format!("asst: {}", escape(&why)),
+    }
+}
+
 pub async fn run() -> anyhow::Result<()> {
     loop {
         if let Err(e) = follow().await {
-            print(&Line {
-                text: String::new(),
-                alt: "offline",
-                class: "offline",
-                tooltip: format!("asst: {}", escape(&e.to_string())),
-            });
+            print(&offline(&e));
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 
+/// Print a line for each change until the bus is gone. Only the first line
+/// starts asstd: from then on it is asked when it is there.
 async fn follow() -> anyhow::Result<()> {
     let conn = zbus::Connection::session().await?;
     let proxy = AsstProxy::new(&conn).await?;
@@ -126,12 +135,21 @@ async fn follow() -> anyhow::Result<()> {
     let mut status = proxy.receive_status_changed().await?;
     let mut owner = proxy.inner().receive_owner_changed().await?;
     let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let mut start = true;
     loop {
-        print(&render(&proxy).await?);
+        let now = render(&proxy, std::mem::take(&mut start)).await;
+        print(&now.unwrap_or_else(|e| offline(&e)));
         tokio::select! {
             Some(_) = changed.next() => {}
             Some(_) = status.next() => {}
-            Some(_) = owner.next() => {}
+            new = owner.next() => match new {
+                Some(Some(_)) => {}
+                // One restarted on purpose is back at once.
+                Some(None) => {
+                    let _ = tokio::time::timeout(RESTART_GRACE, owner.next()).await;
+                }
+                None => anyhow::bail!("the session bus is gone"),
+            },
             _ = tick.tick() => {}
         }
         // Coalesce a burst of signals.
@@ -153,6 +171,7 @@ mod tests {
             pending: 0,
             zone: zone.into(),
             location: None,
+            fault: None,
         }
     }
 

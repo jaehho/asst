@@ -18,6 +18,7 @@ use chrono_tz::Tz;
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk::{self, glib, pango};
+use serde::{Deserialize, Serialize};
 
 use crate::model::{self, End, Freq, REPEAT_PRESETS, Repeat, WEEK, capitalize};
 use crate::ui::{self, Item};
@@ -46,7 +47,7 @@ pub fn now() -> DateTime<Tz> {
     Utc::now().with_timezone(&zone())
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Schedule {
     pub due: Option<When>,
     pub rrule: Option<String>,

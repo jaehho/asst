@@ -1146,6 +1146,11 @@ fn print_status(style: &Style, s: &StatusView) {
     if let Some(why) = &s.location {
         println!("Location reminders: {}", style.yellow(why));
     }
+    if let Some(f) = s.recent_fault(chrono::Utc::now()) {
+        let ended = style.yellow(&format!("ended by a fault {}", out::ago(f.at)));
+        println!("asstd: {ended} (journalctl --user -u asstd)");
+        println!("  {}", style.dim(&f.what));
+    }
     if s.pending > 0 {
         println!(
             "{} change{} waiting to be sent",

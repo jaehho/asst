@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use asst_core::api::{
-    Added, Change, LinkView, ListChange, ListSpec, ListView, Settings, SettingsChange, StatusView,
-    SyncState, TaskView, query,
+    Added, Change, LinkView, ListChange, ListSpec, ListView, RESTART_GRACE, Settings,
+    SettingsChange, StatusView, SyncState, TaskView, query,
 };
 use asst_core::fmt;
 use asst_core::store::{Query, View};
@@ -50,9 +50,9 @@ const GLIDE_MS: u32 = 260;
 const UNDO_SECS: u32 = 6;
 
 /// How long quitting waits for asstd to answer what was sent.
-const QUIT_WAIT: Duration = Duration::from_secs(5);
+pub const QUIT_WAIT: Duration = Duration::from_secs(5);
 /// How long it then takes to send what was still in line, no answers awaited.
-const LEAVE_WAIT: Duration = Duration::from_secs(1);
+pub const LEAVE_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -495,7 +495,10 @@ pub enum Cmd {
         client::Result<ListView>,
         client::Result<String>,
     ),
-    ListMade(client::Result<ListView>, Then),
+    /// The add card's.
+    ListMade(client::Result<ListView>),
+    /// A new list and the task moved into it.
+    MovedToNew(client::Result<(ListView, client::Result<TaskView>)>),
     /// A task's iCalendar object, to save.
     Ics(String, client::Result<String>),
     /// Places found for a location reminder's search.
@@ -512,6 +515,9 @@ enum Refocus {
     Row,
     /// The title of the task open in place.
     Editor,
+    /// The column and none of its rows: the open task's card went away without
+    /// him, and the letters he was typing are for no other task (#88).
+    Column,
 }
 
 /// The last build of the view, in the terms animations compare against.
@@ -565,6 +571,9 @@ pub struct Window {
     prefs: Prefs,
     zone: Tz,
     cursor: Option<String>,
+    /// With no cursor: how many rows stand before the place it had, where `j`
+    /// and `k` go on from.
+    gap: Option<usize>,
     /// The task open in place.
     editing: Option<String>,
     /// Grow the editor into its card once the next rebuild has placed it.
@@ -780,6 +789,10 @@ fn add_toast(w: &Widgets, toast: adw::Toast) {
         toast.set_priority(adw::ToastPriority::High);
     }
     w.toasts.add_toast(toast);
+}
+
+fn moved_to(task: &str, list: &str) -> String {
+    format!("Moved {} to {list}", quoted(task))
 }
 
 fn quoted(s: &str) -> String {
@@ -1085,6 +1098,7 @@ impl Component for Window {
             add_card.on_create_list(move |name| tx.emit(Msg::MakeList(name, Then::AddCard)));
         }
         add_card.set_defaults(prefs.default_priority, prefs.read_dates);
+        let unread = add_card.take_from_disk();
 
         // View options: sort, show completed, priorities.
         {
@@ -1215,7 +1229,13 @@ impl Component for Window {
                                             out.emit(Cmd::LoginDone(a.ok, a.message.to_string()));
                                         }
                                     }
-                                    Some(_) = owner.next() => { out.emit(Cmd::Changed); }
+                                    Some(new) = owner.next() => {
+                                        if new.is_none() {
+                                            // One restarted on purpose is back at once.
+                                            let _ = tokio::time::timeout(RESTART_GRACE, owner.next()).await;
+                                        }
+                                        out.emit(Cmd::Changed);
+                                    }
                                     else => break,
                                 }
                             }
@@ -1276,6 +1296,7 @@ impl Component for Window {
             prefs,
             zone: pickers::zone(),
             cursor: None,
+            gap: None,
             editing: None,
             expand: false,
             folding: None,
@@ -1339,6 +1360,18 @@ impl Component for Window {
             widgets.window.connect_map(move |_| {
                 if let Some(old) = old.take() {
                     tx.emit(Msg::SidebarMigrated(old));
+                }
+            });
+        }
+        if let Some(said) = unread {
+            let toast = adw::Toast::builder()
+                .title(glib::markup_escape_text(&said))
+                .timeout(10)
+                .build();
+            let (toast, toasts) = (Cell::new(Some(toast)), widgets.toasts.clone());
+            widgets.window.connect_map(move |_| {
+                if let Some(toast) = toast.take() {
+                    toasts.add_toast(toast);
                 }
             });
         }
@@ -1447,6 +1480,7 @@ impl Component for Window {
                         let _ = w.add_card.save_draft();
                     }
                     self.cursor = None;
+                    self.gap = None;
                     if self.select_mode {
                         self.select_mode = false;
                         self.selected.clear();
@@ -1466,7 +1500,11 @@ impl Component for Window {
                 w.scroller.grab_focus();
             }
             Msg::ToggleSidebar => w.outer.set_show_sidebar(!w.outer.shows_sidebar()),
-            Msg::Refresh => self.reload(&sender),
+            // Try Again.
+            Msg::Refresh => {
+                client::reads_start(true);
+                self.reload(&sender);
+            }
             // The now-line and the tracked lane both follow the clock.
             // Rebuild only when the clock or the blocks actually moved:
             // tearing the Day column down every minute is the flash.
@@ -1706,11 +1744,7 @@ impl Component for Window {
                 };
                 let moved = client::edit(&href, &change);
                 sender.oneshot_command(async move {
-                    Cmd::Toast(
-                        moved
-                            .await
-                            .map(|_| format!("Moved {} to {name}", quoted(&summary))),
-                    )
+                    Cmd::Toast(moved.await.map(|_| moved_to(&summary, &name)))
                 });
             }
             Msg::DropTask(href, nav) => {
@@ -1913,7 +1947,9 @@ impl Component for Window {
             }
             Msg::AddText(text) => {
                 self.show_add(w, &sender, None);
-                w.add_card.fill(&text);
+                if w.add_card.fill(&text) {
+                    toast(w, "What was in the card is kept for when you leave it");
+                }
                 return;
             }
             Msg::Paste => {
@@ -2046,14 +2082,19 @@ impl Component for Window {
             }
             Msg::MakeList(name, then) => {
                 let color = ui::unused_color(self.lists.iter().map(|l| l.color.as_deref()));
-                sender.oneshot_command(async move {
-                    let made = client::create_list(&ListSpec {
-                        name,
-                        color: Some(color.to_string()),
-                    })
-                    .await;
-                    Cmd::ListMade(made, then)
-                });
+                let spec = ListSpec {
+                    name,
+                    color: Some(color.to_string()),
+                };
+                match then {
+                    Then::AddCard => sender.oneshot_command(async move {
+                        Cmd::ListMade(client::create_list(&spec).await)
+                    }),
+                    Then::Move(href) => {
+                        let made = client::create_list_for(&spec, &href);
+                        sender.oneshot_command(async move { Cmd::MovedToNew(made.await) });
+                    }
+                }
             }
             Msg::EditList(href) => {
                 if let Some(l) = self.lists.iter().find(|l| l.href == href) {
@@ -2543,8 +2584,12 @@ impl Component for Window {
         _root: &adw::ApplicationWindow,
     ) {
         let tx: Tx = sender.input_sender().clone();
+        if let Cmd::Added(_, sent, Ok(_)) = &cmd {
+            w.add_card.taken(sent);
+        }
         match cmd {
             Cmd::Loaded(generation, result) => {
+                client::reads_start(false);
                 // Read before a typed edit landed, it would put the old words
                 // back; the answer to that edit loads again.
                 if generation != self.load_generation || w.editor.sending() {
@@ -2553,7 +2598,7 @@ impl Component for Window {
                 match result {
                     Ok(l) => {
                         self.error = None;
-                        self.loaded = true;
+                        let first = !std::mem::replace(&mut self.loaded, true);
                         self.lists = l.lists;
                         self.open = l.open;
                         if let Some(Settings { .. }) = &self.settings {}
@@ -2569,6 +2614,9 @@ impl Component for Window {
                             &self.prefs.archived,
                             self.prefs.sunday_first,
                         );
+                        if first {
+                            w.add_card.send_waiting();
+                        }
                         // The view saved on quitting may be the inbox list.
                         self.nav = model::canonical_nav(self.nav.clone(), &self.lists);
                         if let Nav::List(href) = &self.nav
@@ -2845,7 +2893,9 @@ impl Component for Window {
                     let said = if self.adding.is_none() {
                         format!("Not added, but kept in the add card: {e}")
                     } else if !shown {
-                        format!("{title} was not added, but comes back after this one: {e}")
+                        format!(
+                            "{title} was not added, but goes again when you leave the card: {e}"
+                        )
                     } else {
                         e
                     };
@@ -2920,15 +2970,22 @@ impl Component for Window {
                 Ok(_) => {}
                 Err(e) => toast(w, &e),
             },
-            Cmd::ListMade(result, then) => match result {
+            Cmd::MovedToNew(result) => match result {
+                Ok((list, moved)) => {
+                    match moved {
+                        Ok(t) => toast(w, &moved_to(&t.task.summary, &list.name)),
+                        Err(e) => toast(w, &e),
+                    }
+                    self.reload(&sender);
+                }
+                Err(e) => toast(w, &e),
+            },
+            Cmd::ListMade(result) => match result {
                 Ok(l) => {
                     if !self.lists.iter().any(|x| x.href == l.href) {
                         self.lists.push(l.clone());
                     }
-                    match then {
-                        Then::AddCard => w.add_card.list_made(&l),
-                        Then::Move(href) => sender.input(Msg::Move(href, l.href.clone())),
-                    }
+                    w.add_card.list_made(&l);
                     self.reload(&sender);
                 }
                 Err(e) => {
@@ -2969,6 +3026,7 @@ impl Component for Window {
                 Err(e) => toast(w, &e),
             },
             Cmd::Closed => {
+                w.add_card.keep_on_disk();
                 self.hidden.clear();
                 w.quitting.set(true);
                 w.tray = None;
@@ -3823,8 +3881,14 @@ impl Window {
             }
         };
         match key {
-            Key::Down if count > 0 => move_to(index.map_or(0, |i| (i + 1).min(count - 1)), self),
-            Key::Up if count > 0 => move_to(index.map_or(0, |i| i.saturating_sub(1)), self),
+            Key::Down if count > 0 => {
+                let next = index.map_or(self.gap.unwrap_or(0), |i| i + 1);
+                move_to(next.min(count - 1), self);
+            }
+            Key::Up if count > 0 => {
+                let from = index.or(self.gap).unwrap_or(0).min(count);
+                move_to(from.saturating_sub(1), self);
+            }
             Key::First if count > 0 => move_to(0, self),
             Key::Last if count > 0 => move_to(count - 1, self),
             Key::Down | Key::Up | Key::First | Key::Last => {}
@@ -4054,6 +4118,7 @@ impl Window {
             tray.set(tray::State {
                 overdue: counts.overdue,
                 today: counts.today - counts.overdue,
+                error: self.error.clone(),
             });
         }
         let split = self.prefs.split_lists(&self.lists, &self.nav);
@@ -4118,7 +4183,13 @@ impl Window {
                 || day.blocks.iter().any(|b| b.task.href == href)
                 || day.tray.iter().chain(&day.no_date).any(|t| t.href == href);
             if !here && !typing {
+                let chosen = self.cursor.take().filter(|c| *c != href);
                 self.close_editor(w, sender);
+                if chosen.is_some() {
+                    self.cursor = chosen;
+                } else {
+                    self.refocus = Refocus::Column;
+                }
             }
         }
 
@@ -4344,8 +4415,10 @@ impl Window {
             let on_no_date = focus
                 .as_ref()
                 .is_some_and(|f| f.widget_name() == plan::NO_DATE_TOGGLE);
-            let kept =
-                focus.filter(|f| f.is_ancestor(&w.editor.root) || f.is_ancestor(&w.add_card.root));
+            let kept = focus.filter(|f| {
+                (f.is_ancestor(&w.editor.root) && self.refocus != Refocus::Column)
+                    || f.is_ancestor(&w.add_card.root)
+            });
 
             // What changed since this view was last built moves; another
             // view, or the first with data, just fades in.
@@ -4435,12 +4508,21 @@ impl Window {
             }
             // A row that leaves under the cursor (checked off, moved to
             // another day) hands it to the one after, so a run of `x` or
-            // `m` goes down the list instead of stopping for a `j`.
+            // `m` goes down the list instead of stopping for a `j`. After an
+            // open card that went away by itself, only `j` or `k` goes on.
             if let Some(c) = &self.cursor {
+                self.gap = None;
                 let old: Vec<&str> = w.rows.iter().map(|(h, _)| h.as_str()).collect();
                 let new: Vec<&str> = built.rows.iter().map(|(h, _)| h.as_str()).collect();
                 if !new.contains(&c.as_str()) {
-                    self.cursor = model::cursor_after_leaving(&old, c, &new).map(str::to_string);
+                    if self.refocus == Refocus::Column {
+                        self.gap = model::gap_after_leaving(&old, c, &new)
+                            .filter(|_| self.built.nav.as_ref() == Some(&view));
+                        self.cursor = None;
+                    } else {
+                        self.cursor =
+                            model::cursor_after_leaving(&old, c, &new).map(str::to_string);
+                    }
                 }
             }
             w.rows = built.rows;
@@ -4486,6 +4568,8 @@ impl Window {
                     }
                 }
                 ui::lead_focus_to(&f, w.clamp.upcast_ref());
+            } else if refocus == Refocus::Column && had_focus && self.cursor.is_none() {
+                w.scroller.grab_focus();
             }
         }
 
