@@ -26,7 +26,7 @@ use relm4::{Component, ComponentParts, ComponentSender, RelmApp, adw};
 
 use crate::addcard::{AddCard, Target};
 use crate::content::{self, Opts};
-use crate::editor::Editor;
+use crate::editor::{Editor, TypedEdit, put_typed};
 use crate::model::{self, Counts, Data, LinkEdit, Nav, Quadrant, Sort, ViewOpts};
 use crate::motion;
 use crate::pickers::{self, DateOpts};
@@ -197,9 +197,10 @@ pub enum Msg {
     Complete(String),
     Reopen(String),
     Edit(String, Box<Change>),
-    /// The title or notes typed in the open task: its href, and its UID,
-    /// which asstd finds it by. A move to another list changes the href.
-    Typed(String, String, Box<Change>),
+    /// The title or notes typed in the open task.
+    Typed(Box<TypedEdit>),
+    /// Put back the words elsewhere that a typed edit replaced.
+    TakeBack(Box<TypedEdit>),
     EditMany(Vec<(String, Change)>),
     /// New custom-order numbers after a drag.
     Reorder(Vec<(String, i64)>),
@@ -472,7 +473,7 @@ pub enum Cmd {
     Refused(String, Option<Settings>),
     Toast(client::Result<String>),
     /// asstd's answer to `Msg::Typed`.
-    Typed(String, Box<Change>, client::Result<()>),
+    Typed(Box<TypedEdit>, client::Result<()>),
     /// A list was deleted on the server: its href, and what to say.
     ListDeleted(String, client::Result<String>),
     Completed(String, client::Result<TaskView>),
@@ -621,6 +622,7 @@ pub struct SignIn {
 pub struct Widgets {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
+    staying: Rc<RefCell<Vec<Staying>>>,
     outer: adw::OverlaySplitView,
     sidebar: Rc<Sidebar>,
     header_title: gtk::Label,
@@ -737,12 +739,58 @@ fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
 }
 
 fn toast(w: &Widgets, text: &str) {
-    w.toasts.add_toast(
+    add_toast(
+        w,
         adw::Toast::builder()
             .title(glib::markup_escape_text(text))
             .timeout(3)
             .build(),
     );
+}
+
+/// A toast that `stay` put up. It is made anew when the window hides, which
+/// dismisses them all.
+#[derive(Clone)]
+struct Staying {
+    toast: adw::Toast,
+    text: String,
+    button: &'static str,
+    act: Rc<dyn Fn()>,
+}
+
+/// A toast that is there until it is dismissed or its button is pressed.
+fn stay(w: &Widgets, text: &str, button: &'static str, act: impl Fn() + 'static) {
+    stay_with(w, text.to_string(), button, Rc::new(act));
+}
+
+fn stay_with(w: &Widgets, text: String, button: &'static str, act: Rc<dyn Fn()>) {
+    let toast = adw::Toast::builder()
+        .title(glib::markup_escape_text(&text))
+        .button_label(button)
+        .timeout(0)
+        .build();
+    {
+        let act = act.clone();
+        toast.connect_button_clicked(move |_| act());
+    }
+    let staying = w.staying.clone();
+    toast.connect_dismissed(move |t| staying.borrow_mut().retain(|s| s.toast != *t));
+    w.toasts.add_toast(toast.clone());
+    w.staying.borrow_mut().push(Staying {
+        toast,
+        text,
+        button,
+        act,
+    });
+}
+
+/// Over a toast that stays, which would hold the next ones back, a held
+/// delete's among them, and comes back after them.
+fn add_toast(w: &Widgets, toast: adw::Toast) {
+    if !w.staying.borrow().is_empty() {
+        toast.set_priority(adw::ToastPriority::High);
+    }
+    w.toasts.add_toast(toast);
 }
 
 fn quoted(s: &str) -> String {
@@ -1273,6 +1321,7 @@ impl Component for Window {
         let widgets = Widgets {
             window: window.clone(),
             toasts,
+            staying: Rc::default(),
             outer,
             sidebar,
             header_title,
@@ -1519,12 +1568,10 @@ impl Component for Window {
                     );
                 }
             }
-            Msg::Typed(href, uid, change) => {
-                self.apply_typed(&href, &change);
-                sender.oneshot_command(async move {
-                    let r = client::edit(&uid, &change).await.map(|_| ());
-                    Cmd::Typed(href, change, r)
-                });
+            Msg::Typed(edit) => self.send_typed(&sender, edit),
+            Msg::TakeBack(edit) => {
+                w.editor.take(&edit);
+                self.send_typed(&sender, edit);
             }
             Msg::Edit(href, change) => {
                 sender.oneshot_command(async move {
@@ -1590,7 +1637,7 @@ impl Component for Window {
                     let (tx, h) = (tx.clone(), href.clone());
                     toast.connect_dismissed(move |_| tx.emit(Msg::DeleteNow(h.clone())));
                 }
-                w.toasts.add_toast(toast);
+                add_toast(w, toast);
             }
             Msg::Undelete(href) => {
                 self.hidden.remove(&href);
@@ -2499,6 +2546,9 @@ impl Component for Window {
                         self.status = Some(l.status);
                         self.links = l.links;
                         self.settle();
+                        if let Some(href) = &self.editing {
+                            w.editor.read(self.find(href));
+                        }
                         w.add_card.set_lists(
                             &self.lists,
                             &self.prefs.archived,
@@ -2655,10 +2705,27 @@ impl Component for Window {
                     self.reload(&sender);
                 }
             },
-            Cmd::Typed(href, change, result) => {
-                w.editor.answered(&href, &change, result.is_ok());
-                if let Err(e) = result {
-                    toast(w, &e);
+            Cmd::Typed(edit, result) => {
+                let here = w.editor.answered(&edit, result.is_ok());
+                match result {
+                    Ok(()) => {
+                        if let Some(back) = edit.back() {
+                            let said = self.changed_too(&back);
+                            stay(w, &said, "Use the Other", move || {
+                                tx.emit(Msg::TakeBack(Box::new(back.clone())));
+                            });
+                        }
+                    }
+                    Err(e) if here => toast(w, &e),
+                    Err(_) => {
+                        let (window, text) = (w.window.downgrade(), edit.text());
+                        let said = format!("Not saved: {}", quoted(&text));
+                        stay(w, &said, "Copy Text", move || {
+                            if let Some(window) = window.upgrade() {
+                                window.clipboard().set_text(&text);
+                            }
+                        });
+                    }
                 }
                 self.reload(&sender);
             }
@@ -2701,7 +2768,7 @@ impl Component for Window {
                     let href = t.href.clone();
                     toast_widget
                         .connect_button_clicked(move |_| tx.emit(Msg::Reopen(href.clone())));
-                    w.toasts.add_toast(toast_widget);
+                    add_toast(w, toast_widget);
                 }
                 Err(e) => {
                     self.completing.remove(&href);
@@ -2727,7 +2794,7 @@ impl Component for Window {
                         .build();
                     let (tx, href) = (tx.clone(), t.href.clone());
                     toast.connect_button_clicked(move |_| tx.emit(Msg::Unadd(href.clone())));
-                    w.toasts.add_toast(toast);
+                    add_toast(w, toast);
                 }
                 Ok(a) => {
                     // Show where it went when that isn't this view.
@@ -3191,7 +3258,11 @@ impl Window {
         self.add_folding = false;
         self.add_once_loaded = false;
         self.close_editor(w, sender);
+        let staying = w.staying.take();
         w.toasts.dismiss_all();
+        for s in staying {
+            stay_with(w, s.text, s.button, s.act);
+        }
         w.window.set_visible(false);
     }
 
@@ -3357,10 +3428,10 @@ impl Window {
         let Some(href) = self.editing.take() else {
             return false;
         };
-        for (h, uid, change) in w.editor.close() {
+        for edit in w.editor.close() {
             // Into the row now, to the daemon next.
-            self.apply_typed(&h, &change);
-            sender.input(Msg::Typed(h, uid, Box::new(change)));
+            self.apply_typed(&edit);
+            sender.input(Msg::Typed(Box::new(edit)));
         }
         self.cursor = Some(href);
         self.shown = 0;
@@ -3369,20 +3440,36 @@ impl Window {
 
     /// Typed text into the copy rows are drawn from, ahead of the daemon's
     /// answer: a row rebuilt in between would flash the old words.
-    fn apply_typed(&mut self, href: &str, change: &Change) {
-        let Some(t) = self
-            .open
-            .iter_mut()
-            .chain(self.completed.iter_mut().flatten())
-            .find(|t| t.href == href)
-        else {
-            return;
-        };
-        if let Some(s) = &change.summary {
-            t.task.summary = s.clone();
+    fn apply_typed(&mut self, edit: &TypedEdit) {
+        let mut tasks = (self.open.iter_mut()).chain(self.completed.iter_mut().flatten());
+        if let Some(t) = tasks.find(|t| t.href == edit.href) {
+            put_typed(&mut t.task, &edit.change);
         }
-        if let Some(d) = &change.description {
-            t.task.description = d.clone();
+    }
+
+    fn send_typed(&mut self, sender: &ComponentSender<Self>, edit: Box<TypedEdit>) {
+        self.apply_typed(&edit);
+        sender.oneshot_command(async move {
+            let r = client::edit(&edit.uid, &edit.change).await.map(|_| ());
+            Cmd::Typed(edit, r)
+        });
+    }
+
+    /// That a field typed in here changed elsewhere too, to the words of
+    /// `other`.
+    fn changed_too(&self, other: &TypedEdit) -> String {
+        if other.change.summary.is_some() {
+            return format!(
+                "The title also changed elsewhere, to {}",
+                quoted(&other.text())
+            );
+        }
+        match self.find_uid(&other.uid) {
+            Some(t) => format!(
+                "The notes of {} also changed elsewhere",
+                quoted(&t.task.summary)
+            ),
+            None => "The notes also changed elsewhere".into(),
         }
     }
 
@@ -3472,7 +3559,7 @@ impl Window {
                         }
                     });
                 }
-                w.toasts.add_toast(toast_widget);
+                add_toast(w, toast_widget);
             }
             Batch::Complete => {
                 sender.oneshot_command(async move {
@@ -3614,7 +3701,7 @@ impl Window {
         if let Some(last) = self.edit_toast.replace(toast.clone()) {
             last.dismiss();
         }
-        w.toasts.add_toast(toast);
+        add_toast(w, toast);
     }
 
     /// An `edit_toast` whose Undo sends `undo`, which puts back that change
