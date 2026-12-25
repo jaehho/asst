@@ -8,14 +8,16 @@ use std::time::Duration;
 
 use asst_core::api::{
     AddSpec, Added, Change, Fault, LinkState, LinkView, ListChange, ListSpec, ListView,
-    PendingRename, RestoredNotes, Settings, SettingsChange, StatusView, SyncState, TaskView,
-    copy_source, short_ids,
+    PendingRename, ReplacedText, RestoredNotes, Settings, SettingsChange, StatusView, SyncState,
+    TaskView, copy_source, short_ids,
 };
 use asst_core::caldav::{self, Account, CalDav, RemoteError, RemoteList};
 use asst_core::config::{self, AccountConfig, Config};
 use asst_core::github::{self, ReplacedNotes};
 use asst_core::quickadd::{self, Kind, Reminder};
-use asst_core::store::{GH_LOG_KEEP, GhLinkRow, LogRow, Query, Row, Store, StoreError};
+use asst_core::store::{
+    GH_LOG_ALL, GhLinkRow, LogRow, Query, Replaced, Row, Store, StoreError, TextField,
+};
 use asst_core::sync::{self, Report, SyncError};
 use asst_core::task::{Edit, priority_from_level};
 use asst_core::time::{Trigger, When};
@@ -190,6 +192,8 @@ pub enum Event {
     Changed,
     Status(StatusView),
     LoginDone(bool, String),
+    /// What was typed here took the place of a text changed elsewhere.
+    TextReplaced(ReplacedText),
     /// Something to tell the person with a desktop notification, for what
     /// the daemon did without being asked.
     Notice {
@@ -201,10 +205,11 @@ pub enum Event {
 impl Daemon {
     pub fn new(
         config: Config,
-        store: Store,
+        mut store: Store,
         zone: Tz,
     ) -> (Arc<Daemon>, tokio::sync::mpsc::UnboundedReceiver<Event>) {
         let (events, rx) = tokio::sync::mpsc::unbounded_channel();
+        store.set_inbox(config.inbox.clone());
         let state = if config.account.is_some() {
             SyncState::Idle
         } else {
@@ -310,6 +315,23 @@ impl Daemon {
             summary: summary.to_string(),
             body: body.to_string(),
         });
+    }
+
+    /// Tell clients which texts were replaced since the log ended at `end`.
+    fn tell_replaced(&self, end: i64) {
+        match self.store().replaced_since(end) {
+            Ok(new) => {
+                for (row, Replaced { field, uid, text }) in new {
+                    self.emit(Event::TextReplaced(ReplacedText {
+                        row,
+                        uid,
+                        field,
+                        text,
+                    }));
+                }
+            }
+            Err(e) => log::warn!("reading the log: {e}"),
+        }
     }
 
     /// Tasks changed here: tell clients, rearm reminders, send soon.
@@ -469,7 +491,13 @@ impl Daemon {
             }
         };
         self.set_status(SyncState::Syncing, None, false);
-        match sync::sync(&self.store, &*remote).await {
+        let log_end = self.store().log_end();
+        let outcome = sync::sync(&self.store, &*remote).await;
+        // A sync that failed may have come this far.
+        if let Ok(end) = log_end {
+            self.tell_replaced(end);
+        }
+        match outcome {
             Ok(report) => {
                 if report.changed() {
                     self.emit(Event::Changed);
@@ -519,30 +547,15 @@ impl Daemon {
 
     // -- reads ------------------------------------------------------------------
 
-    /// Whether quick add files to this list when none is named: the one
-    /// `config.inbox` names, else a list called Inbox, else the first.
+    /// Whether quick add files to this list when none is named.
     pub fn is_inbox(&self, href: &str) -> bool {
-        self.inbox(&self.store()).as_deref() == Some(href)
-    }
-
-    fn inbox(&self, store: &Store) -> Option<String> {
-        let lists = store.lists().ok()?;
-        let writable = || lists.iter().filter(|l| l.writable);
-        match self.config().inbox {
-            Some(name) => store.find_list(&name).ok().map(|l| l.href),
-            None => None,
-        }
-        .or_else(|| {
-            writable()
-                .find(|l| l.name.eq_ignore_ascii_case("inbox"))
-                .map(|l| l.href.clone())
-        })
-        .or_else(|| writable().next().map(|l| l.href.clone()))
+        let inbox = self.store().inbox();
+        inbox.is_ok_and(|i| i.as_deref() == Some(href))
     }
 
     pub fn lists(&self) -> Result<Vec<ListView>> {
         let store = self.store();
-        let inbox = self.inbox(&store);
+        let inbox = store.inbox()?;
         let counts = store.counts()?;
         Ok(store
             .lists()?
@@ -801,8 +814,8 @@ impl Daemon {
             .or_else(|| parsed.as_ref().and_then(|p| p.list.clone()))
         {
             Some(l) => store.find_list(&l)?.href,
-            None => self
-                .inbox(&store)
+            None => store
+                .inbox()?
                 .ok_or_else(|| Error::Invalid("there are no lists yet; sync first".into()))?,
         };
         let row = store.create(&list, &edits, now)?;
@@ -1026,11 +1039,10 @@ impl Daemon {
 
     /// What asstd changed or decided about its links by itself, newest
     /// first: one repo's rows (named in any case) or, with `""`, every
-    /// repo's. The log keeps 500 rows, so no call gets more than that.
+    /// repo's and what syncs with the server replaced.
     pub fn link_log(&self, repo: &str, limit: u32) -> Result<Vec<LogRow>> {
         let repo = repo.trim();
-        let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
-        let rows = self.store().gh_log_recent(None, kept)?;
+        let rows = self.store().gh_log_recent(None, GH_LOG_ALL)?;
         Ok(rows
             .into_iter()
             .filter(|r| repo.is_empty() || r.repo.eq_ignore_ascii_case(repo))
@@ -1038,36 +1050,38 @@ impl Daemon {
             .collect())
     }
 
-    /// Give a task back the notes that a `notes-replaced` row of the log
-    /// keeps. The ones it has now go to the log first, so this is undone the
-    /// same way; the next pass gives the issue what the task then says.
+    /// Give a task back the notes or the title that a row of the log keeps
+    /// (`Replaced`). What it has now goes to the log first, so this is undone
+    /// the same way; the next pass gives an issue what the task then says.
     pub fn restore_notes(&self, id: i64) -> Result<RestoredNotes> {
         let mut store = self.store();
-        let kept = u32::try_from(GH_LOG_KEEP).unwrap_or(u32::MAX);
-        let rows = store.gh_log_recent(None, kept)?;
+        let rows = store.gh_log_recent(None, GH_LOG_ALL)?;
         let found = rows
             .iter()
             .find(|r| r.id == id)
-            .and_then(|r| Some((r, ReplacedNotes::of(r)?)));
+            .and_then(|r| Some((r, Replaced::of(r)?)));
         let Some((logged, old)) = found else {
             return Err(Error::Invalid(format!(
-                "the log has no replaced notes in row {id}"
+                "the log has no replaced notes or title in row {id}"
             )));
         };
         let row = match store.find(&old.uid) {
             Ok(row) if row.task.uid == old.uid => row,
             Ok(_) | Err(StoreError::NotFound(_) | StoreError::Ambiguous(..)) => {
                 return Err(Error::Invalid(format!(
-                    "the task those notes were in is gone; `asst projects log --notes {id}` \
-                     prints them"
+                    "the task that text was in is gone; `asst log --text {id}` prints it"
                 )));
             }
             Err(e) => return Err(e.into()),
         };
-        let now = row.task.description.clone().unwrap_or_default();
-        if now == old.notes {
+        let now = match old.field {
+            TextField::Title => row.task.summary.clone(),
+            TextField::Notes => row.task.description.clone().unwrap_or_default(),
+        };
+        if now == old.text {
             return Ok(RestoredNotes {
                 task: self.view(&store, row)?,
+                field: old.field,
                 changed: false,
                 kept: None,
             });
@@ -1076,33 +1090,36 @@ impl Daemon {
         if !list.writable {
             return Err(StoreError::ReadOnly(list.name).into());
         }
-        let kept = if now.trim().is_empty() {
-            None
-        } else {
-            let text = format!(
-                "replaced the notes of {:?} with those kept in row {id}",
-                row.task.summary
-            );
-            let lost = ReplacedNotes {
-                notes: now,
-                ..old.clone()
-            };
-            Some(crate::github::keep_notes(
-                &store,
-                &logged.repo,
-                &row.list,
-                &lost,
-                &text,
-                "cli",
-            )?)
+        let title = &row.task.summary;
+        let kept = match ReplacedNotes::of(logged) {
+            _ if now.trim().is_empty() => None,
+            Some(notes) => {
+                let text = format!("replaced the notes of {title:?} with those kept in row {id}");
+                let lost = ReplacedNotes {
+                    notes: now,
+                    ..notes
+                };
+                let repo = &logged.repo;
+                Some(crate::github::keep_notes(
+                    &store, repo, &row.list, &lost, &text, "cli",
+                )?)
+            }
+            None => {
+                let text = format!("replaced the title {title:?} with the one kept in row {id}");
+                let lost = Replaced {
+                    text: now,
+                    ..old.clone()
+                };
+                Some(store.log_replaced(&row.list, &lost, &text, "cli")?)
+            }
         };
-        let edit = Edit::Description(Some(old.notes));
-        let row = store.edit(&row.href, &[edit], Utc::now())?;
+        let row = store.edit(&row.href, &[old.edit()], Utc::now())?;
         let task = self.view(&store, row)?;
         drop(store);
         self.changed_locally();
         Ok(RestoredNotes {
             task,
+            field: old.field,
             changed: true,
             kept,
         })
@@ -1275,14 +1292,20 @@ impl Daemon {
 
     /// After a change to lists on the server: take its listing, tell clients.
     async fn lists_changed(&self, remote: &CalDav) -> Result<()> {
+        let known = self.store().list_hrefs()?;
         let lists = remote.lists().await.map_err(remote_error)?;
-        self.adopt_lists(&lists)
+        self.adopt_lists(&known, &lists)
     }
 
     /// The server's listing of lists, as just read, is the cache's: tell
-    /// clients, and sync soon.
-    pub fn adopt_lists(&self, lists: &[RemoteList]) -> Result<()> {
-        self.store().apply_lists(lists)?;
+    /// clients, and sync soon. `known` are the lists the cache had before the
+    /// listing was asked for (`Store::drop_lists`).
+    pub fn adopt_lists(&self, known: &HashSet<String>, lists: &[RemoteList]) -> Result<()> {
+        {
+            let mut store = self.store();
+            store.take_lists(lists)?;
+            store.drop_lists(lists, known, false, Utc::now())?;
+        }
         self.emit(Event::Changed);
         self.wake_reminder_loops();
         self.refresh_pending();
@@ -1407,6 +1430,7 @@ impl Daemon {
         };
         let before = self.config();
         let cfg = self.update_config(|cfg| apply_settings(cfg, change, inbox))?;
+        self.store().set_inbox(cfg.inbox.clone());
         if cfg.interval != before.interval {
             self.settings_changed.notify_one();
         }
@@ -1448,9 +1472,7 @@ impl Daemon {
     }
 
     fn reset_store(&self) -> Result<()> {
-        let mut store = self.store();
-        store.apply_lists(&[])?;
-        drop(store);
+        self.store().forget_lists()?;
         self.wake_github.notify_one();
         self.wake_reminder_loops();
         self.emit(Event::Changed);
@@ -1940,9 +1962,78 @@ mod tests {
         let daemon = two_lists();
         let woken = |n: &Notify| n.notified().now_or_never().is_some();
         assert!(!woken(&daemon.wake_reminders) && !woken(&daemon.wake_places));
-        daemon.adopt_lists(&[]).unwrap();
+        daemon.adopt_lists(&HashSet::new(), &[]).unwrap();
         assert!(woken(&daemon.wake_reminders), "the time reminders");
         assert!(woken(&daemon.wake_places), "the place reminders");
+    }
+
+    /// #83.
+    #[test]
+    fn a_text_replaced_by_a_sync_is_told_and_can_be_put_back() {
+        const HREF: &str = "/cal/home/a.ics";
+        let zone: Tz = "America/New_York".parse().unwrap();
+        let store = Store::in_memory(zone).unwrap();
+        let (daemon, mut events) = Daemon::new(Config::default(), store, zone);
+        let home = caldav::RemoteList {
+            href: "/cal/home/".into(),
+            name: "Home".into(),
+            color: None,
+            order: None,
+            sync_token: None,
+            ctag: None,
+            writable: true,
+        };
+        daemon.store().apply_lists(&[home]).unwrap();
+        let file = |title: &str, notes: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:a\r\nSUMMARY:{title}\r\n\
+                 DESCRIPTION:{notes}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let read = |etag: &str, data: &str| {
+            let mut s = daemon.store();
+            s.put_server("/cal/home/", HREF, etag, data, Utc::now())
+                .unwrap();
+        };
+        read("1", &file("Old", "old"));
+        let typed = [
+            Edit::Summary("Here".into()),
+            Edit::Description(Some("here".into())),
+        ];
+        daemon.store().edit(HREF, &typed, Utc::now()).unwrap();
+        let end = daemon.store().log_end().unwrap();
+        read("2", &file("Phone", "phone"));
+        daemon.tell_replaced(end);
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::TextReplaced(old) = event {
+                assert_eq!(old.uid, "a");
+                told.push(old);
+            }
+        }
+        let texts: Vec<_> = told.iter().map(|r| (r.field, r.text.as_str())).collect();
+        let want = [(TextField::Title, "Phone"), (TextField::Notes, "phone")];
+        assert_eq!(texts, want);
+
+        for (old, his) in told.iter().zip(["Here", "here"]) {
+            let done = daemon.restore_notes(old.row).unwrap();
+            assert_eq!((done.changed, done.field), (true, old.field));
+            assert!(!daemon.restore_notes(old.row).unwrap().changed);
+            let end = daemon.store().log_end().unwrap();
+            assert_eq!(done.kept, Some(end));
+            let kept = Replaced::of(&daemon.link_log("", 1).unwrap()[0]).unwrap();
+            assert_eq!((kept.field, kept.text.as_str()), (old.field, his));
+        }
+        let task = daemon.store().get(HREF).unwrap().unwrap().task;
+        assert_eq!(task.summary, "Phone");
+        assert_eq!(task.description.as_deref(), Some("phone"));
+        // What he puts back himself is no news.
+        daemon.tell_replaced(end);
+        while let Ok(event) = events.try_recv() {
+            if let Event::TextReplaced(old) = event {
+                assert!(told.contains(&old));
+            }
+        }
     }
 
     #[test]

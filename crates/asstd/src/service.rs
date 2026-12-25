@@ -200,6 +200,9 @@ impl Service {
 
     #[zbus(signal)]
     async fn login_done(emitter: &SignalEmitter<'_>, ok: bool, message: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn text_replaced(emitter: &SignalEmitter<'_>, replaced: &str) -> zbus::Result<()>;
 }
 
 /// Turn daemon events into signals, and notices into notifications.
@@ -232,6 +235,10 @@ pub async fn pump(conn: zbus::Connection, mut events: tokio::sync::mpsc::Unbound
                     .await
                 }
                 Event::LoginDone(ok, message) => Service::login_done(&emitter, ok, &message).await,
+                Event::TextReplaced(old) => {
+                    let old = serde_json::to_string(&old).unwrap_or_default();
+                    Service::text_replaced(&emitter, &old).await
+                }
                 Event::Notice { summary, body } => {
                     // Apart from the signals: no notification service must
                     // not hold them up.
