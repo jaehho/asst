@@ -3,7 +3,7 @@
 //! `no date`), `p1` to `p4` list tasks by priority, and what matched shows
 //! in bold, with the line of notes it was found in.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use asst_core::api::{ListView, TaskView, query};
@@ -413,10 +413,16 @@ pub fn open(
         })
     };
     fill(String::new());
-    {
-        let fill = fill.clone();
-        search.connect_search_changed(move |e| fill(e.text().to_string()));
-    }
+    // `search-changed` waits a moment for more keys, and Enter can come
+    // sooner. Filling twice for one text would lose the row chosen in it.
+    let filled = Rc::new(RefCell::new(String::new()));
+    let follow = move |e: &gtk::SearchEntry| {
+        let text = e.text().to_string();
+        if filled.replace(text.clone()) != text {
+            fill(text);
+        }
+    };
+    search.connect_search_changed(follow.clone());
     let activate = {
         let hits = hits.clone();
         let dialog = dialog.clone();
@@ -441,10 +447,13 @@ pub fn open(
         let results = results.clone();
         let activate = activate.clone();
         let dialog = dialog.clone();
-        search.connect_activate(move |_| match results.selected_row() {
-            Some(row) => activate(&row),
-            None => {
-                dialog.close();
+        search.connect_activate(move |e| {
+            follow(e);
+            match results.selected_row() {
+                Some(row) => activate(&row),
+                None => {
+                    dialog.close();
+                }
             }
         });
     }

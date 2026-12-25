@@ -13,7 +13,7 @@ use std::time::Duration;
 use asst_core::api::{Change, ListView, TaskView};
 use asst_core::fmt;
 use asst_core::nominatim::Place;
-use asst_core::task::priority_level;
+use asst_core::task::{Task, priority_level};
 use relm4::gtk::prelude::*;
 use relm4::gtk::{self, gdk, glib, pango};
 
@@ -36,8 +36,8 @@ pub struct Editor {
     lists: RefCell<Vec<ListView>>,
     sunday_first: Cell<bool>,
     check: gtk::CheckButton,
-    title: gtk::TextView,
-    notes: gtk::TextView,
+    title: Field,
+    notes: Field,
     date: gtk::MenuButton,
     date_icon: gtk::Image,
     date_label: gtk::Label,
@@ -60,16 +60,205 @@ pub struct Editor {
     places: Rc<RefCell<Vec<Place>>>,
     /// Setting fields from the task, not the user changing them.
     loading: Cell<bool>,
-    title_timer: RefCell<Option<glib::SourceId>>,
-    notes_timer: RefCell<Option<glib::SourceId>>,
-    /// Typed here and not in the task yet, so nothing may load over it.
-    title_typed: Cell<bool>,
-    notes_typed: Cell<bool>,
     /// Typed edits asstd has not answered yet.
     sending: Cell<usize>,
     /// An input method is composing in the title or the notes.
     composing: Cell<bool>,
 }
+
+/// Text typed in the open card, on its way to asstd.
+#[derive(Debug, Clone)]
+pub struct TypedEdit {
+    pub href: String,
+    /// What asstd finds the task by: a move to another list, here or on the
+    /// phone, changes the href.
+    pub uid: String,
+    pub change: Change,
+    /// What the field came to say elsewhere meanwhile, which this replaces.
+    pub other: Option<Change>,
+}
+
+impl TypedEdit {
+    pub fn text(&self) -> String {
+        words_in(&self.change)
+    }
+
+    /// The edit that puts back what this one replaced.
+    pub fn back(&self) -> Option<TypedEdit> {
+        Some(TypedEdit {
+            change: self.other.clone()?,
+            other: None,
+            ..self.clone()
+        })
+    }
+}
+
+/// The text a typed change saves.
+fn words_in(change: &Change) -> String {
+    (change.summary.clone())
+        .or_else(|| change.description.clone().flatten())
+        .unwrap_or_default()
+}
+
+/// A typed change put into a copy of its task.
+pub fn put_typed(t: &mut Task, change: &Change) {
+    if let Some(s) = &change.summary {
+        t.summary = s.clone();
+    }
+    if let Some(d) = &change.description {
+        t.description = d.clone();
+    }
+}
+
+/// What a field is about to do with its text.
+#[derive(Debug, PartialEq)]
+enum ToSend {
+    Nothing,
+    Text,
+    /// The task's text is no longer what the typing started from.
+    Over,
+}
+
+/// Whether `text` needs sending: typed on top of `start`, for a task that
+/// says `now` (none when that is not known).
+fn send(text: &str, start: &str, now: Option<&str>) -> ToSend {
+    match now {
+        _ if text == start => ToSend::Nothing,
+        Some(now) if now == text => ToSend::Nothing,
+        Some(now) if now != start => ToSend::Over,
+        _ => ToSend::Text,
+    }
+}
+
+/// The title or the notes.
+struct Field {
+    view: gtk::TextView,
+    timer: RefCell<Option<glib::SourceId>>,
+    /// How long after the last key it is saved.
+    pause: Duration,
+    /// Its text as it is saved.
+    words: fn(&str) -> String,
+    of: fn(&Task) -> String,
+    change: fn(String) -> Change,
+    /// Whether it may be saved empty.
+    optional: bool,
+    /// Typed here and not in the task yet, so nothing may load over it.
+    typed: Cell<bool>,
+    /// The saved words that what is typed started from.
+    start: RefCell<String>,
+    /// The words last sent, until asstd answers.
+    sent: RefCell<Option<String>>,
+    /// asstd refused this text, and the task was not read since: the window's
+    /// copy has the text in it, so what asstd has is not known.
+    refused: Cell<bool>,
+    /// Refused text went again once. After that it waits for Enter, more
+    /// typing or the card closing.
+    again: Cell<bool>,
+}
+
+impl Field {
+    fn title(view: gtk::TextView) -> Field {
+        Field {
+            view,
+            timer: RefCell::default(),
+            pause: Duration::from_millis(800),
+            words: title_words,
+            of: |t| title_words(&t.summary),
+            change: |s| Change {
+                summary: Some(s),
+                ..Change::default()
+            },
+            optional: false,
+            typed: Cell::default(),
+            start: RefCell::default(),
+            sent: RefCell::default(),
+            refused: Cell::default(),
+            again: Cell::default(),
+        }
+    }
+
+    fn notes(view: gtk::TextView) -> Field {
+        Field {
+            pause: Duration::from_millis(1000),
+            words: notes_words,
+            of: |t| notes_words(t.description.as_deref().unwrap_or("")),
+            change: |s| Change {
+                description: Some(Some(s).filter(|s| !s.is_empty())),
+                ..Change::default()
+            },
+            optional: true,
+            ..Field::title(view)
+        }
+    }
+
+    fn saved(&self) -> String {
+        (self.words)(&text_of(&self.view))
+    }
+
+    fn stop_timer(&self) {
+        if let Some(id) = self.timer.take() {
+            id.remove();
+        }
+    }
+
+    fn started_from(&self, words: String) {
+        self.typed.set(false);
+        *self.start.borrow_mut() = words;
+        *self.sent.borrow_mut() = None;
+        self.refused.set(false);
+        self.again.set(false);
+    }
+
+    /// What was typed, once, as the change to send.
+    fn edit(&self, t: &TaskView) -> Option<TypedEdit> {
+        self.stop_timer();
+        let text = self.saved();
+        if !self.typed.get() || (text.is_empty() && !self.optional) {
+            return None;
+        }
+        let now = (self.of)(&t.task);
+        let start = (self.sent.borrow().clone()).unwrap_or_else(|| self.start.borrow().clone());
+        let known = !self.refused.get();
+        let send = send(&text, &start, known.then_some(now.as_str()));
+        self.typed.set(false);
+        if send == ToSend::Nothing {
+            return None;
+        }
+        *self.sent.borrow_mut() = Some(text.clone());
+        Some(TypedEdit {
+            href: t.href.clone(),
+            uid: t.task.uid.clone(),
+            change: (self.change)(text),
+            other: (send == ToSend::Over).then(|| (self.change)(now)),
+        })
+    }
+
+    fn answered(&self, change: &Change, taken: bool) {
+        let words = words_in(change);
+        let typed_here = self.sent.borrow().is_some();
+        // Else later text is still on its way.
+        if self.sent.borrow().as_ref() == Some(&words) {
+            *self.sent.borrow_mut() = None;
+            // Text refused just before may have marked it.
+            if taken && self.saved() == words {
+                self.typed.set(false);
+            }
+        }
+        if taken {
+            // The words of "Use the Other" are not in the field while an
+            // input method holds it.
+            if typed_here {
+                *self.start.borrow_mut() = words;
+            }
+            self.again.set(false);
+        } else {
+            self.typed.set(true);
+        }
+        self.refused.set(!taken);
+    }
+}
+
+const FIELDS: [fn(&Editor) -> &Field; 2] = [|e| &e.title, |e| &e.notes];
 
 fn text_of(view: &gtk::TextView) -> String {
     let b = view.buffer();
@@ -248,8 +437,8 @@ impl Editor {
             lists: RefCell::default(),
             sunday_first: Cell::new(false),
             check,
-            title,
-            notes,
+            title: Field::title(title),
+            notes: Field::notes(notes),
             date,
             date_icon,
             date_label,
@@ -267,10 +456,6 @@ impl Editor {
             place_results: Rc::default(),
             places: Rc::default(),
             loading: Cell::new(false),
-            title_timer: RefCell::default(),
-            notes_timer: RefCell::default(),
-            title_typed: Cell::default(),
-            notes_typed: Cell::default(),
             sending: Cell::default(),
             composing: Cell::default(),
         });
@@ -316,17 +501,20 @@ impl Editor {
             });
         }
 
-        // Title: saved a moment after typing stops; Enter saves and closes,
-        // Tab goes on to the notes.
-        {
-            let schedule = self.with(|e| {
+        // Each field is saved a moment after typing in it stops.
+        for field in FIELDS {
+            let schedule = self.with(move |e| {
                 if !e.loading.get() {
-                    e.title_typed.set(true);
-                    e.schedule_title();
+                    field(e).typed.set(true);
+                    e.schedule(field);
                 }
             });
-            self.title.buffer().connect_changed(move |_| schedule());
+            field(self)
+                .view
+                .buffer()
+                .connect_changed(move |_| schedule());
         }
+        // The title: Enter saves and closes, Tab goes on to the notes.
         {
             let keys = gtk::EventControllerKey::new();
             keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -337,17 +525,17 @@ impl Editor {
                 };
                 match key {
                     gdk::Key::Return | gdk::Key::KP_Enter => {
-                        e.save_title();
+                        e.save(&e.title);
                         e.tx.emit(Msg::CloseEditor);
                     }
                     gdk::Key::Tab if !state.contains(gdk::ModifierType::SHIFT_MASK) => {
-                        e.notes.grab_focus();
+                        e.notes.view.grab_focus();
                     }
                     _ => return glib::Propagation::Proceed,
                 }
                 glib::Propagation::Stop
             });
-            self.title.add_controller(keys);
+            self.title.view.add_controller(keys);
         }
         {
             let keys = gtk::EventControllerKey::new();
@@ -371,7 +559,7 @@ impl Editor {
                 }
                 glib::Propagation::Stop
             });
-            self.notes.add_controller(keys);
+            self.notes.view.add_controller(keys);
         }
         {
             // The pickers, from the keyboard.
@@ -394,18 +582,9 @@ impl Editor {
             });
             self.root.add_controller(keys);
         }
-        {
-            let schedule = self.with(|e| {
-                if !e.loading.get() {
-                    e.notes_typed.set(true);
-                    e.schedule_notes();
-                }
-            });
-            self.notes.buffer().connect_changed(move |_| schedule());
-        }
         // The view holds off rebuilding while a field is typed in; leaving
         // one lets it catch up.
-        for view in [&self.title, &self.notes] {
+        for view in [&self.title.view, &self.notes.view] {
             let focus = gtk::EventControllerFocus::new();
             // A composition ends with the keyboard's stay in the field, which
             // an input method need not say.
@@ -645,8 +824,8 @@ impl Editor {
     pub fn typing(&self) -> bool {
         let focus = self.root.root().and_then(|r| r.focus());
         focus.is_some_and(|f| {
-            f == *self.title.upcast_ref::<gtk::Widget>()
-                || f == *self.notes.upcast_ref::<gtk::Widget>()
+            f == *self.title.view.upcast_ref::<gtk::Widget>()
+                || f == *self.notes.view.upcast_ref::<gtk::Widget>()
         })
     }
 
@@ -689,112 +868,54 @@ impl Editor {
 
     /// The title, with the cursor after the text.
     pub fn focus(&self) {
-        let buffer = self.title.buffer();
+        let buffer = self.title.view.buffer();
         buffer.place_cursor(&buffer.end_iter());
-        self.title.grab_focus();
+        self.title.view.grab_focus();
     }
 
-    fn schedule_title(self: &Rc<Self>) {
-        if let Some(id) = self.title_timer.take() {
-            id.remove();
-        }
+    fn schedule(self: &Rc<Self>, field: fn(&Editor) -> &Field) {
+        let f = field(self);
+        f.stop_timer();
         let weak = Rc::downgrade(self);
-        *self.title_timer.borrow_mut() = Some(glib::timeout_add_local_once(
-            Duration::from_millis(800),
-            move || {
-                if let Some(e) = weak.upgrade() {
-                    e.title_timer.take();
-                    e.save_title();
-                }
-            },
-        ));
+        *f.timer.borrow_mut() = Some(glib::timeout_add_local_once(f.pause, move || {
+            if let Some(e) = weak.upgrade() {
+                field(&e).timer.take();
+                e.save(field(&e));
+            }
+        }));
     }
 
-    fn schedule_notes(self: &Rc<Self>) {
-        if let Some(id) = self.notes_timer.take() {
-            id.remove();
+    /// Send what was typed in a field; with nothing to send, it takes what
+    /// changed elsewhere meanwhile.
+    fn save(&self, field: &Field) {
+        match self.edit(field) {
+            Some(edit) => self.tx.emit(Msg::Typed(Box::new(edit))),
+            None => self.load_text(),
         }
-        let weak = Rc::downgrade(self);
-        *self.notes_timer.borrow_mut() = Some(glib::timeout_add_local_once(
-            Duration::from_millis(1000),
-            move || {
-                if let Some(e) = weak.upgrade() {
-                    e.notes_timer.take();
-                    e.save_notes();
-                }
-            },
-        ));
     }
 
-    /// The title as typed, when something was typed and it differs from the
-    /// task's: a field that was merely focused doesn't undo a change that
-    /// came from another device meanwhile.
-    fn title_edit(&self) -> Option<(String, Change)> {
-        if let Some(id) = self.title_timer.take() {
-            id.remove();
-        }
+    fn edit(&self, field: &Field) -> Option<TypedEdit> {
         let t = self.task.borrow().clone()?;
-        let text = title_words(&text_of(&self.title));
-        if !self.title_typed.get() || text.is_empty() {
-            return None;
-        }
-        self.title_typed.set(false);
-        if text == t.task.summary {
-            return None;
-        }
+        let edit = field.edit(&t)?;
         self.sending.set(self.sending.get() + 1);
-        self.remember(|t| t.task.summary = text.clone());
-        let change = Change {
-            summary: Some(text),
-            ..Change::default()
-        };
-        Some((t.href, change))
+        self.remember(&edit.change);
+        Some(edit)
     }
 
-    fn notes_edit(&self) -> Option<(String, Change)> {
-        if let Some(id) = self.notes_timer.take() {
-            id.remove();
-        }
-        let t = self.task.borrow().clone()?;
-        if !self.notes_typed.replace(false) {
-            return None;
-        }
-        let new = Some(notes_words(&text_of(&self.notes))).filter(|s| !s.trim().is_empty());
-        if new == t.task.description {
-            return None;
-        }
-        self.sending.set(self.sending.get() + 1);
-        self.remember(|t| t.task.description = new.clone());
-        let change = Change {
-            description: Some(new),
-            ..Change::default()
-        };
-        Some((t.href, change))
-    }
-
-    fn save_title(&self) {
-        if let Some((href, change)) = self.title_edit() {
-            self.tx.emit(Msg::Typed(href, Box::new(change)));
-        }
-    }
-
-    fn save_notes(&self) {
-        if let Some((href, change)) = self.notes_edit() {
-            self.tx.emit(Msg::Typed(href, Box::new(change)));
-        }
-    }
-
-    /// Note an edit on the shown copy, so a second save doesn't repeat it
-    /// before the daemon's answer arrives.
-    fn remember(&self, f: impl FnOnce(&mut TaskView)) {
+    /// Note an edit on the shown copy, before the daemon's answer arrives.
+    fn remember(&self, change: &Change) {
         if let Some(t) = self.task.borrow_mut().as_mut() {
-            f(t);
+            put_typed(&mut t.task, change);
         }
     }
 
-    /// Typing not saved yet.
-    pub fn has_pending(&self) -> bool {
-        self.title_typed.get() || self.notes_typed.get() || self.sending()
+    /// The field a typed change is for.
+    fn field(&self, change: &Change) -> &Field {
+        if change.summary.is_some() {
+            &self.title
+        } else {
+            &self.notes
+        }
     }
 
     /// Whether typed text is on its way: a copy of the tasks that arrives
@@ -803,35 +924,74 @@ impl Editor {
         self.sending.get() > 0
     }
 
-    /// asstd's answer to a typed edit. Text it refused is still only here:
-    /// it stays in the field, and goes again with Enter or on closing.
-    pub fn answered(&self, href: &str, change: &Change, taken: bool) {
+    /// asstd's answer to a typed edit, and whether its task is still open
+    /// here. Text it refused then stays in the field.
+    pub fn answered(&self, edit: &TypedEdit, taken: bool) -> bool {
         self.sending.set(self.sending.get().saturating_sub(1));
-        if !taken && self.href().as_deref() == Some(href) {
-            self.title_typed
-                .set(self.title_typed.get() || change.summary.is_some());
-            self.notes_typed
-                .set(self.notes_typed.get() || change.description.is_some());
+        let here = self.href().as_ref() == Some(&edit.href);
+        if here {
+            self.field(&edit.change).answered(&edit.change, taken);
         }
+        here
+    }
+
+    /// The tasks were read, the open one as `t` unless it is gone: text
+    /// refused before goes again, once.
+    pub fn read(&self, t: Option<&TaskView>) {
+        if let Some(t) = t {
+            *self.task.borrow_mut() = Some(t.clone());
+        }
+        for field in [&self.title, &self.notes] {
+            if field.refused.get() {
+                field.refused.set(t.is_none());
+                if !field.again.replace(true) {
+                    self.save(field);
+                }
+            }
+        }
+    }
+
+    /// The words of `edit` in place of what is typed, about to be sent. The
+    /// edit that puts back what they replace: the open card's text, saved or
+    /// not, or what `task` says.
+    pub fn take(&self, edit: &TypedEdit, task: Option<&TaskView>) -> Option<TypedEdit> {
+        let field = self.field(&edit.change);
+        let now = if self.href().as_ref() == Some(&edit.href) {
+            let now = field.saved();
+            field.stop_timer();
+            field.typed.set(false);
+            field.refused.set(false);
+            self.remember(&edit.change);
+            self.load_text();
+            Some(now)
+        } else {
+            task.map(|t| (field.of)(&t.task))
+        };
+        self.sending.set(self.sending.get() + 1);
+        let now = now.filter(|now| *now != edit.text() && (field.optional || !now.is_empty()))?;
+        Some(TypedEdit {
+            change: (field.change)(now),
+            ..edit.clone()
+        })
     }
 
     /// Send what is still waiting on a pause in typing.
     pub fn flush(&self) {
-        for (href, change) in self.pending_edits() {
-            self.tx.emit(Msg::Typed(href, Box::new(change)));
+        for edit in self.pending_edits() {
+            self.tx.emit(Msg::Typed(Box::new(edit)));
         }
     }
 
     /// What is still waiting on a pause in typing, as edits to send.
-    fn pending_edits(&self) -> Vec<(String, Change)> {
-        self.title_edit()
+    fn pending_edits(&self) -> Vec<TypedEdit> {
+        [&self.title, &self.notes]
             .into_iter()
-            .chain(self.notes_edit())
+            .filter_map(|field| self.edit(field))
             .collect()
     }
 
     /// Let go of the task, handing back the typing not saved yet.
-    pub fn close(&self) -> Vec<(String, Change)> {
+    pub fn close(&self) -> Vec<TypedEdit> {
         let edits = self.pending_edits();
         *self.task.borrow_mut() = None;
         edits
@@ -851,11 +1011,13 @@ impl Editor {
         if same {
             self.load_text();
         } else {
-            self.title_typed.set(false);
-            self.notes_typed.set(false);
+            for field in [&self.title, &self.notes] {
+                field.started_from((field.of)(&t.task));
+            }
             self.loading.set(true);
-            self.title.buffer().set_text(&t.task.summary);
+            self.title.view.buffer().set_text(&t.task.summary);
             self.notes
+                .view
                 .buffer()
                 .set_text(t.task.description.as_deref().unwrap_or(""));
             self.loading.set(false);
@@ -979,28 +1141,22 @@ impl Editor {
                 .is_some_and(|f| f == v.upcast_ref::<gtk::Widget>())
         };
         // An emptied title is never sent, so once left it is the task's again.
-        if !typing_in(&self.title) && title_words(&text_of(&self.title)).is_empty() {
-            self.title_typed.set(false);
+        if !typing_in(&self.title.view) && self.title.saved().is_empty() {
+            self.title.typed.set(false);
         }
         let title = t.task.summary.as_str();
         let notes = t.task.description.as_deref().unwrap_or("");
         self.loading.set(true);
-        for (view, typed, words, saved) in [
-            (
-                &self.title,
-                &self.title_typed,
-                title,
-                title_words as fn(&str) -> String,
-            ),
-            (&self.notes, &self.notes_typed, notes, notes_words),
-        ] {
+        for (field, words) in [(&self.title, title), (&self.notes, notes)] {
+            let view = &field.view;
             let typing = typing_in(view);
             // Setting the text would end a composition and lose it.
-            if typed.get() || (typing && self.composing.get()) {
+            if field.typed.get() || field.refused.get() || (typing && self.composing.get()) {
                 continue;
             }
+            field.started_from((field.of)(&t.task));
             let shown = text_of(view);
-            if shown == words || (typing && saved(&shown) == saved(words)) {
+            if shown == words || (typing && (field.words)(&shown) == (field.words)(words)) {
                 continue;
             }
             // Space typed last is not saved, but the next word follows it.
@@ -1021,16 +1177,16 @@ impl Editor {
 
     /// Replace the title or the notes as if typed, for scripted checks.
     pub fn type_title(&self, text: &str) {
-        self.title.buffer().set_text(text);
+        self.title.view.buffer().set_text(text);
     }
 
     pub fn type_notes(&self, text: &str) {
-        self.notes.buffer().set_text(text);
+        self.notes.view.buffer().set_text(text);
     }
 
     /// Enter in the notes, at the end, for scripted checks.
     pub fn type_newline(&self) {
-        let buffer = self.notes.buffer();
+        let buffer = self.notes.view.buffer();
         buffer.place_cursor(&buffer.end_iter());
         buffer.insert_at_cursor("\n");
     }
@@ -1088,7 +1244,18 @@ fn history(t: &TaskView) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::offset_in;
+    use super::{ToSend, offset_in, send};
+
+    #[test]
+    fn typed_text_is_sent_unless_it_is_what_it_started_from() {
+        assert_eq!(send("Milk!", "Milk", Some("Milk")), ToSend::Text);
+        // A letter typed and taken back is no reason to undo a new title.
+        assert_eq!(send("Milk", "Milk", Some("Eggs")), ToSend::Nothing);
+        assert_eq!(send("Milk!", "Milk", Some("Eggs")), ToSend::Over);
+        assert_eq!(send("Eggs", "Milk", Some("Eggs")), ToSend::Nothing);
+        // Refused, and asstd not asked since.
+        assert_eq!(send("Milk!", "Milk", None), ToSend::Text);
+    }
 
     #[test]
     fn the_cursor_keeps_its_place_in_text_changed_elsewhere() {
