@@ -292,6 +292,15 @@ pub struct LabelTotal {
 /// The decision log keeps this many rows, the newest.
 pub const GH_LOG_KEEP: i64 = 500;
 
+/// The key in `meta` for the seconds in which the server has answered syncs.
+pub(crate) const SERVER_TIME: &str = "server-time";
+/// The most that the time between two answers counts for in it, in seconds, so
+/// that a night asleep or offline does not count.
+const LONGEST_ROUND: i64 = 5 * 60;
+/// For how many of those seconds what waits here holds on for a list that
+/// cannot be read, since the task may be in it.
+const GIVE_UP_AFTER: i64 = 60 * 60;
+
 pub struct Store {
     conn: Connection,
     zone: Tz,
@@ -336,7 +345,7 @@ CREATE INDEX IF NOT EXISTS tasks_source ON tasks(source);
 CREATE TABLE IF NOT EXISTS fired (href TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (href, at));
 CREATE TABLE IF NOT EXISTS snoozed (href TEXT PRIMARY KEY, until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS uploads (href TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS arrived (href TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS arrived (href TEXT PRIMARY KEY, at INTEGER NOT NULL);
 DROP TABLE IF EXISTS todo_seen;
 DROP TABLE IF EXISTS links;
 CREATE TABLE IF NOT EXISTS gh_links (
@@ -879,6 +888,7 @@ impl Store {
                 Ok::<_, StoreError>((self.rebased(&ical, there, now)?, to.href))
             })
             .transpose()?;
+        let at = self.server_time()?;
         let tx = self.conn.transaction()?;
         if let Some(other) = new_name {
             for table in ["tasks", "fired", "snoozed"] {
@@ -895,8 +905,8 @@ impl Store {
         }
         tx.execute(
             "INSERT OR IGNORE INTO arrived
-             SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE href = ?1 AND uid = ?2)",
-            [href, &task.uid],
+             SELECT ?1, ?3 WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE href = ?1 AND uid = ?2)",
+            params![href, task.uid, at],
         )?;
         tx.execute(
             "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
@@ -1071,18 +1081,71 @@ impl Store {
         Ok(true)
     }
 
-    /// Every list was read as it was at one moment, and what waited here for
-    /// files that are gone is settled. A task that is in two lists now is
-    /// two, as far as anybody can tell: when one goes, it was not moved to
-    /// where the other is. Only an upload that was not answered may still turn
-    /// out to be gone from its list.
-    pub fn all_read(&self) -> Result<()> {
+    /// The server said what lists it has. Files that `arrived` too long ago
+    /// are no longer where a task can have gone: whatever kept them there, a
+    /// copy must not be taken for the task when that goes.
+    pub fn reached(&self, now: DateTime<Utc>) -> Result<()> {
+        const LAST: &str = "server-reached";
+        let last = self.meta(LAST)?.and_then(|t| t.parse::<i64>().ok());
+        let passed = last.map_or(0, |last| now.timestamp() - last);
+        let time = self.server_time()? + passed.clamp(0, LONGEST_ROUND);
+        let tx = self.conn.unchecked_transaction()?;
+        self.set_meta(LAST, &now.timestamp().to_string())?;
+        self.set_meta(SERVER_TIME, &time.to_string())?;
+        tx.execute("DELETE FROM arrived WHERE at <= ?1", [time - GIVE_UP_AFTER])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn server_time(&self) -> Result<i64> {
+        let time = self.meta(SERVER_TIME)?;
+        Ok(time.and_then(|t| t.parse().ok()).unwrap_or(0))
+    }
+
+    /// This list is not known here as the server listed it. Returns whether
+    /// that has been so for too long to go on waiting for it.
+    pub fn unread(&self, list: &str) -> Result<bool> {
+        let now = self.server_time()?;
         self.conn.execute(
-            "DELETE FROM arrived WHERE href NOT IN
-             (SELECT there.href FROM tasks there JOIN tasks new ON new.uid = there.uid
-              JOIN uploads ON uploads.href = new.href WHERE new.etag IS NULL)",
-            [],
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('unread:' || ?1, ?2)",
+            params![list, now.to_string()],
         )?;
+        let since = self.meta(&format!("unread:{list}"))?;
+        let since = since.and_then(|t| t.parse().ok()).unwrap_or(now);
+        Ok(now - since >= GIVE_UP_AFTER)
+    }
+
+    /// These lists are here as the server listed them, all as of one moment.
+    /// A task that is in two of them is two, as far as anybody can tell: when
+    /// one goes, it was not moved to where the other is. So a file stays among
+    /// those that `arrived` only while its task has a row in another list, or
+    /// an upload that was not answered and may turn out to be gone.
+    pub fn read_as_listed(&self, lists: &HashSet<&str>) -> Result<()> {
+        for list in lists {
+            self.conn
+                .execute("DELETE FROM meta WHERE key = 'unread:' || ?1", [list])?;
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT arrived.href, tasks.list, tasks.etag IS NULL AND tasks.href IN
+               (SELECT href FROM uploads)
+             FROM arrived LEFT JOIN tasks AS there ON there.href = arrived.href
+               LEFT JOIN tasks ON tasks.uid = there.uid",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows: Vec<(String, Option<String>, Option<bool>)> =
+            rows.collect::<rusqlite::Result<_>>()?;
+        let open: HashSet<&String> = rows
+            .iter()
+            .filter(|(_, list, unanswered)| {
+                let elsewhere = list.as_deref().is_some_and(|l| !lists.contains(l));
+                elsewhere || *unanswered == Some(true)
+            })
+            .map(|(href, ..)| href)
+            .collect();
+        for (href, ..) in rows.iter().filter(|(href, ..)| !open.contains(href)) {
+            self.conn
+                .execute("DELETE FROM arrived WHERE href = ?1", [href])?;
+        }
         Ok(())
     }
 
@@ -1565,7 +1628,7 @@ impl Store {
     /// name until the server knows, and is not revived for a task that comes
     /// back, since its delete may be on the way already and would take the
     /// revived task along.
-    fn has_row(&self, href: &str) -> Result<bool> {
+    pub fn has_row(&self, href: &str) -> Result<bool> {
         has_row(&self.conn, href)
     }
 
@@ -2387,7 +2450,10 @@ fn remove_list_rows(conn: &Connection, href: &str) -> Result<bool> {
     }
     conn.execute("DELETE FROM tasks WHERE list = ?1", [href])?;
     conn.execute("DELETE FROM gh_links WHERE list = ?1", [href])?;
-    conn.execute("DELETE FROM meta WHERE key = 'full-sync:' || ?1", [href])?;
+    conn.execute(
+        "DELETE FROM meta WHERE key IN ('full-sync:' || ?1, 'unread:' || ?1)",
+        [href],
+    )?;
     Ok(conn.execute("DELETE FROM lists WHERE href = ?1", [href])? > 0)
 }
 

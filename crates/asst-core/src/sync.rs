@@ -322,28 +322,34 @@ pub async fn pull<R: Remote>(
 ) -> Result<(), SyncError> {
     let known = lock(store).list_hrefs()?;
     let home = remote.collections().await?;
+    lock(store).reached(Utc::now())?;
     let (stale, changed) = lock(store).take_lists(&home.lists)?;
     report.lists_changed |= changed;
+    let mut as_listed: HashSet<&str> = home.lists.iter().map(|l| l.href.as_str()).collect();
     let mut all_read = true;
     let mut left = Vec::new();
     for list in stale {
-        match pull_list(store, remote, &list, report).await {
+        let blocks = match pull_list(store, remote, &list, report).await {
             Ok(read) => {
-                left.extend(read.left);
+                left.extend(read.left.into_iter().map(|href| (list.href.clone(), href)));
                 let listed = home.lists.iter().find(|l| l.href == list.href);
                 let listed = listed.and_then(|l| l.sync_token.as_ref());
                 // A task that left a list after the listing may be in one that
                 // was read before, or was not due to be read.
-                all_read &= read.whole && (read.token.is_none() || read.token.as_ref() == listed);
+                !read.whole || (read.token.is_some() && read.token.as_ref() != listed)
             }
             Err(SyncError::Remote(e)) if e.is_fatal() => return Err(e.into()),
             Err(e) => {
                 report.problems.push(format!("reading {}: {e}", list.name));
-                // What waits for a list that can never be read would wait
-                // for ever. One that went since the listing is another matter.
+                as_listed.remove(list.href.as_str());
+                // One that went since the listing is no refusal.
                 let went = matches!(e, SyncError::Remote(RemoteError::NotFound));
-                all_read &= refused_for_good(&e) && !went;
+                !refused_for_good(&e) || went
             }
+        };
+        if blocks {
+            as_listed.remove(list.href.as_str());
+            all_read &= lock(store).unread(&list.href)?;
         }
     }
     // The rows that the push missed the file of, before the lists were read.
@@ -354,18 +360,19 @@ pub async fn pull<R: Remote>(
     }
     // This pull found these, and a list read before may have the task by now:
     // when it is found nowhere, the next round looks again.
-    let mut settled = all_read;
-    for href in left {
-        let gone = lock(store).settle_gone(&href, false, Utc::now())?;
-        report.removed += usize::from(gone);
-        settled &= gone;
+    for (list, href) in left {
+        let mut s = lock(store);
+        if s.has_row(&href)? {
+            match s.settle_gone(&href, false, Utc::now())? {
+                true => report.removed += 1,
+                false => drop(as_listed.remove(list.as_str())),
+            }
+        }
     }
     // Only now, since a task may have been moved out of a list before that
     // was deleted.
     report.lists_changed |= lock(store).drop_lists(&home.lists, &known, all_read, Utc::now())?;
-    if settled {
-        lock(store).all_read()?;
-    }
+    lock(store).read_as_listed(&as_listed)?;
     let (stale, changed) = lock(store).apply_calendars(&home.calendars)?;
     report.lists_changed |= changed;
     for calendar in stale {
@@ -569,8 +576,8 @@ pub(crate) mod fake {
         pub during_next_write: Mutex<Option<During>>,
         /// The status that answers a delete, in place of doing it.
         pub refuse_deletes: Mutex<Option<u16>>,
-        /// The list that cannot be read for now.
-        pub unreadable: Mutex<Option<String>>,
+        /// The list that cannot be read for now, and the status that says so.
+        pub unreadable: Mutex<Option<(String, u16)>>,
         /// What happens on this side while the answer to a request, named as
         /// in `requests`, is on its way.
         pub during_answer: Mutex<Option<(&'static str, Happens)>>,
@@ -723,6 +730,14 @@ pub(crate) mod fake {
             }
         }
 
+        fn readable(&self, list: &str) -> Result<(), RemoteError> {
+            match &*self.unreadable.lock().unwrap() {
+                Some((l, 404)) if l == list => Err(RemoteError::NotFound),
+                Some((l, status)) if l == list => Err(RemoteError::Status(*status)),
+                _ => Ok(()),
+            }
+        }
+
         fn lose(&self) -> bool {
             std::mem::take(&mut *self.lose_next_response.lock().unwrap())
         }
@@ -767,8 +782,8 @@ pub(crate) mod fake {
             let lists = self.lists.lock().unwrap();
             let since = token.map(|t| t.strip_prefix("sync/").and_then(|n| n.parse::<u64>().ok()));
             let result = match (lists.get(list), since) {
-                _ if self.unreadable.lock().unwrap().as_deref() == Some(list) => {
-                    Err(RemoteError::Status(503))
+                _ if self.readable(list).is_err() => {
+                    self.readable(list).map(|()| Changes::default())
                 }
                 (None, _) => Err(RemoteError::NotFound),
                 (_, Some(None)) => Err(RemoteError::InvalidToken),
@@ -814,7 +829,8 @@ pub(crate) mod fake {
         ) -> impl Future<Output = Result<Vec<Fetched>, RemoteError>> + Send {
             self.log(format!("MULTIGET {}", hrefs.len()));
             let lists = self.lists.lock().unwrap();
-            let out = lists.get(list).ok_or(RemoteError::NotFound).map(|c| {
+            let there = lists.get(list).ok_or(RemoteError::NotFound);
+            let out = self.readable(list).and(there).map(|c| {
                 hrefs
                     .iter()
                     .filter_map(|h| {
@@ -907,7 +923,7 @@ mod tests {
     use super::fake::Server;
     use super::*;
     use crate::caldav::RemoteList;
-    use crate::store::TextField;
+    use crate::store::{SERVER_TIME, TextField};
     use crate::task::{Edit, Status};
     use crate::time::{Trigger, When};
 
@@ -1827,7 +1843,7 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
             .unwrap();
         let moved = "/cal/work/A.ics";
         phone_moves(&server, A, moved, &phone_task("A", "From the phone"));
-        *server.unreadable.lock().unwrap() = Some(WORK.into());
+        *server.unreadable.lock().unwrap() = Some((WORK.into(), 503));
         for _ in 0..3 {
             let r = sync(&store, &server).await.unwrap();
             assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
@@ -1836,6 +1852,145 @@ SUMMARY:{summary}\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER:7\r\nEND:VTOD
         *server.unreadable.lock().unwrap() = None;
         settle(&store, &server).await;
         assert_eq!(only_a(&store, &server).1.priority, 1);
+    }
+
+    /// The server answers for another hour.
+    pub fn an_hour_passes(store: &Mutex<Store>) {
+        let s = store.lock().unwrap();
+        let now: i64 = s
+            .meta(SERVER_TIME)
+            .unwrap()
+            .map_or(0, |t| t.parse().unwrap());
+        s.set_meta(SERVER_TIME, &(now + 3600).to_string()).unwrap();
+    }
+
+    const BAD: &str = "/cal/bad/";
+    const COPY: &str = "/cal/errands/copy.ics";
+
+    /// Three lists, and one that answers with this status when it is read.
+    async fn a_bad_list(status: u16) -> (Arc<Mutex<Store>>, Server) {
+        let (store, server) = two_lists().await;
+        server.add_list("/cal/errands/", "Errands");
+        server.add_list(BAD, "Bad");
+        *server.unreadable.lock().unwrap() = Some((BAD.into(), status));
+        sync(&store, &server).await.unwrap();
+        (store, server)
+    }
+
+    #[tokio::test]
+    async fn what_waits_goes_on_when_a_list_could_not_be_read_for_an_hour() {
+        for status in [503, 404] {
+            let (store, server) = a_bad_list(status).await;
+            // Moved here, deleted on the phone; and an upload that was lost.
+            store.lock().unwrap().move_to(A, "Work").unwrap();
+            server.remove_external(A);
+            let new = add(&store, &[Edit::Summary("Made here".into())]);
+            *server.lose_next_response.lock().unwrap() = true;
+            assert!(sync(&store, &server).await.is_err());
+            server.remove_external(&new.href);
+            for _ in 0..3 {
+                sync(&store, &server).await.unwrap();
+            }
+            assert_eq!(
+                store.lock().unwrap().pending().unwrap().len(),
+                3,
+                "{status}"
+            );
+
+            an_hour_passes(&store);
+            for _ in 0..2 {
+                sync(&store, &server).await.unwrap();
+            }
+            assert_eq!(store.lock().unwrap().pending().unwrap(), [], "{status}");
+            assert!(only_a(&store, &server).0.starts_with(WORK), "{status}");
+            assert!(server.data(&new.href).is_some(), "{status}");
+        }
+    }
+
+    /// The hour is one in which the server answered: a list that failed
+    /// before a night asleep and after it did so twice.
+    #[tokio::test]
+    async fn a_night_asleep_is_not_an_hour_in_which_a_list_could_not_be_read() {
+        let (store, server) = a_bad_list(503).await;
+        store.lock().unwrap().move_to(A, "Work").unwrap();
+        server.remove_external(A);
+        sync(&store, &server).await.unwrap();
+        store
+            .lock()
+            .unwrap()
+            .reached(Utc::now() + chrono::Duration::hours(9))
+            .unwrap();
+        sync(&store, &server).await.unwrap();
+        assert_eq!(store.lock().unwrap().pending().unwrap().len(), 2);
+    }
+
+    /// Nor does the time for which a list cannot be read make a move of a
+    /// copy that came to another list in the meantime.
+    #[tokio::test]
+    async fn a_copy_that_came_while_a_list_could_not_be_read_is_not_a_move() {
+        for status in [503, 403, 404] {
+            for (moved, hour) in [(true, false), (false, false), (true, true), (false, true)] {
+                let (store, server) = a_bad_list(status).await;
+                let copy = phone_task("A", "Another");
+                server.put_external(COPY, &copy);
+                for _ in 0..2 {
+                    sync(&store, &server).await.unwrap();
+                }
+                {
+                    let mut s = store.lock().unwrap();
+                    match moved {
+                        true => drop(s.move_to(A, "Work").unwrap()),
+                        false => drop(s.edit(A, &[Edit::Priority(1)], Utc::now()).unwrap()),
+                    }
+                }
+                server.remove_external(A);
+                sync(&store, &server).await.unwrap();
+                if hour {
+                    an_hour_passes(&store);
+                }
+                *server.unreadable.lock().unwrap() = None;
+                settle(&store, &server).await;
+                assert_eq!(server.data(COPY), Some(copy), "{status} {moved} {hour}");
+                assert!(!row(&store, COPY).pending);
+                let work = store.lock().unwrap().list_tasks(WORK).unwrap();
+                assert_eq!(work.len(), usize::from(moved), "{status} {hour}");
+            }
+        }
+    }
+
+    /// The same where the task itself is in the list that cannot be read:
+    /// for an hour nobody can tell, and then a copy is one.
+    #[tokio::test]
+    async fn a_copy_of_a_task_in_the_list_that_could_not_be_read_is_not_a_move() {
+        for unanswered in [true, false] {
+            let (store, server) = a_bad_list(503).await;
+            *server.unreadable.lock().unwrap() = None;
+            settle(&store, &server).await;
+            let there = store.lock().unwrap().move_to(A, "Bad").unwrap().href;
+            match unanswered {
+                true => {
+                    *server.lose_next_response.lock().unwrap() = true;
+                    assert!(sync(&store, &server).await.is_err());
+                }
+                false => settle(&store, &server).await,
+            }
+            *server.unreadable.lock().unwrap() = Some((BAD.into(), 503));
+            let copy = phone_task("A", "Another");
+            server.put_external(COPY, &copy);
+            sync(&store, &server).await.unwrap();
+            an_hour_passes(&store);
+            sync(&store, &server).await.unwrap();
+            let edited = store
+                .lock()
+                .unwrap()
+                .edit(&there, &[Edit::Priority(1)], Utc::now());
+            edited.unwrap();
+            server.remove_external(&there);
+            sync(&store, &server).await.unwrap();
+            *server.unreadable.lock().unwrap() = None;
+            settle(&store, &server).await;
+            assert_eq!(server.data(COPY), Some(copy), "{unanswered}");
+        }
     }
 
     /// #80. His move wins, with what the phone changed.
