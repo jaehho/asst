@@ -165,7 +165,11 @@ pub fn task_row(t: &TaskView, o: &RowOpts, tx: &Tx) -> gtk::ListBoxRow {
             chip.add_css_class("rolled");
         }
         if let Some(r) = &t.task.rrule {
-            chip.set_tooltip_text(Some(&model::capitalize(&fmt::repeat_label(r))));
+            chip.set_tooltip_text(Some(&model::capitalize(&fmt::repeat_label(
+                r,
+                Some(due),
+                o.now.timezone(),
+            ))));
         }
         body.append(&chip);
     }

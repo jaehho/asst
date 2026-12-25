@@ -74,6 +74,7 @@ pub enum Op {
 pub struct Pending {
     pub href: String,
     pub list: String,
+    pub uid: String,
     pub etag: Option<String>,
     pub op: Op,
     pub body: String,
@@ -615,8 +616,10 @@ impl Store {
     }
 
     /// Store the server's copy of a resource. Unsent edits are re-applied on
-    /// top of it, unless the server copy already shows them (a write whose
-    /// response was lost). Returns false when the resource is not a task.
+    /// top of it, but for those the server copy already shows (a write whose
+    /// response was lost). A row waiting to be deleted stays so, unless the
+    /// resource is another task by now. A new task of ours that wanted the
+    /// same file name gets another. Returns false when it is not a task.
     pub fn put_server(
         &mut self,
         list: &str,
@@ -630,46 +633,63 @@ impl Store {
             self.forget(href)?;
             return Ok(false);
         };
-        let existing: Option<(String, String, bool)> = self
+        let unsent: Option<String> = self
             .conn
             .query_row(
-                "SELECT base, edits, deleted FROM tasks WHERE href = ?1",
-                [href],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                "SELECT uid FROM tasks
+                 WHERE href = ?1 AND uid != ?2 AND deleted = 0 AND etag IS NULL",
+                [href, &server_task.uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let new_name = unsent
+            .map(|uid| free_name(list, &uid, |name| self.has_row(name)))
+            .transpose()?;
+        // The edits of a deleted or unsent task are not for the one that has
+        // its file name.
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT base, edits FROM tasks
+                 WHERE href = ?1 AND (uid = ?2 OR (deleted = 0 AND etag IS NOT NULL))",
+                [href, &server_task.uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         let (edits, ics, task) = match existing {
-            Some((base, edits_json, _)) if edits_json != "[]" => {
-                let edits: Vec<Edit> = serde_json::from_str(&edits_json)
+            Some((base, edits_json)) if edits_json != "[]" => {
+                let mut edits: Vec<Edit> = serde_json::from_str(&edits_json)
                     .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-                let mut expected = Ical::parse(&base);
-                let applied = task::apply(&mut expected, &edits, now, self.zone)
-                    .ok()
-                    .and_then(|()| Task::from_ical(&expected))
-                    .is_some_and(|exp| already_applied(&exp, &server_task, &edits));
-                if applied {
-                    (Vec::new(), data.to_string(), server_task)
-                } else {
-                    let mut rebased = ical.clone();
-                    match task::apply(&mut rebased, &edits, now, self.zone) {
-                        Ok(()) => {
-                            let t = Task::from_ical(&rebased).unwrap_or(server_task);
-                            (edits, rebased.to_string(), t)
-                        }
-                        // The edits no longer make sense on this copy: the server wins.
-                        Err(_) => (Vec::new(), data.to_string(), server_task),
+                let shown = already_shown(&base, &edits, &server_task, now, self.zone);
+                edits.drain(..shown);
+                let mut rebased = ical.clone();
+                match task::apply(&mut rebased, &edits, now, self.zone) {
+                    Ok(()) => {
+                        let t = Task::from_ical(&rebased).unwrap_or(server_task);
+                        (edits, rebased.to_string(), t)
                     }
+                    // The edits no longer make sense on this copy: the server wins.
+                    Err(_) => (Vec::new(), data.to_string(), server_task),
                 }
             }
             _ => (Vec::new(), data.to_string(), server_task),
         };
         let edits_json = serde_json::to_string(&edits).expect("edits serialize");
         let tx = self.conn.transaction()?;
+        if let Some(other) = new_name {
+            for table in ["tasks", "fired", "snoozed"] {
+                tx.execute(
+                    &format!("UPDATE {table} SET href = ?2 WHERE href = ?1"),
+                    [href, &other],
+                )?;
+            }
+        }
         tx.execute(
             "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', 0, '{}')
              ON CONFLICT(href) DO UPDATE SET list = excluded.list, uid = excluded.uid, etag = excluded.etag,
-               base = excluded.base, edits = excluded.edits, ics = excluded.ics",
+               base = excluded.base, edits = excluded.edits, ics = excluded.ics,
+               deleted = tasks.deleted AND tasks.uid = excluded.uid",
             params![href, list, task.uid, etag, data, edits_json, ics],
         )?;
         write_derived(&tx, href, &task, self.zone)?;
@@ -890,22 +910,23 @@ impl Store {
 
     pub fn pending(&self) -> Result<Vec<Pending>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT href, list, etag, ics, edits, deleted FROM tasks
+            "SELECT href, list, uid, etag, ics, edits, deleted FROM tasks
              WHERE etag IS NULL OR edits != '[]' OR deleted = 1 ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, bool>(5)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, bool>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (href, list, etag, ics, edits, deleted) = row?;
+            let (href, list, uid, etag, ics, edits, deleted) = row?;
             let sent_edits = serde_json::from_str::<Vec<Edit>>(&edits)
                 .map(|e| e.len())
                 .unwrap_or(0);
@@ -919,6 +940,7 @@ impl Store {
             out.push(Pending {
                 href,
                 list,
+                uid,
                 etag,
                 op,
                 body: ics,
@@ -994,6 +1016,16 @@ impl Store {
     }
 
     pub fn edit(&mut self, href: &str, edits: &[Edit], now: DateTime<Utc>) -> Result<Row> {
+        let edited = self.edited(href, edits, now)?;
+        let tx = self.conn.transaction()?;
+        write_edited(&tx, href, &edited, self.zone)?;
+        tx.commit()?;
+        self.get(href)?
+            .ok_or_else(|| StoreError::NotFound(href.to_string()))
+    }
+
+    /// What `edits` make of a task, not yet written.
+    fn edited(&self, href: &str, edits: &[Edit], now: DateTime<Utc>) -> Result<Edited> {
         let (list, ics, stored): (String, String, String) = self
             .conn
             .query_row(
@@ -1015,19 +1047,12 @@ impl Store {
         let mut all: Vec<Edit> =
             serde_json::from_str(&stored).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         all.extend_from_slice(edits);
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "UPDATE tasks SET edits = ?2, ics = ?3 WHERE href = ?1",
-            params![
-                href,
-                serde_json::to_string(&all).expect("serialize"),
-                ical.to_string()
-            ],
-        )?;
-        write_derived(&tx, href, &task, self.zone)?;
-        tx.commit()?;
-        self.get(href)?
-            .ok_or_else(|| StoreError::NotFound(href.to_string()))
+        Ok(Edited {
+            list,
+            task,
+            edits: serde_json::to_string(&all).expect("serialize"),
+            ics: ical.to_string(),
+        })
     }
 
     /// Complete a task. A repeating one moves on to its next occurrence and,
@@ -1037,13 +1062,19 @@ impl Store {
             .ics(href)?
             .ok_or_else(|| StoreError::NotFound(href.to_string()))?;
         let before = Ical::parse(&before);
-        let row = self.edit(href, &[Edit::Complete(at)], at)?;
-        if row.task.is_open()
-            && let Some(copy) = task::completed_copy(&before, at)
-        {
-            self.insert_new(&row.list, &copy)?;
+        let edited = self.edited(href, &[Edit::Complete(at)], at)?;
+        let copy = match task::completed_copy(&before, at) {
+            Some(copy) if edited.task.is_open() => Some(self.unsent(&edited.list, &copy)?),
+            _ => None,
+        };
+        let tx = self.conn.transaction()?;
+        write_edited(&tx, href, &edited, self.zone)?;
+        if let Some(copy) = &copy {
+            insert_unsent(&tx, copy, self.zone)?;
         }
-        Ok(row)
+        tx.commit()?;
+        self.get(href)?
+            .ok_or_else(|| StoreError::NotFound(href.to_string()))
     }
 
     /// A copy of a task as a new one in the same list (see `task::duplicate`).
@@ -1069,63 +1100,64 @@ impl Store {
 
     /// A whole object, new to the server.
     fn insert_new(&mut self, list: &str, ical: &Ical) -> Result<Row> {
-        let task = Task::from_ical(ical).ok_or_else(|| StoreError::Corrupt("not a task".into()))?;
-        let href = format!("{list}{}.ics", file_safe(&task.uid));
-        let text = ical.to_string();
+        let new = self.unsent(list, ical)?;
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
-             VALUES (?1, ?2, ?3, NULL, ?4, '[]', ?4, '', '', 0, '{}')",
-            params![href, list, task.uid, text],
-        )?;
-        write_derived(&tx, &href, &task, self.zone)?;
+        insert_unsent(&tx, &new, self.zone)?;
         tx.commit()?;
-        self.get(&href)?.ok_or(StoreError::NotFound(href))
+        self.get(&new.href)?.ok_or(StoreError::NotFound(new.href))
     }
 
-    pub fn delete(&mut self, href: &str) -> Result<()> {
-        let etag: Option<Option<String>> = self
+    /// An object as a new task of a list, with a file name of its own, not
+    /// yet written.
+    fn unsent(&self, list: &str, ical: &Ical) -> Result<Unsent> {
+        let task = Task::from_ical(ical).ok_or_else(|| StoreError::Corrupt("not a task".into()))?;
+        Ok(Unsent {
+            href: free_name(list, &task.uid, |name| self.name_taken(name, &task.uid))?,
+            list: list.to_string(),
+            task,
+            ics: ical.to_string(),
+        })
+    }
+
+    fn has_row(&self, href: &str) -> Result<bool> {
+        let mut stmt = self
             .conn
-            .query_row("SELECT etag FROM tasks WHERE href = ?1", [href], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        match etag {
-            None => Err(StoreError::NotFound(href.to_string())),
-            // Never reached the server: nothing to tell it.
-            Some(None) => self.forget(href),
-            Some(Some(_)) => {
-                self.conn
-                    .execute("UPDATE tasks SET deleted = 1 WHERE href = ?1", [href])?;
-                Ok(())
-            }
-        }
+            .prepare_cached("SELECT 1 FROM tasks WHERE href = ?1")?;
+        Ok(stmt.exists([href])?)
+    }
+
+    /// Whether a new file for the task `uid` needs another name than `href`.
+    /// The row of a deleted task keeps its name until the server knows, and
+    /// is not revived for a task that comes back: its delete may be on the
+    /// way already, and would take the revived task along.
+    fn name_taken(&self, href: &str, uid: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM tasks WHERE href = ?1 AND (deleted = 1 OR uid != ?2)",
+                [href, uid],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Mark a task as deleted; its row goes once the server knows. That
+    /// holds for one without an etag too: its upload may be under way, or
+    /// have arrived with its answer lost.
+    pub fn delete(&mut self, href: &str) -> Result<()> {
+        mark_deleted(&self.conn, href)
     }
 
     /// Delete the completed tasks of one list, or of every list that can be
     /// written to. Returns how many.
     pub fn delete_completed(&mut self, list: Option<&str>) -> Result<usize> {
-        let done = "deleted = 0 AND status IN ('completed', 'cancelled')
-            AND (?1 IS NULL OR list = ?1) AND list IN (SELECT href FROM lists WHERE writable = 1)";
-        let tx = self.conn.transaction()?;
-        // Never on the server: nothing to tell it.
-        let unsent = format!("SELECT href FROM tasks WHERE etag IS NULL AND {done}");
-        for table in ["fired", "snoozed"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE href IN ({unsent})"),
-                params![list],
-            )?;
-        }
-        let forgotten = tx.execute(
-            &format!("DELETE FROM tasks WHERE etag IS NULL AND {done}"),
+        Ok(self.conn.execute(
+            "UPDATE tasks SET deleted = 1
+             WHERE deleted = 0 AND status IN ('completed', 'cancelled')
+               AND (?1 IS NULL OR list = ?1) AND list IN (SELECT href FROM lists WHERE writable = 1)",
             params![list],
-        )?;
-        let marked = tx.execute(
-            &format!("UPDATE tasks SET deleted = 1 WHERE {done}"),
-            params![list],
-        )?;
-        tx.commit()?;
-        Ok(forgotten + marked)
+        )?)
     }
 
     /// Open and completed tasks in each list: href → (open, completed).
@@ -1162,9 +1194,13 @@ impl Store {
                 .query_row("SELECT ics FROM tasks WHERE href = ?1", [href], |r| {
                     r.get(0)
                 })?;
-        let moved = self.insert_new(&target.href, &Ical::parse(&ics))?;
-        self.delete(href)?;
-        Ok(moved)
+        let moved = self.unsent(&target.href, &Ical::parse(&ics))?;
+        let tx = self.conn.transaction()?;
+        insert_unsent(&tx, &moved, self.zone)?;
+        mark_deleted(&tx, href)?;
+        tx.commit()?;
+        self.get(&moved.href)?
+            .ok_or(StoreError::NotFound(moved.href))
     }
 
     pub fn get(&self, href: &str) -> Result<Option<Row>> {
@@ -1754,6 +1790,59 @@ fn remove_list_rows(conn: &Connection, href: &str) -> Result<bool> {
     Ok(conn.execute("DELETE FROM lists WHERE href = ?1", [href])? > 0)
 }
 
+/// A task as an edit leaves it: its row's list, and what the row will hold.
+struct Edited {
+    list: String,
+    task: Task,
+    edits: String,
+    ics: String,
+}
+
+fn write_edited(conn: &Connection, href: &str, e: &Edited, zone: Tz) -> Result<()> {
+    conn.execute(
+        "UPDATE tasks SET edits = ?2, ics = ?3 WHERE href = ?1",
+        params![href, e.edits, e.ics],
+    )?;
+    write_derived(conn, href, &e.task, zone)
+}
+
+/// The row of a task the server has not seen.
+struct Unsent {
+    href: String,
+    list: String,
+    task: Task,
+    ics: String,
+}
+
+fn insert_unsent(conn: &Connection, new: &Unsent, zone: Tz) -> Result<()> {
+    conn.execute(
+        "INSERT INTO tasks(href, list, uid, etag, base, edits, ics, summary, status, priority, json)
+         VALUES (?1, ?2, ?3, NULL, ?4, '[]', ?4, '', '', 0, '{}')",
+        params![new.href, new.list, new.task.uid, new.ics],
+    )?;
+    write_derived(conn, &new.href, &new.task, zone)
+}
+
+fn mark_deleted(conn: &Connection, href: &str) -> Result<()> {
+    match conn.execute("UPDATE tasks SET deleted = 1 WHERE href = ?1", [href])? {
+        0 => Err(StoreError::NotFound(href.to_string())),
+        _ => Ok(()),
+    }
+}
+
+/// The first name for a new file that is not taken: `<uid>.ics`, then
+/// `<uid>-2.ics` and on.
+fn free_name(list: &str, uid: &str, taken: impl Fn(&str) -> Result<bool>) -> Result<String> {
+    let stem = format!("{list}{}", file_safe(uid));
+    let mut name = format!("{stem}.ics");
+    let mut n = 1;
+    while taken(&name)? {
+        n += 1;
+        name = format!("{stem}-{n}.ics");
+    }
+    Ok(name)
+}
+
 fn file_safe(uid: &str) -> String {
     uid.chars()
         .map(|c| {
@@ -1817,6 +1906,24 @@ fn write_derived(conn: &Connection, href: &str, t: &Task, zone: Tz) -> Result<()
         ],
     )?;
     Ok(())
+}
+
+/// How many of `edits`, from the first, the server copy already shows: the
+/// longest run it does. A request holds the edits made before it was sent,
+/// so when its answer was lost, only the ones after it still have to go.
+fn already_shown(base: &str, edits: &[Edit], server: &Task, now: DateTime<Utc>, zone: Tz) -> usize {
+    let mut expected = Ical::parse(base);
+    let mut shown = 0;
+    for (i, edit) in edits.iter().enumerate() {
+        if task::apply(&mut expected, std::slice::from_ref(edit), now, zone).is_err() {
+            break;
+        }
+        let run = &edits[..=i];
+        if Task::from_ical(&expected).is_some_and(|exp| already_applied(&exp, server, run)) {
+            shown = run.len();
+        }
+    }
+    shown
 }
 
 /// Does the server copy already show what these edits would do?
@@ -2003,6 +2110,79 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         );
     }
 
+    /// A daily task due on the 14th, completed here, and the body that was
+    /// sent for that: the answer to it never came.
+    fn completed_without_an_answer() -> (Store, String) {
+        let mut s = store();
+        let daily = SERVER.replace(
+            "X-APPLE-SORT-ORDER:3\r\n",
+            "X-APPLE-SORT-ORDER:3\r\nRRULE:FREQ=DAILY\r\n",
+        );
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", &daily, now())
+            .unwrap();
+        s.edit("/cal/inbox/a.ics", &[Edit::Complete(now())], now())
+            .unwrap();
+        let sent = s.pending().unwrap()[0].body.clone();
+        (s, sent)
+    }
+
+    fn due_day(row: &Row) -> u32 {
+        chrono::Datelike::day(&row.task.due.as_ref().unwrap().local_date(ny()))
+    }
+
+    #[test]
+    fn an_edit_after_a_lost_response_does_not_repeat_the_completion_before_it() {
+        let (mut s, sent) = completed_without_an_answer();
+        s.edit("/cal/inbox/a.ics", &[Edit::Priority(1)], now())
+            .unwrap();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e2\"", &sent, now())
+            .unwrap();
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!((due_day(&row), row.task.priority), (15, 1));
+        let pending = s.pending().unwrap();
+        assert_eq!(pending[0].sent_edits, 1, "only the priority is unsent");
+        assert!(pending[0].body.contains("PRIORITY:1"));
+
+        // Completed once more: the next occurrence, not the one after it.
+        let (mut s, sent) = completed_without_an_answer();
+        s.edit("/cal/inbox/a.ics", &[Edit::Complete(now())], now())
+            .unwrap();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e2\"", &sent, now())
+            .unwrap();
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!(due_day(&row), 16);
+        assert!(row.pending);
+    }
+
+    #[test]
+    fn an_edit_the_server_copy_does_not_show_is_never_dropped() {
+        // The request never arrived, and the phone set the priority that the
+        // second edit sets too: the completion before it still has to go.
+        let (mut s, sent) = completed_without_an_answer();
+        s.edit("/cal/inbox/a.ics", &[Edit::Priority(1)], now())
+            .unwrap();
+        let phone = SERVER.replace(
+            "X-APPLE-SORT-ORDER:3\r\n",
+            "X-APPLE-SORT-ORDER:3\r\nRRULE:FREQ=DAILY\r\nPRIORITY:1\r\n",
+        );
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e2\"", &phone, now())
+            .unwrap();
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!((due_day(&row), row.task.priority), (15, 1));
+        assert!(row.pending);
+
+        // It arrived, and the phone renamed the task since: both stay.
+        let (mut s, _) = completed_without_an_answer();
+        s.edit("/cal/inbox/a.ics", &[Edit::Priority(1)], now())
+            .unwrap();
+        let renamed = sent.replace("Buy milk", "Buy milk and eggs");
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e3\"", &renamed, now())
+            .unwrap();
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!((due_day(&row), row.task.priority), (15, 1));
+        assert_eq!(row.task.summary, "Buy milk and eggs");
+    }
+
     #[test]
     fn create_find_query_delete() {
         let mut s = store();
@@ -2050,17 +2230,25 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         assert!(matches!(s.find("zzz"), Err(StoreError::NotFound(_))));
         assert_eq!(s.by_source("steno:x/1").unwrap().unwrap().href, row.href);
 
-        // A task the server never saw just goes; one it has waits for a DELETE.
+        // Gone from here at once; each waits for the server to know.
         s.delete(&row.href).unwrap();
         assert!(s.get(&row.href).unwrap().is_none());
         s.delete("/cal/inbox/a.ics").unwrap();
         assert!(s.get("/cal/inbox/a.ics").unwrap().is_none());
-        let pending = s.pending().unwrap();
-        assert!(
-            pending
-                .iter()
-                .any(|p| p.href == "/cal/inbox/a.ics" && p.op == Op::Delete)
-        );
+        assert!(s.by_source("steno:x/1").unwrap().is_none());
+        assert!(s.find(&row.task.uid).is_err());
+        let deletes: Vec<String> = s
+            .pending()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.op == Op::Delete)
+            .map(|p| p.href)
+            .collect();
+        assert_eq!(deletes, [row.href.as_str(), "/cal/inbox/a.ics"]);
+        assert!(matches!(
+            s.delete("/cal/inbox/none.ics"),
+            Err(StoreError::NotFound(_))
+        ));
     }
 
     #[test]
@@ -2310,6 +2498,85 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
         assert_eq!(s.meta("zone").unwrap().as_deref(), Some("Asia/Seoul"));
     }
 
+    /// Have the next statement of this kind on a task fail, as when the
+    /// program ends right before it.
+    fn cut_at(s: &Store, statement: &str) {
+        s.conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER cut BEFORE {statement} ON tasks
+                 BEGIN SELECT RAISE(ABORT, 'cut'); END"
+            ))
+            .unwrap();
+    }
+
+    fn uncut(s: &Store) {
+        s.conn.execute_batch("DROP TRIGGER cut").unwrap();
+    }
+
+    #[test]
+    fn a_move_cut_short_leaves_the_task_where_it_was() {
+        let mut s = store();
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", SERVER, now())
+            .unwrap();
+        let tasks = |s: &Store, list: &str| s.list_tasks(list).unwrap().len();
+        cut_at(&s, "UPDATE OF deleted");
+        assert!(s.move_to("/cal/inbox/a.ics", "Work").is_err());
+        uncut(&s);
+        let both = (tasks(&s, "/cal/inbox/"), tasks(&s, "/cal/work/"));
+        assert_eq!(both, (1, 0));
+        s.move_to("/cal/inbox/a.ics", "Work").unwrap();
+        let both = (tasks(&s, "/cal/inbox/"), tasks(&s, "/cal/work/"));
+        assert_eq!(both, (0, 1));
+    }
+
+    #[test]
+    fn a_completion_cut_short_changes_nothing() {
+        let mut s = store();
+        let daily = SERVER.replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        s.put_server("/cal/inbox/", "/cal/inbox/a.ics", "\"e1\"", &daily, now())
+            .unwrap();
+        cut_at(&s, "INSERT");
+        assert!(s.complete("/cal/inbox/a.ics", now()).is_err());
+        uncut(&s);
+        assert!(s.pending().unwrap().is_empty());
+        let row = s.get("/cal/inbox/a.ics").unwrap().unwrap();
+        assert_eq!(due_day(&row), 14);
+        let row = s.complete("/cal/inbox/a.ics", now()).unwrap();
+        assert_eq!(due_day(&row), 15);
+        assert_eq!(s.list_tasks("/cal/inbox/").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_new_task_new_name_another_one_under_its_file_name() {
+        let mut s = store();
+        let title = Edit::Summary("Mine".into());
+        let new = s.create("Inbox", &[title], now()).unwrap();
+        s.snooze(&new.href, now()).unwrap();
+        s.mark_fired(&new.href, now()).unwrap();
+        // The next name is another task's too.
+        let second = new.href.replace(".ics", "-2.ics");
+        for (href, uid) in [(&second, "OTHER-2"), (&new.href, "OTHER-1")] {
+            let other = SERVER.replace("ABC-123", uid);
+            s.put_server("/cal/inbox/", href, "\"e1\"", &other, now())
+                .unwrap();
+            let row = s.get(href).unwrap().unwrap();
+            assert_eq!((row.task.uid.as_str(), row.pending), (uid, false));
+        }
+        let mine = s.find(&new.task.uid).unwrap();
+        assert_eq!(mine.href, new.href.replace(".ics", "-3.ics"));
+        assert_eq!(mine.task, new.task);
+        let pending = s.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            (&pending[0].href, &pending[0].op),
+            (&mine.href, &Op::Create)
+        );
+        // Its reminder's state goes with it.
+        assert_eq!(s.snoozed().unwrap(), [(mine.href.clone(), now())]);
+        assert!(s.fired(&mine.href, now()).unwrap());
+        assert!(!s.fired(&new.href, now()).unwrap());
+    }
+
     #[test]
     fn completed_tasks_go_together() {
         let mut s = store();
@@ -2340,10 +2607,9 @@ UID:ABC-123\r\nSUMMARY:Buy milk\r\nDUE;VALUE=DATE:20260914\r\nX-APPLE-SORT-ORDER
             .filter(|p| p.op == Op::Delete)
             .map(|p| p.href)
             .collect();
-        assert_eq!(deletes, ["/cal/inbox/b.ics", "/cal/work/c.ics"]);
-        assert!(
-            s.get(&local.href).unwrap().is_none(),
-            "never sent: just gone"
+        assert_eq!(
+            deletes,
+            ["/cal/inbox/b.ics", "/cal/work/c.ics", local.href.as_str()]
         );
     }
 
