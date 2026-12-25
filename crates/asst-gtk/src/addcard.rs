@@ -11,9 +11,10 @@
 //! time it opens.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
-use asst_core::api::{AddSpec, ListView};
+use asst_core::api::{AddSpec, ListView, local_source};
 use asst_core::config::{Config, DefaultReminder};
 use asst_core::fmt;
 use asst_core::quickadd::{self, Kind};
@@ -46,12 +47,21 @@ pub enum Target {
     Anywhere,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct Chosen {
     schedule: Option<Schedule>,
     priority: Option<u8>,
     list: Option<String>,
     alarms: Option<Vec<Trigger>>,
+}
+
+/// A task on its way to asstd, and what `put_back` needs should it not get
+/// there: which parts of it were chosen, and where the card added to.
+#[derive(Debug, Clone)]
+pub struct Sent {
+    pub spec: AddSpec,
+    chosen: Chosen,
+    target: Target,
 }
 
 pub struct AddCard {
@@ -84,8 +94,11 @@ pub struct AddCard {
     making: RefCell<Option<String>>,
     add_when_made: Cell<bool>,
     chosen: RefCell<Chosen>,
-    /// `chosen` is all from a task `put_back` brought, and goes with it.
-    returned: Cell<bool>,
+    /// The task `put_back` brought. `chosen` is all from it and goes with it.
+    returned: RefCell<Option<Sent>>,
+    /// Tasks that came back, or were pasted over, while the card held
+    /// something else: each is put back once the card is empty.
+    waiting: RefCell<VecDeque<Sent>>,
     target: RefCell<Target>,
     /// Today, as it was when the target was set, for one that moves with it:
     /// Tomorrow's, or the day on view while that is today.
@@ -102,7 +115,7 @@ pub struct AddCard {
     /// What asstd falls back to for a task with a due time.
     default_reminder: Cell<DefaultReminder>,
     /// The task, and whether it was added by leaving the card.
-    on_add: Box<dyn Fn(AddSpec, bool)>,
+    on_add: Box<dyn Fn(Sent, bool)>,
     leaving: Cell<bool>,
     on_cancel: Rc<dyn Fn()>,
     /// Leaving the card with a title typed adds the task (the window's
@@ -115,18 +128,18 @@ impl AddCard {
     pub fn for_window(tx: Tx) -> Rc<AddCard> {
         let cancel = tx.clone();
         AddCard::build(
-            move |spec, implicit| tx.emit(Msg::Add(Box::new(spec), implicit)),
+            move |sent, implicit| tx.emit(Msg::Add(Box::new(sent), implicit)),
             move || cancel.emit(Msg::HideAdd),
             true,
         )
     }
 
-    pub fn new(on_add: impl Fn(AddSpec) + 'static, on_cancel: impl Fn() + 'static) -> Rc<AddCard> {
-        AddCard::build(move |spec, _| on_add(spec), on_cancel, false)
+    pub fn new(on_add: impl Fn(Sent) + 'static, on_cancel: impl Fn() + 'static) -> Rc<AddCard> {
+        AddCard::build(move |sent, _| on_add(sent), on_cancel, false)
     }
 
     fn build(
-        on_add: impl Fn(AddSpec, bool) + 'static,
+        on_add: impl Fn(Sent, bool) + 'static,
         on_cancel: impl Fn() + 'static,
         save_on_leave: bool,
     ) -> Rc<AddCard> {
@@ -268,7 +281,8 @@ impl AddCard {
             making: RefCell::default(),
             add_when_made: Cell::new(false),
             chosen: RefCell::default(),
-            returned: Cell::default(),
+            returned: RefCell::default(),
+            waiting: RefCell::default(),
             target: RefCell::new(Target::Anywhere),
             today: Cell::default(),
             begun: Cell::default(),
@@ -536,8 +550,13 @@ impl AddCard {
     }
 
     /// Text from elsewhere (the clipboard): its first line is the title, the
-    /// rest goes in the notes.
+    /// rest goes in the notes. What the card held comes back after it.
     pub fn fill(&self, text: &str) {
+        if self.holds_draft() {
+            let held = self.typed_task();
+            self.waiting.borrow_mut().push_back(held);
+            self.clear();
+        }
         let text = text.trim();
         let (title, rest) = text.split_once('\n').unwrap_or((text, ""));
         self.set_text(title.trim());
@@ -546,29 +565,33 @@ impl AddCard {
 
     /// Put back a task that asstd did not add, with all it was sent with, and
     /// so with the date and list it had, wherever the card adds to now.
-    /// `false` when something new is typed, which stays instead.
-    pub fn put_back(&self, spec: &AddSpec) -> bool {
-        if self.holds_draft() {
-            return false;
+    /// `false` when the card holds something else, which goes first.
+    pub fn put_back(&self, sent: Sent) -> bool {
+        let empty = !self.holds_draft();
+        if empty {
+            self.show(sent);
+        } else {
+            self.waiting.borrow_mut().push_back(sent);
         }
+        empty
+    }
+
+    fn show(&self, sent: Sent) {
         self.notes
             .buffer()
-            .set_text(spec.description.as_deref().unwrap_or_default());
-        self.set_text(&spec.text);
-        let schedule = Schedule {
-            due: spec.due.clone(),
-            rrule: spec.rrule.clone(),
-        };
-        let dated_by_its_text = schedule == Schedule::default() && self.parsed().due.is_some();
-        *self.chosen.borrow_mut() = Chosen {
-            schedule: (!dated_by_its_text).then_some(schedule),
-            priority: spec.priority,
-            list: spec.list.clone(),
-            alarms: spec.alarms.clone(),
-        };
-        self.returned.set(true);
+            .set_text(sent.spec.description.as_deref().unwrap_or_default());
+        self.set_text(&sent.spec.text);
+        *self.chosen.borrow_mut() = sent.chosen.clone();
+        *self.returned.borrow_mut() = Some(sent);
         self.refresh();
-        true
+    }
+
+    /// The card is empty again: the next task that waited for that.
+    fn show_waiting(&self) {
+        let next = self.waiting.borrow_mut().pop_front();
+        if let Some(sent) = next {
+            self.show(sent);
+        }
     }
 
     /// `archived` lists stay known, so a `#name` typed out in full still
@@ -619,8 +642,13 @@ impl AddCard {
 
     /// Throw away what is typed and chosen.
     fn discard(&self) {
+        self.clear();
+        self.show_waiting();
+    }
+
+    fn clear(&self) {
         *self.chosen.borrow_mut() = Chosen::default();
-        self.returned.set(false);
+        self.returned.take();
         self.entry.set_text("");
         self.notes.buffer().set_text("");
     }
@@ -672,6 +700,15 @@ impl AddCard {
         *self.target.borrow_mut() = target;
         self.today.set(None);
         self.refresh();
+    }
+
+    /// Where the task in the card goes when nothing else says: one that came
+    /// back, to where it was first sent.
+    fn target(&self) -> Target {
+        match &*self.returned.borrow() {
+            Some(sent) => sent.target.clone(),
+            None => self.target.borrow().clone(),
+        }
     }
 
     /// The keyboard is in the title.
@@ -733,12 +770,22 @@ impl AddCard {
     /// Add the task being typed, if there is one and this card keeps what
     /// is left in it. For leaving the card by any way but its cancel button.
     pub fn save_draft(&self) -> bool {
-        let save = self.save_on_leave && self.has_title();
-        if save {
-            self.leaving.set(true);
-            self.submit();
-            self.leaving.set(false);
+        if !self.save_on_leave {
+            return false;
         }
+        if !self.holds_draft() {
+            self.show_waiting();
+        }
+        let save = self.has_title();
+        self.leaving.set(true);
+        // After each task the next that waited is in the card, and goes too.
+        while self.has_title() {
+            self.submit();
+            if self.making.borrow().is_some() {
+                break; // It goes once its list exists.
+            }
+        }
+        self.leaving.set(false);
         save
     }
 
@@ -763,8 +810,8 @@ impl AddCard {
             .borrow()
             .list
             .clone()
-            .or_else(|| match &*self.target.borrow() {
-                Target::List(h) => Some(h.clone()),
+            .or_else(|| match self.target() {
+                Target::List(h) => Some(h),
                 _ => None,
             })
             .or_else(|| model::inbox(&lists).map(|l| l.href.clone()))
@@ -802,9 +849,9 @@ impl AddCard {
     /// The date the task would get, as asstd settles it: a button's, else the
     /// text's, else the day the card adds to.
     fn due(&self, parsed: &quickadd::Parsed) -> Option<When> {
-        match (&self.chosen.borrow().schedule, &*self.target.borrow()) {
+        match (&self.chosen.borrow().schedule, self.target()) {
             (Some(s), _) => s.due.clone().or_else(|| parsed.due.clone()),
-            (None, Target::Day(d)) => parsed.due.clone().or(Some(When::Date { date: *d })),
+            (None, Target::Day(d)) => parsed.due.clone().or(Some(When::Date { date: d })),
             (None, _) => parsed.due.clone(),
         }
     }
@@ -1050,7 +1097,7 @@ impl AddCard {
     fn refresh(&self) {
         let now = pickers::now();
         let chosen = self.chosen.borrow();
-        let date = match (&chosen.schedule, &*self.target.borrow()) {
+        let date = match (&chosen.schedule, self.target()) {
             (
                 Some(Schedule {
                     due: Some(d),
@@ -1065,7 +1112,7 @@ impl AddCard {
                 s
             }
             (Some(_), _) => "No date".into(),
-            (None, Target::Day(d)) => capitalize(&fmt::due_label(&When::Date { date: *d }, now)),
+            (None, Target::Day(d)) => capitalize(&fmt::due_label(&When::Date { date: d }, now)),
             (None, _) => "Date".into(),
         };
         self.date_label.set_text(&date);
@@ -1102,8 +1149,7 @@ impl AddCard {
     /// Add what is typed. `false` when there was nothing to add: no title,
     /// and then the text stays where it is.
     pub fn submit(&self) -> bool {
-        let parsed = self.parsed();
-        if parsed.summary.is_empty() {
+        if !self.has_title() {
             return false;
         }
         if self.making.borrow().is_some() {
@@ -1112,8 +1158,29 @@ impl AddCard {
             return true;
         }
         self.suggest.popdown();
+        (self.on_add)(self.typed_task(), self.leaving.get());
+        self.entry.set_text("");
+        self.notes.buffer().set_text("");
+        {
+            let mut chosen = self.chosen.borrow_mut();
+            chosen.schedule = None;
+            chosen.alarms = None;
+            if self.returned.take().is_some() {
+                *chosen = Chosen::default();
+            }
+        }
+        self.refresh();
+        self.show_waiting();
+        self.focus();
+        true
+    }
+
+    /// What is typed and chosen, as it would be sent.
+    fn typed_task(&self) -> Sent {
+        let parsed = self.parsed();
         let text = self.entry.text().trim().to_string();
-        let chosen = self.chosen.borrow();
+        let chosen = self.chosen.borrow().clone();
+        let target = self.target();
         let notes = self.notes_text().trim_end().to_string();
         let mut spec = AddSpec {
             text,
@@ -1129,7 +1196,7 @@ impl AddCard {
                 spec.rrule = s.rrule.clone();
             }
             None => {
-                if let (None, Target::Day(d)) = (&parsed.due, &*self.target.borrow()) {
+                if let (None, Target::Day(d)) = (&parsed.due, &target) {
                     spec.due = Some(When::Date { date: *d });
                 }
             }
@@ -1145,22 +1212,33 @@ impl AddCard {
             .list
             .clone()
             .or_else(|| parsed.list.is_none().then(|| self.list_href()).flatten());
-        drop(chosen);
-        (self.on_add)(spec, self.leaving.get());
-        self.entry.set_text("");
-        self.notes.buffer().set_text("");
-        {
-            let mut chosen = self.chosen.borrow_mut();
-            chosen.schedule = None;
-            chosen.alarms = None;
-            if self.returned.take() {
-                *chosen = Chosen::default();
-            }
+        spec.source = Some(source_for(
+            &spec,
+            self.returned.borrow().as_ref().map(|sent| &sent.spec),
+        ));
+        Sent {
+            spec,
+            chosen,
+            target,
         }
-        self.refresh();
-        self.entry.grab_focus();
-        true
     }
+}
+
+/// The source to send `spec` with. asstd may have stored a task that came back
+/// and ended before it said so: sent again as it was, it keeps its source, and
+/// asstd adds no second one. A changed one gets its own, since asstd would
+/// find the first by the source and drop the change.
+fn source_for(spec: &AddSpec, returned: Option<&AddSpec>) -> String {
+    returned
+        .filter(|r| {
+            let as_sent = AddSpec {
+                source: r.source.clone(),
+                ..spec.clone()
+            };
+            as_sent == **r
+        })
+        .and_then(|r| r.source.clone())
+        .unwrap_or_else(local_source)
 }
 
 /// What a task would be stored with, for the chips.
@@ -1275,5 +1353,31 @@ mod tests {
         assert_eq!(said, want);
         let p = quickadd::parse("x tomorrow", now, &[]);
         assert_eq!(chips(&p, &task, now), [("Fri".to_string(), "due")]);
+    }
+
+    /// #86: asstd keeps one task for a source.
+    #[test]
+    fn a_task_sent_again_keeps_its_source_unless_it_was_changed() {
+        let milk = AddSpec {
+            text: "Milk".into(),
+            ..AddSpec::default()
+        };
+        let sent = AddSpec {
+            source: Some(source_for(&milk, None)),
+            ..milk.clone()
+        };
+        assert_eq!(Some(source_for(&milk, Some(&sent))), sent.source);
+        let oat = AddSpec {
+            text: "Oat milk".into(),
+            ..milk.clone()
+        };
+        let noted = AddSpec {
+            description: Some("two".into()),
+            ..milk.clone()
+        };
+        for changed in [oat, noted] {
+            assert_ne!(Some(source_for(&changed, Some(&sent))), sent.source);
+        }
+        assert_ne!(source_for(&milk, None), source_for(&milk, None));
     }
 }
