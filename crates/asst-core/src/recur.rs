@@ -17,13 +17,16 @@ pub fn validate(rule: &str) -> Result<(), String> {
 }
 
 /// The first occurrence strictly after `after`, for a series anchored at
-/// `anchor`, in the same form as the anchor.
+/// `anchor`, in the same form as the anchor. The end of a task's rule is
+/// a day, the one its label names, also where another client (or asst
+/// before #56) wrote an instant of that day.
 pub fn next(
     rule: &str,
     anchor: &When,
     after: DateTime<Utc>,
     local: Tz,
 ) -> Result<Option<When>, String> {
+    let rule = &map_until(rule, |v| until_day(v, Some(anchor), local).map(bare_date));
     // rrule refuses an end before the start, which is what is left when the
     // last occurrence was moved past the end.
     let end = until(rule).and_then(|v| end_of(v, anchor, local));
@@ -40,7 +43,8 @@ pub fn next(
 }
 
 /// Every occurrence from `from` up to but not including `to`, for a series
-/// anchored at `anchor`, in the same form as the anchor.
+/// anchored at `anchor`, in the same form as the anchor. An event's rule ends
+/// at the very instant it names: calendars split a series that way.
 pub fn between(
     rule: &str,
     anchor: &When,
@@ -120,6 +124,20 @@ pub fn fit_until(rule: &str, due: &When, local: Tz) -> String {
     })
 }
 
+/// The rule of a task whose due date changes from `old` to `new`, with the
+/// same last day. None when its end can stay as it is written.
+pub fn refit_until(rule: &str, old: Option<&When>, new: &When, local: Tz) -> Option<String> {
+    let form = |due: &When| {
+        let floating = matches!(due, When::Floating { .. });
+        (due.has_time(), floating, own_zone(Some(due), local))
+    };
+    if old.map(form) == Some(form(new)) {
+        return None;
+    }
+    let by_day = map_until(rule, |v| until_day(v, old, local).map(bare_date));
+    Some(fit_until(&by_day, new, local))
+}
+
 /// The last day an UNTIL allows a task due `due`, as a person would say it.
 pub fn until_day(until: &str, due: Option<&When>, local: Tz) -> Option<NaiveDate> {
     let Some((at, true)) = parse_datetime(until) else {
@@ -156,9 +174,16 @@ fn own_zone(due: Option<&When>, local: Tz) -> Tz {
     }
 }
 
+fn bare_date(day: NaiveDate) -> String {
+    day.format("%Y%m%d").to_string()
+}
+
+/// The last second of a day, or in the year 9999, which some rules name for
+/// "never", the last one that iCalendar's four-digit years can write.
 fn end_of_day(day: NaiveDate, zone: Tz) -> DateTime<Utc> {
     let next = day.succ_opt().unwrap_or(day);
-    resolve(zone, next.and_time(NaiveTime::MIN)) - Duration::seconds(1)
+    let end = resolve(zone, next.and_time(NaiveTime::MIN)) - Duration::seconds(1);
+    end.min(Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59).unwrap())
 }
 
 /// The value of a rule's UNTIL.
@@ -357,6 +382,62 @@ mod tests {
         // What asst wrote before, wherever it was.
         let old = until_day("20260920T235959Z", Some(&zoned(2026, 9, 14, 9)), lisbon);
         assert_eq!(old, NaiveDate::from_ymd_opt(2026, 9, 20));
+    }
+
+    #[test]
+    fn completing_runs_through_the_day_an_instant_falls_on() {
+        for (until, tzid, (month, day), (hour, minute)) in [
+            // What asst wrote before #56.
+            ("20260920T235959Z", "America/New_York", (9, 20), (20, 30)),
+            ("20260920T235959Z", "Asia/Seoul", (9, 20), (8, 0)),
+            // iOS keeps the time of day at which the end was picked.
+            ("20260731T111300Z", "Asia/Tokyo", (7, 31), (21, 10)),
+            // Nextcloud Tasks writes the day's first moment.
+            ("20260920T040000Z", "America/New_York", (9, 20), (20, 30)),
+        ] {
+            let zone: Tz = tzid.parse().unwrap();
+            let last = NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+            let on = |date: NaiveDate| When::Zoned {
+                at: date.and_hms_opt(hour, minute, 0).unwrap(),
+                tzid: tzid.into(),
+            };
+            let rule = format!("FREQ=DAILY;UNTIL={until}");
+            let after = |due: &When| next(&rule, due, due.instant(zone), zone).unwrap();
+            let day_before = on(last.pred_opt().unwrap());
+            assert_eq!(after(&day_before), Some(on(last)), "{until} in {tzid}");
+            assert_eq!(after(&on(last)), None, "{until} in {tzid}");
+            assert_eq!(until_day(until, Some(&day_before), zone), Some(last));
+        }
+    }
+
+    #[test]
+    fn an_event_series_ends_at_the_instant_its_rule_says() {
+        // How calendars split a series: this one ends before the evening of
+        // the 17th, where the changed one starts.
+        let evening = When::local(
+            NaiveDate::from_ymd_opt(2026, 9, 14)
+                .unwrap()
+                .and_hms_opt(20, 30, 0)
+                .unwrap(),
+            ny(),
+        );
+        let rule = "FREQ=DAILY;UNTIL=20260918T002959Z";
+        assert_eq!(days(rule, &evening, ny()), [14, 15, 16]);
+    }
+
+    #[test]
+    fn the_last_date_there_is_never_ends_a_series() {
+        for anchor in [zoned(2026, 9, 14, 9), date(9, 14)] {
+            let from = anchor.instant(ny());
+            let tomorrow = anchor.with_instant(from + chrono::Duration::days(1), ny());
+            for until in ["99991231", "99991231T235959Z"] {
+                let rule = format!("FREQ=DAILY;UNTIL={until}");
+                let n = next(&rule, &anchor, from, ny());
+                assert_eq!(n, Ok(Some(tomorrow.clone())), "{until}");
+            }
+        }
+        let rule = fit_until("FREQ=DAILY;UNTIL=99991231", &zoned(2026, 9, 14, 9), ny());
+        assert_eq!(rule, "FREQ=DAILY;UNTIL=99991231T235959Z");
     }
 
     #[test]
